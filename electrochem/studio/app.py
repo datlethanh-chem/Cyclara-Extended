@@ -1922,7 +1922,7 @@ class MainWindow(QMainWindow):
 
     def _edit_differential(self):
         if self.rec is not None:
-            settings = edit_differential(self, self.rec.differential)
+            settings = edit_differential(self, self.rec.differential, self.rec)
             if settings is not None:
                 self.set_differential_settings(self.rec.dataset_id, settings)
 

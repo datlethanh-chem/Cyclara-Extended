@@ -70,9 +70,13 @@ class ScientificAnswers(Model):
 class Processing(Model):
     bin_mV: Positive
     peak_pair_window_mV: Positive
-    method: Literal["existing", "linear"] = "existing"
+    method: Literal["existing", "linear", "origin"] = "existing"
     max_gap_mV: Annotated[float, Field(ge=0, le=1000, allow_inf_nan=False)] = 0.0
     max_excluded: Annotated[int, Field(ge=1, le=1000)] = 3
+    spacing: Literal["points", "interval"] = "points"
+    points: Annotated[int, Field(ge=3, le=100_001)] = 200
+    minimum_V: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    maximum_V: Annotated[float, Field(allow_inf_nan=False)] | None = None
 
 
 class Dataset(Model):

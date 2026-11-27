@@ -490,11 +490,14 @@ class DifferentialView(View):
             self._points.append((self.plot, cv.dqdv, cv.voltage_V,
                                  lambda k, c=c, cv=cv: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} {unit} "
                                                        f"at {cv.voltage_V[k]:.4f} V ({cv.bin_mV:g} mV bins)"))
+        origin = any(cv.origin_style for _, cv in curves)
+        grid_description = ("Uniform Q(V) grid per branch" if origin else f"Capacity interpolated on a {run.dqde_mv:g} mV grid")
+        diagnostics = list(dict.fromkeys(reason for _, cv in curves for reason in cv.diagnostics))
         self.set_note([] if self.compact else
-                      [f"Capacity interpolated on a {run.dqde_mv:g} mV grid; constant-voltage stages excluded; "
+                      [f"{grid_description}; constant-voltage stages excluded; "
                        + ("open circles mark reconstructed bins. Gaps indicate insufficient support."
                           if run.interpolation is not None else "discharge left, charge right."),
-                       withheld_note(run, withheld, sym)])
+                       *diagnostics, withheld_note(run, withheld, sym)])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
 

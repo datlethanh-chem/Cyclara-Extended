@@ -105,6 +105,7 @@ class Series:
     contributors: tuple[int, ...] = ()
     reconstructed: np.ndarray | None = None
     interpolation: dict | None = None
+    capacity: np.ndarray | None = None
 
     @property
     def key(self):
@@ -270,9 +271,12 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     elif len(references) == 1 and configurations == {False}:
         potential = f"Potential vs. {next(iter(references))}"
     if plot == "differential":
-        bins = sorted({run.dqde_mv for _, _, _, run, _, _ in inputs})
+        bins = sorted({run.dqde_mv for _, _, _, run, _, _ in inputs
+                       if getattr(run.interpolation, "spacing", None) != "points"})
         if any(run.interpolation is not None for _, _, _, run, _, _ in inputs):
             warnings.append("Open circles mark reconstructed dQ/dV bins. Gaps indicate insufficient support.")
+        if any(getattr(run.interpolation, "spacing", None) == "points" for _, _, _, run, _, _ in inputs):
+            warnings.append("Fixed-point grids can have different voltage spacing across branches. See the CSV.")
         if len(bins) > 1:
             warnings.append("Different dQ/dE bin widths (mV): " + ", ".join(f"{v:g}" for v in bins) + ".")
 
@@ -324,6 +328,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
                    for stage, names in stage_markers.items())
     if any(len(names) != len(inputs) for names in stage_markers.values()):
         warnings.append("Rate stage definitions vary by cell. The stage table lists each dataset’s definitions.")
+    warnings.sort(key=lambda message: "Large cleaning gap reconstructed" not in message)
     return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
                           stages, tuple(stage_summary), extracted, marker)
 
@@ -352,7 +357,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         scope, _, number = key.partition(":")
         masks.setdefault(scope + ":", []).append(int(number))
 
-    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None, reference_capacity=None, reconstructed=None, interpolation=None):
+    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None, reference_capacity=None, reconstructed=None, interpolation=None, capacity=None):
         if not np.any(np.isfinite(x) & np.isfinite(y)):
             return
         if numbers is None:
@@ -367,7 +372,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         series.append(Series(rec.dataset_id, label, member.color or rec.display_color, rec.source_name,
                              rec.source_fingerprint, cycle, branch, np.array(x), np.array(y), style, ref, bin_width,
                              plot, scope, numbers, excluded, reference_capacity, member.group.strip(),
-                             reconstructed=reconstructed, interpolation=interpolation))
+                             reconstructed=reconstructed, interpolation=interpolation, capacity=capacity))
 
     if plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
@@ -402,9 +407,12 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                     if run.interpolation is not None:
                         source += (run.interpolation, tuple(sorted(run.tab.excluded_voltage_rows)))
                     scope = hashlib.sha256(repr(source).encode()).hexdigest() + ":"
+                    for diagnostic in cv.diagnostics:
+                        warnings.append(f"{label}, cycle {cycle} {side}: {diagnostic}")
                     add(cv.voltage_V, cv.dqdv * factor, cycle=cycle, branch=side, style=style,
                         bin_width=cv.bin_mV, scope=scope, reconstructed=cv.reconstructed,
-                        interpolation=asdict(run.interpolation) if run.interpolation is not None else None)
+                        interpolation=asdict(run.interpolation) if run.interpolation is not None else None,
+                        capacity=cv.capacity * factor if cv.origin_style else None)
         for entries, reason in ((unavailable, "branches unavailable"), (partial, "partial profiles or unsupported intervals"),
                                 (no_dqde, "dQ/dE withheld")):
             if entries:
@@ -442,16 +450,20 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
 
 
 def write_csv(path, data: ComparisonData, *, original=False):
+    capacity_unit = next((CAPACITY_UNITS[basis] for basis, unit in DQU.items() if unit == data.y_unit), "")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
                          "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded",
                          "group", "sample_sd", "n_cells", "reference_discharge_mAh",
-                         "linear_QV", "max_gap_mV", "max_excluded_rows", "interpolated_gap"))
+                         "linear_QV", "max_gap_mV", "max_excluded_rows", "interpolated_gap",
+                         "resampled_capacity", "resampled_capacity_unit", "grid_mode",
+                         "requested_points", "requested_minimum_V", "requested_maximum_V"))
         for trace in data.series:
             style = data.appearance.curves.get(trace.key)
             if not original and style is not None and not style.visible:
                 continue
+            interpolation = trace.interpolation or {}
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
                 cycle = trace.cycle if trace.cycle is not None else int(x)
@@ -462,9 +474,13 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.sd[index] if trace.sd is not None and np.isfinite(trace.sd[index]) else "",
                                  trace.contributors[index] if trace.contributors else "", trace.reference_capacity_mAh,
                                  trace.interpolation is not None if trace.plot == "differential" else "",
-                                 trace.interpolation["max_gap_mV"] if trace.interpolation else "",
-                                 trace.interpolation["max_excluded"] if trace.interpolation else "",
-                                 bool(trace.reconstructed[index]) if trace.reconstructed is not None else ""))
+                                 interpolation.get("max_gap_mV", ""),
+                                 interpolation.get("max_excluded", ""),
+                                 bool(trace.reconstructed[index]) if trace.reconstructed is not None else "",
+                                 trace.capacity[index] if trace.capacity is not None and np.isfinite(trace.capacity[index]) else "",
+                                 capacity_unit if trace.capacity is not None else "",
+                                 *(interpolation.get(key, "") for key in
+                                   ("spacing", "points", "minimum_V", "maximum_V"))))
 
 
 def build_figure(data: ComparisonData, journal):

@@ -15,9 +15,9 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 
-from ..differential import curve
 from ..table import with_potential
 from . import theme
+from .differential_preview import add_preview
 
 
 class Measurements(QAbstractTableModel):
@@ -454,32 +454,7 @@ class CleaningView(QWidget):
         dialog.setWindowTitle(f"Cycle {cycle} · Original and applied-cleaning derivative")
         dialog.resize(720, 480)
         layout = QVBoxLayout(dialog)
-        graph = pg.PlotWidget(axisItems=theme.plain_axes())
-        graph.addLegend()
-        layout.addWidget(graph)
-        unit = ""
-        for branch in branches:
-            color = "#0072B2" if branch.direction == "charge" else "#D55E00"
-            traces = [("Original", original, Qt.DashLine, None),
-                      ("Cleaned · preserve gaps", run.tab, Qt.DotLine, None)]
-            if run.interpolation is not None:
-                traces.append(("Cleaned · linear Q(V)", run.tab, Qt.SolidLine, run.interpolation))
-            for label, source, style, options in traces:
-                data = curve(source, run.seg, run.settings, branch, cycle, run.dqde_mv, interpolation=options)
-                if data is not None:
-                    unit = data.basis
-                    graph.plot(data.voltage_V, data.dqdv, name=f"{branch.direction.capitalize()} · {label}",
-                               pen=pg.mkPen(color, style=style), connect="finite")
-                    if data.reconstructed is not None and data.reconstructed.any():
-                        mask = data.reconstructed
-                        graph.plot(data.voltage_V[mask], data.dqdv[mask], pen=None, symbol="o", symbolSize=6,
-                                   symbolBrush=None, symbolPen=color)
-        theme.style_plot(graph, xlabel="Potential / voltage (V)", ylabel=f"Differential capacity ({unit})" if unit
-                         else "Differential capacity")
-        note = QLabel("Open circles mark reconstructed bins. Remaining gaps have insufficient support. "
-                      "Enable linear Q(V) processing and reopen this comparison to see its curve.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        add_preview(layout, run, pair, run.dqde_mv, run.interpolation).setCurrentIndex(1)
         processing = QPushButton("dQ/dV processing…")
         processing.clicked.connect(dialog.accept)
         processing.clicked.connect(self.processingRequested)

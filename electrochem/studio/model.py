@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
-from ..differential import Interpolation, PEAK_PAIR_WINDOW_MV
+from ..differential import Interpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
 
@@ -166,16 +166,23 @@ class DifferentialSettings:
     method: str = "existing"
     max_gap_mV: float = 0.0
     max_excluded: int = 3
+    spacing: str = "points"
+    points: int = 200
+    minimum_V: float | None = None
+    maximum_V: float | None = None
 
     @property
     def interpolation(self):
+        if self.method == "origin":
+            return OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
         return Interpolation(self.max_gap_mV, self.max_excluded) if self.method == "linear" else None
 
     def __post_init__(self):
-        if self.method not in {"existing", "linear"}:
+        if self.method not in {"existing", "linear", "origin"}:
             raise ValueError("Unknown differential capacity method")
         Interpolation(self.max_gap_mV, self.max_excluded)
-        if self.method == "linear" and not 0.1 <= self.bin_mV <= 1000:
+        OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
+        if self.method != "existing" and not 0.1 <= self.bin_mV <= 1000:
             raise ValueError("The linear voltage grid must be between 0.1 and 1000 mV")
         for value in (self.bin_mV, self.peak_pair_window_mV):
             if not math.isfinite(value) or value <= 0:

@@ -62,6 +62,12 @@ Open **dQ/dV processing…** on the differential capacity view, in Figures, in D
 
 Open circles mark derivative bins influenced by reconstruction, including nearby finite-difference stencils. CSV exports flag those bins. The selected mode also feeds the evolution plots and peak analysis, so reconstructed bins can affect peak descriptors. Neither mode changes transferred charge, the scientific mask or withheld non-differential metrics. Smaller grid spacing changes resolution and can increase visual noise. The implementation adds no smoothing algorithm. See [Dubarry and Anseán, Best practices for incremental capacity analysis](https://doi.org/10.3389/fenrg.2022.1023555).
 
+## Phase 5.6 — Origin-style Q(V) resampling
+
+Choose **Linear interpolation (Origin-style)** in **dQ/dV processing…**. The default is 200 points per branch, including both effective voltage endpoints. Fixed-interval mode starts at the effective minimum and stops at the last grid node within range. Manual limits are intersected with retained branch support. Preview displays the effective spacing and supported derivative count for charge and discharge. Processing settings apply to the dataset, and the existing cycle selection controls what is plotted or included in the selected-cycle exports.
+
+This mode bridges voltage-only cleaning exclusions with retained support on both sides in the same compatible, monotone stretch. Reconstruction spanning at least 50 mV or ten excluded rows is flagged for review. Step and mode changes, unsupported acquisition intervals, pre-existing missing voltage, repeated voltage, and reversals can leave unsupported grid nodes. Centered differences use one-sided stencils at the endpoints of supported runs with at least three nodes. Differential capacity has one value per supported grid node. Export **interpolated_voltage_capacity.csv** to inspect the grid used for differentiation. A [synthetic example](examples/origin-interpolation/README.md) supports manual comparison with Origin.
+
 ## Phase 7 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

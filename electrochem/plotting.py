@@ -499,6 +499,8 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         return fig
     n = len(sel)
     ncol = _ncol(n, ax, f"Cycle {max(c for c, _ in sel)}" if sel else "Cycle 1")
+    grid_label = ("Uniform Q(V) resampling" if any(cv.origin_style for _, _, _, cv in curves)
+                  else f"{bin_mV:g} mV bins")
     if orientation == "vertical":
         box(ax, lab, potential_label(tab, s))
         lim = (scale / norm) * 1.12
@@ -530,18 +532,18 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         ax.set_ylim(ax.get_ylim())
         if n and legend:
             h, l_ = ax.get_legend_handles_labels()
-            place_legend(ax, h, l_, ("lower left", "lower right"), ncol=ncol, title=f"{bin_mV:g} mV bins",
+            place_legend(ax, h, l_, ("lower left", "lower right"), ncol=ncol, title=grid_label,
                          alignment="left")
         elif n:
             provenance = " · open circles: reconstructed" if any(
                 cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, cv in curves) else ""
-            _corner_note(ax, f"{bin_mV:g} mV bins{provenance}")
+            _corner_note(ax, grid_label + provenance)
     else:
         box(ax, potential_label(tab, s), lab)
         ax.axhline(0, color=GREY, linewidth=0.5, zorder=1)
         if n:
             legend_band(ax, n, ncol, "top", title=True)
-            ax.legend(loc="upper left", ncol=ncol, title=f"{bin_mV:g} mV bins", alignment="left")
+            ax.legend(loc="upper left", ncol=ncol, title=grid_label, alignment="left")
     return fig
 
 

@@ -214,8 +214,8 @@ def test_processing_dialog_suggests_5_mv_and_allows_presets(app):
     def configure():
         dialog = app.activeModalWidget()
         try:
-            method, presets = dialog.findChildren(QComboBox)
-            bin_width, gap = dialog.findChildren(QDoubleSpinBox)
+            method, presets, *_ = dialog.findChildren(QComboBox)
+            bin_width, gap, *_ = dialog.findChildren(QDoubleSpinBox)
             assert not gap.isEnabled()
             method.setCurrentIndex(method.findData("linear"))
             shown.append(bin_width.value())

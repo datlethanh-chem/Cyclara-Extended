@@ -61,6 +61,24 @@ class Interpolation:
             raise ValueError("Maximum excluded rows must be an integer between 1 and 1000")
 
 
+@dataclass(frozen=True)
+class OriginInterpolation:
+    """Linear Q(V) resampling with automatic or manually clipped limits."""
+    spacing: str = "points"
+    points: int = 200
+    minimum_V: float | None = None
+    maximum_V: float | None = None
+
+    def __post_init__(self):
+        if self.spacing not in {"points", "interval"} or type(self.points) is not int or not 3 <= self.points <= 100_001:
+            raise ValueError("Select points or interval and a point count from 3 to 100,001")
+        for limit in (self.minimum_V, self.maximum_V):
+            if limit is not None and not np.isfinite(limit):
+                raise ValueError("Voltage limits must be finite")
+        if self.minimum_V is not None and self.maximum_V is not None and self.minimum_V >= self.maximum_V:
+            raise ValueError("Minimum voltage must be less than maximum voltage")
+
+
 @dataclass
 class DqdvCurve:
     cycle: int
@@ -75,6 +93,9 @@ class DqdvCurve:
 
     reconstructed: np.ndarray | None = None
     """True where the derivative stencil used estimated capacity across a cleaning gap."""
+
+    diagnostics: tuple[str, ...] = ()
+    origin_style: bool = False
 
     @property
     def capacity_unit(self) -> str:
@@ -211,22 +232,31 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         return None
     ascending = v[-1] > v[0]
     dv = np.diff(v)
-    compatible = seg.edges.supported[branch.start:branch.end].copy()
-    for column in (tab.ns, tab.mode):
+    origin = isinstance(options, OriginInterpolation)
+    edge_support = seg.edges.supported[branch.start:branch.end]
+    compatible = edge_support.copy()
+    boundaries = [("An unsupported acquisition interval", ~edge_support)]
+    for column, name in ((tab.ns, "A native step boundary"), (tab.mode, "An acquisition mode change")):
         if column is not None:
             values = column[branch.rows]
-            compatible &= values[:-1] == values[1:]
+            changed = values[:-1] != values[1:]
+            compatible &= ~changed
+            if origin:
+                boundaries.append((name, changed))
     n_excluded = np.diff(rows) - 1
     prefix = np.r_[0, np.cumsum(~compatible)]
     supported = np.diff(prefix[rows]) == 0
-    if np.any(n_excluded) and options.max_gap_mV > 0:
+    missing = n_excluded > 0
+    if np.any(n_excluded) and (origin or options.max_gap_mV > 0):
         excluded = np.zeros(len(voltage), dtype=bool)
         for row in tab.excluded_voltage_rows:
             if branch.start <= row <= branch.end:
                 excluded[row - branch.start] = True
         prefix = np.r_[0, np.cumsum(excluded)]
-        bridge = ((n_excluded <= options.max_excluded) & (np.diff(prefix[rows]) == n_excluded)
-                  & (np.abs(dv) * 1000 <= options.max_gap_mV + 1e-9))
+        bridge = np.diff(prefix[rows]) == n_excluded
+        missing &= ~bridge
+        if not origin:
+            bridge &= ((n_excluded <= options.max_excluded) & (np.abs(dv) * 1000 <= options.max_gap_mV + 1e-9))
         supported &= (n_excluded == 0) | bridge
     else:
         supported &= n_excluded == 0
@@ -236,10 +266,39 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         raise ValueError("Voltage interval must be finite and positive")
     step = bin_mV / 1000
     lo, hi = float(np.min(v)), float(np.max(v))
-    span = (hi - lo) / step
-    if not np.isfinite(span) or span > 100_000:
-        return None  # the voltage interval is too fine for this branch
-    grid = lo + step * np.arange(int(np.floor(span + 1e-9)) + 1)
+    diagnostics = []
+    if origin:
+        requested_lo = options.minimum_V if options.minimum_V is not None else lo
+        requested_hi = options.maximum_V if options.maximum_V is not None else hi
+        if requested_lo < lo or requested_hi > hi:
+            diagnostics.append("Voltage limits were clipped to the retained range.")
+        lo, hi = max(lo, requested_lo), min(hi, requested_hi)
+    if hi <= lo:
+        return None
+    if origin and options.spacing == "points":
+        grid = np.linspace(lo, hi, options.points)
+        bin_mV = (hi - lo) * 1000 / (options.points - 1)
+    else:
+        span = (hi - lo) / step
+        if not np.isfinite(span) or span > 100_000:
+            return None  # the voltage interval is too fine for this branch
+        grid = lo + step * np.arange(int(np.floor(span + 1e-9)) + 1)
+        if origin:
+            grid[-1] = min(grid[-1], hi)  # eliminate endpoint overshoot from floating-point rounding
+    if origin:
+        in_range = (np.maximum(v[:-1], v[1:]) >= lo) & (np.minimum(v[:-1], v[1:]) <= hi)
+        gap = (n_excluded > 0) & supported & in_range
+        if np.any(gap & ((abs(dv) >= .05) | (n_excluded >= 10))):
+            diagnostics.append("Large cleaning gap reconstructed (at least 50 mV or 10 excluded rows). Peak estimates may be sensitive.")
+        for reason, changed in boundaries:
+            if np.any((np.diff(np.r_[0, np.cumsum(changed)][rows]) > 0) & in_range):
+                diagnostics.append(f"{reason} interrupts this voltage range.")
+        if np.any(missing & in_range):
+            diagnostics.append("A row missing usable voltage or capacity before cleaning interrupts this range.")
+        if np.any((dv == 0) & in_range):
+            diagnostics.append("Repeated voltage splits Q(V) at a plateau.")
+        if np.any(~monotone & (dv != 0) & in_range):
+            diagnostics.append("A voltage reversal makes part of Q(V) ambiguous.")
     qi = np.full(len(grid), np.nan)
     owner = np.zeros(len(grid), dtype=int)
     estimated = np.zeros(len(grid), dtype=bool)
@@ -282,7 +341,23 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
             qi[start:stop] = np.nan
     if not np.isfinite(d).any():
         return None
-    return DqdvCurve(cycle, branch.index, branch.direction, grid, d, basis, bin_mV, qi, estimated & np.isfinite(d))
+    return DqdvCurve(cycle, branch.index, branch.direction, grid, d, basis, bin_mV, qi,
+                     estimated & np.isfinite(d), tuple(diagnostics), origin)
+
+
+def resampled_rows(curve, settings, interval_mV):
+    """The uniform Q(V) input to finite differences, with unsupported nodes left blank."""
+    for i, (v, q, d) in enumerate(zip(curve.voltage_V, curve.grid_capacity(), curve.dqdv)):
+        yield {
+            "voltage_V": v, "capacity": q if np.isfinite(q) else "", "capacity_unit": curve.capacity_unit,
+            "dqde": d if np.isfinite(d) else "", "dqde_unit": curve.basis, "cycle": curve.cycle,
+            "branch": curve.branch, "direction": curve.direction, "grid_points": len(curve.voltage_V),
+            "actual_interval_mV": curve.bin_mV, "grid_mode": settings.spacing,
+            "requested_points": settings.points if settings.spacing == "points" else "",
+            "requested_interval_mV": interval_mV if settings.spacing == "interval" else "",
+            "requested_minimum_V": settings.minimum_V, "requested_maximum_V": settings.maximum_V,
+            "interpolated_gap": bool(curve.reconstructed[i]), "diagnostics": " ".join(curve.diagnostics),
+        }
 
 
 def _find(c: DqdvCurve, min_prominence_fraction):
@@ -759,11 +834,14 @@ def evolution_grid(curves, direction: str) -> DqdeGrid | None:
     if not mine:
         return None
     bins = {cv.bin_mV for _, cv in mine}
-    if len(bins) != 1:
+    origin = any(cv.origin_style for _, cv in mine)
+    if len(bins) != 1 and not origin:
         raise ValueError("the curves use different bin widths; one grid cannot hold them")
-    step = bins.pop() / 1000.0
+    step = min(bins) / 1000.0
     lo = min(float(cv.voltage_V[0]) for _, cv in mine)
     hi = max(float(cv.voltage_V[-1]) for _, cv in mine)
+    if origin:
+        step = max(step, (hi - lo) / 100_000)
     j0, j1 = int(np.ceil(lo / step - 1e-9)), int(np.floor(hi / step + 1e-9))
     grid = np.round(np.arange(j0, j1 + 1) * step, 12)
     z = np.full((len(mine), len(grid)), np.nan)
@@ -774,7 +852,7 @@ def evolution_grid(curves, direction: str) -> DqdeGrid | None:
         z[k, inside] = np.interp(grid[inside], v, np.asarray(cv.dqdv, float))
         if cv.reconstructed is not None:
             flags[k, inside] = (np.interp(grid[inside], v, cv.reconstructed) > 0) & np.isfinite(z[k, inside])
-    return DqdeGrid(direction, np.array([c for c, _ in mine], int), grid, z, mine[0][1].basis, mine[0][1].bin_mV, flags)
+    return DqdeGrid(direction, np.array([c for c, _ in mine], int), grid, z, mine[0][1].basis, step * 1000 if origin else mine[0][1].bin_mV, flags)
 
 
 def grid_rows(grids, *, reconstruction=False) -> list[list]:

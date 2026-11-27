@@ -255,7 +255,7 @@ class Run:
     warnings: list[str] = field(default_factory=list)
     table: object = None              # the table as analysed: the potential column the answers call for
 
-    interpolation: differential.Interpolation | None = None
+    interpolation: differential.Interpolation | differential.OriginInterpolation | None = None
     _curve_cache: dict = field(default_factory=dict, repr=False, compare=False)
     _cached_grid_points: int = field(default=0, repr=False, compare=False)
 
@@ -353,7 +353,7 @@ EC_LAB_DEFAULT_MASS_MG = 0.001          # what EC-Lab writes when the mass field
 def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde_mv: float = 10.0,
                  peak_pair_window_mV: float | None = None, *,
                  excluded_voltage_rows: frozenset[int] = frozenset(),
-                 interpolation: differential.Interpolation | None = None,
+                 interpolation: differential.Interpolation | differential.OriginInterpolation | None = None,
                  previous_run: Run | None = None) -> Run:
     """peak_pair_window_mV, when given, replaces s.peak_pair_window_mV in the run's copy of the settings."""
     if peak_pair_window_mV is not None:
@@ -457,7 +457,9 @@ def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: f
                            "capacity-weighted mean of the plateau potentials",
         "mid_capacity_voltage": "potential interpolated at half of the branch capacity",
         "voltage_hysteresis": "average charge voltage minus average discharge voltage of the same cycle",
-        "dqde": (f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid in monotone "
+        "dqde": ("Linear Q(V) resampling in measurement order, followed by finite differences. "
+                 "Signed derivative follows the potential direction. Branch spacing and support are exported."
+                 if isinstance(interpolation, differential.OriginInterpolation) else f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid in monotone "
                  f"measurement-order sections. Cleaning-gap limits: {interpolation.max_gap_mV:g} mV "
                  f"and {interpolation.max_excluded} consecutive excluded rows. Sign follows the potential direction."
                  if interpolation is not None else
@@ -575,6 +577,9 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
                         "interpolated_gap": bool(cv.reconstructed[i]) if cv.reconstructed is not None else False}
                        for i, (v, d) in enumerate(zip(cv.voltage_V, cv.dqdv)))
         write_csv(out / "dqde_curves.csv", crv)
+        if isinstance(run.interpolation, differential.OriginInterpolation):
+            write_csv(out / "interpolated_voltage_capacity.csv",
+                      [row for cycle, cv in dq_objs for row in differential.resampled_rows(cv, run.interpolation, run.dqde_mv)])
         write_csv(out / "dqde_peaks.csv", plateaus.peak_rows())        # every cycle: presence needs them all
         write_csv(out / "dqde_pairs.csv", plateaus.pair_rows())
         evo = run.all_cycles if o.evolution_cycles == "all" else selected

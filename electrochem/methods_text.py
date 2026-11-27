@@ -764,24 +764,33 @@ def paragraph(ctx: Context) -> str:
             parts.append(f"C-rates refer to the theoretical capacity of {qth:.4g} mAh g⁻¹ "
                          f"({s.electrons:g} e⁻ per formula unit, M = {s.molar_mass_g_mol:g} g mol⁻¹) and to the "
                          "mean current of each branch.")
+    interpolation = getattr(run, "interpolation", None)
+    spacing = ("a branch-specific uniform" if getattr(interpolation, "spacing", "") == "points"
+               else f"a {ctx.dqde_mv:g} mV")
     parts.append(f"Differential capacity dQ/dE was calculated per branch by linear interpolation of the cumulative "
-                 f"capacity on a {ctx.dqde_mv:g} mV potential grid and central differences, constant-voltage stages "
+                 f"capacity on {spacing} potential grid and central differences, constant-voltage stages "
                  f"excluded; peaks were located with a prominence threshold of {PROMINENCE_FRACTION * 100:g} % of the "
                  "branch maximum"
                  + f" and charge and discharge peaks of a cycle were paired within "
                  f"{getattr(s, 'peak_pair_window_mV', PEAK_PAIR_WINDOW_MV):g} mV"
                  + ". Peak potentials are descriptors of the measured curves at the applied rate.")
-    interpolation = getattr(run, "interpolation", None)
     if interpolation is not None:
         parts.append("Capacity was interpolated within monotone measurement-order segments. "
                      "Ambiguous voltage ranges and unsupported segments were withheld.")
-        if interpolation.max_gap_mV > 0:
+        if hasattr(interpolation, "spacing"):
+            parts.append("Voltage-only cleaning gaps within compatible stretches were reconstructed. "
+                         "The voltage-capacity CSV reports the effective grid and the estimated derivative bins.")
+        elif interpolation.max_gap_mV > 0:
             parts.append(f"Cleaning gaps were eligible for reconstruction within {interpolation.max_gap_mV:g} mV "
                          f"and {interpolation.max_excluded} consecutive excluded measurements. "
                          "Estimated derivative bins are flagged in dqde_curves.csv.")
     seg = getattr(run, "seg", None)
     branches = getattr(seg, "branches", None) or []
     parts.extend(_interruption_sentences(seg, branches))
-    parts.append("No smoothing, resampling or baseline correction was applied; the complete settings of the analysis "
-                 "are recorded in the settings.json file written with the results.")
+    if hasattr(interpolation, "spacing"):
+        parts.append("The uniform Q(V) grid was used for differential capacity only. No smoothing or baseline correction "
+                     "was applied. Analysis settings are recorded in settings.json.")
+    else:
+        parts.append("No smoothing, resampling or baseline correction was applied; the complete settings of the analysis "
+                     "are recorded in the settings.json file written with the results.")
     return " ".join(parts) + "\n\nReference: " + citation.plain()

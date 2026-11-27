@@ -118,7 +118,8 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
         cols += [list(map(float, d)), list(map(float, cv.voltage_V))]
         ln += ["dQ/dE", elabel]
         un += ["a.u." if dqde_units == "au" else cv.basis, "V"]
-        cm += [f"cycle {c} {cv.direction}, {bin_mV:g} mV bins"] * 2
+        spacing = cv.bin_mV if cv.origin_style else bin_mV
+        cm += [f"cycle {c} {cv.direction}, {spacing:g} mV bins"] * 2
     _write_origin_csv(odir / "dqde_wide.csv", cols, ln, un, cm)
 
     # overview
