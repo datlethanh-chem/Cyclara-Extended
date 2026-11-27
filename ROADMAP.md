@@ -16,6 +16,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 5.7 | Apparent stoichiometric composition | Implemented in `5665f29`. Coulometric composition profiles, compatible dual axes, dataset-specific anchors, and publication/CSV export. |
 | 5.8 | GUI ergonomics and detachable plots | Implemented in `9254651`. Focus controls, persistent panels, linked and independent plot windows, curve editing and Origin-ready XY clipboard. |
 | 6.1 | Advanced Figures | Curve and axis editing, plot appearance transfer, project style presets, regular multi-panel layouts and matching numerical exports. |
+| 6.1.1 | Figure and GUI refinement | Arrow-only panel folds, compact plot controls, effective-value property editors, scientific typography, and clean publication defaults. |
 | 6.2 | Origin integration and batch export | Editable multi-cell Origin graphs and worksheets, templates, batch publication exports and assessment of updating linked Origin data. |
 | 7 | Advanced electrochemical analysis | Peak tracking, capacity contributions, voltage hysteresis and scientific summary tables. |
 | 8 | Research workflow automation | Analysis templates, batch processing, metadata editing and project recovery. |

@@ -413,6 +413,7 @@ def composition_axes(ax, axes, transform, title):
         top.tick_params(axis="x", labelsize=axes.font_size, direction="in")
         ticks(top.xaxis, abs(np.diff(forward(ax.get_xlim()))[0]), axes.top_major, axes.top_minor)
         ax.tick_params(axis="x", which="both", top=False)
+        return top
 
 
 def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
@@ -550,13 +551,6 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     for color, c, br, cv in curves:
         lab = f"Cycle {c}" if c not in seen else None
         seen.add(c)
-        if cv.reconstructed is not None and cv.reconstructed.any():
-            x, y = cv.voltage_V, cv.dqdv / norm
-            if orientation == "vertical":
-                x, y = y, x
-            ax.scatter(x[cv.reconstructed], y[cv.reconstructed], facecolors="none", edgecolors=color,
-                       linewidths=.6, s=12, zorder=4,
-                       label="Reconstructed" if not any(line.get_label() == "Reconstructed" for line in ax.collections) else None)
         if orientation == "vertical":
             ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab)
         else:
@@ -575,6 +569,10 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     ncol = _ncol(n, ax, f"Cycle {max(c for c, _ in sel)}" if sel else "Cycle 1")
     grid_label = ("Uniform Q(V) resampling" if any(cv.origin_style for _, _, _, cv in curves)
                   else f"{bin_mV:g} mV bins")
+    processing = [grid_label]
+    if any(cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, cv in curves):
+        processing.append("Numerical curves include reconstructed dQ/dV bins.")
+    fig._cyclara_processing = [*getattr(fig, "_cyclara_processing", ()), *processing]
     if orientation == "vertical":
         box(ax, lab, potential_label(tab, s))
         lim = (scale / norm) * 1.12
@@ -599,25 +597,21 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
             ax.text(xt, y_arrow + 0.012, text, transform=ax.transAxes, ha="center", va="bottom",
                     fontsize=_J.small_pt)
         if n and legend:
-            legend_band(ax, n, ncol, "bottom", title=True)
+            legend_band(ax, n, ncol, "bottom")
         top = ax.get_ylim()[1]
         zero, = ax.plot([0, 0], [data_lo, top], color=GREY, linewidth=0.5, zorder=1)   # from the data up, not
         zero.set_gid("zero")                                                          # through the legend band
         ax.set_ylim(ax.get_ylim())
         if n and legend:
             h, l_ = ax.get_legend_handles_labels()
-            place_legend(ax, h, l_, ("lower left", "lower right"), ncol=ncol, title=grid_label,
+            place_legend(ax, h, l_, ("lower left", "lower right"), ncol=ncol,
                          alignment="left")
-        elif n:
-            provenance = " · open circles: reconstructed" if any(
-                cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, cv in curves) else ""
-            _corner_note(ax, grid_label + provenance)
     else:
         box(ax, potential_label(tab, s), lab)
         ax.axhline(0, color=GREY, linewidth=0.5, zorder=1)
         if n:
-            legend_band(ax, n, ncol, "top", title=True)
-            ax.legend(loc="upper left", ncol=ncol, title=grid_label, alignment="left")
+            legend_band(ax, n, ncol, "top")
+            ax.legend(loc="upper left", ncol=ncol, alignment="left")
     return fig
 
 
@@ -1245,6 +1239,9 @@ def check_figure(fig, journal: str = "nature") -> list[Check]:
     r = fig.canvas.get_renderer()
     W, H = fig.get_size_inches() / MM
     fb = fig.bbox
+
+    for note in dict.fromkeys(getattr(fig, "_cyclara_processing", ())):
+        out.append(Check("derivative processing", "skip", note))
 
     # size
     match = [k for k, v in j.widths_mm.items() if abs(v - W) < 0.05]

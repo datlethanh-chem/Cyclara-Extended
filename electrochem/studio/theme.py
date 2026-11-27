@@ -514,6 +514,41 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
             path.moveTo(x, 20); path.lineTo(x, 20 - h)
     elif name == "info":
         path.addEllipse(QPointF(12, 12), 9, 9); path.moveTo(12, 11); path.lineTo(12, 16.5); path.moveTo(12, 7.6); path.lineTo(12, 7.8)
+    elif name in ("fit", "focus"):
+        for x, y, dx, dy in ((4, 4, 1, 1), (20, 4, -1, 1), (4, 20, 1, -1), (20, 20, -1, -1)):
+            path.moveTo(x, y + dy * 5); path.lineTo(x, y); path.lineTo(x + dx * 5, y)
+    elif name in ("select", "zoom"):
+        path.addRect(4, 4, 16, 16)
+        if name == "select":
+            pen.setStyle(Qt.DashLine); p.setPen(pen)
+        else:
+            path.moveTo(8, 12); path.lineTo(16, 12); path.moveTo(12, 8); path.lineTo(12, 16)
+    elif name == "pan":
+        path.moveTo(12, 3); path.lineTo(12, 21); path.moveTo(3, 12); path.lineTo(21, 12)
+        for x, y, dx, dy in ((12, 3, 0, 1), (12, 21, 0, -1), (3, 12, 1, 0), (21, 12, -1, 0)):
+            path.moveTo(x + dx * 4 - dy * 3, y + dy * 4 - dx * 3)
+            path.lineTo(x, y)
+            path.lineTo(x + dx * 4 + dy * 3, y + dy * 4 + dx * 3)
+    elif name == "detach":
+        path.moveTo(12, 5); path.lineTo(19, 5); path.lineTo(19, 12)
+        path.moveTo(19, 5); path.lineTo(11, 13)
+        path.moveTo(8, 7); path.lineTo(5, 7); path.lineTo(5, 19); path.lineTo(17, 19); path.lineTo(17, 16)
+    elif name == "properties":
+        for y in (6, 12, 18):
+            path.moveTo(4, y); path.lineTo(20, y)
+            x = 9 if y == 12 else 15
+            path.moveTo(x, y - 2); path.lineTo(x, y + 2)
+    elif name in ("annotation", "cursor"):
+        path.moveTo(4, 6 if name == "annotation" else 12); path.lineTo(20, 6 if name == "annotation" else 12)
+        path.moveTo(12, 6 if name == "annotation" else 4); path.lineTo(12, 20)
+    elif name == "copy":
+        path.addRect(8, 8, 12, 12)
+        path.moveTo(5, 16); path.lineTo(4, 16); path.lineTo(4, 4); path.lineTo(16, 4); path.lineTo(16, 5)
+    elif name == "more":
+        for x in (5, 12, 19):
+            path.addEllipse(QPointF(x, 12), 1, 1)
+    elif name == "save":
+        path.addRect(4, 4, 16, 16); path.addRect(8, 4, 8, 5); path.addRect(8, 13, 8, 7)
     elif name == "chevron-down":
         path.moveTo(6, 9.5); path.lineTo(12, 15.5); path.lineTo(18, 9.5)
     elif name == "chevron-up":

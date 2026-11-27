@@ -336,12 +336,7 @@ def implausible_capacity(rec) -> str | None:
 
 
 class Results(QWidget):
-    """The result tables under the plots, as a drawer: a row of tabs that can fold the tables away.
-
-    Folded, only the tab row stays (one line), so a short window gives the plots the room;
-    clicking a tab, the chevron or Ctrl+J opens it again. The API mirrors the QTabWidget it
-    replaces (addTab, setTabText, currentWidget, currentIndex, setCurrentIndex, count, widget).
-    """
+    """Tabbed result tables that report folding to the workspace splitter."""
     cycleActivated = Signal(int)
     collapsedChanged = Signal(bool)
 
@@ -359,7 +354,7 @@ class Results(QWidget):
         self.toggle.setAutoRaise(True)
         self.toggle.setIconSize(QSize(16, 16))
         self.toggle.clicked.connect(lambda: self.set_collapsed(not self.collapsed))
-        head = QHBoxLayout(); head.setContentsMargins(0, 0, 0, 0); head.setSpacing(4)
+        head = self.header = QHBoxLayout(); head.setContentsMargins(0, 0, 0, 0); head.setSpacing(4)
         head.addWidget(self.bar, 1)                 # the whole row: a tab whose text grows is never cut off
         head.addWidget(self.toggle, 0, Qt.AlignVCenter)
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)

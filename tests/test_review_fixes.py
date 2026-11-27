@@ -540,6 +540,19 @@ def test_finding26_nothing_is_cut_off_from_the_smallest_window_up(app, win, size
     win.resize(*size); pump(app)
     assert (win.width(), win.height()) == size
     assert _cut_off(win, app) == []
+    if size == (1024, 600):
+        win.act["menu_bar"].trigger()
+        assert win.menubar.isHidden() and win.menu_button.isVisible()
+        win.act["menu_bar"].trigger()
+        assert win.menubar.isVisible()
+        win.show_view(win.stack.indexOf(win.studio))
+        win.studio.list_panel.button.click()
+        assert win.studio.side_panel.isHidden() and not win.studio.check_panel.isHidden()
+        assert win.studio.list_panel.maximumWidth() == 16 and not win.studio.list_panel.button.text()
+        win.studio.checks_panel.button.click()
+        win.studio.list_panel.button.click()
+        assert not win.studio.side_panel.isHidden() and win.studio.check_panel.isHidden()
+        assert win.settings.value("panels/figure_checks") == "hide"
 
 
 def test_the_overview_arranges_its_panels_for_the_room(app):
@@ -557,10 +570,10 @@ def test_the_tables_fold_on_a_low_window_and_come_back(app, win):
     open_cb5(win, app, {"charge": "ox"}, {"configuration": "full"})
     win.resize(1480, 920); pump(app)
     assert not win.results.collapsed and win.act["tables"].isChecked()
-    win.resize(1280, 640); pump(app)                           # low: folded to the tab row
+    win.resize(1280, 640); pump(app)
     assert win.results.collapsed and not win.act["tables"].isChecked()
-    assert win.lower.height() <= win.results.header_height() + 16
-    win.results.bar.tabBarClicked.emit(1)                      # a tab click opens the drawer
+    assert win.lower.isHidden() and win.numerical_panel.height() <= 16
+    win.numerical_panel.button.click()
     assert not win.results.collapsed
     win.act["tables"].trigger()                                # Ctrl+J folds it again
     assert win.results.collapsed
@@ -568,8 +581,8 @@ def test_the_tables_fold_on_a_low_window_and_come_back(app, win):
     assert win.results.collapsed
     win.act["tables"].trigger(); pump(app)
     assert not win.results.collapsed
-    win.resize(1280, 640); pump(app); win.resize(1480, 920); pump(app)   # folded by the window: unfolds with it
-    assert not win.results.collapsed
+    win.resize(1280, 640); pump(app)
+    assert not win.results.collapsed  # a manual preference also overrides compact-window folding
 
 
 def test_the_window_fits_the_screen_and_remembers_its_place(app, win):

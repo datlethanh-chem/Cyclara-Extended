@@ -1,12 +1,54 @@
 """Compact property dialogs and undo for comparison plot editing."""
-from PySide6.QtGui import QColor, QUndoCommand
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QUndoCommand
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 
-def edit_fields(parent, title, fields, values, validate):
+from .plot_edit import AxisOptions, CurveOptions, SYMBOLS
+
+
+def plot_button(icon, label, handler=None, button=None):
+    from . import theme
+
+    button = QToolButton() if button is None else button
+    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+    button.setIcon(theme.icon(icon, size=16))
+    button.setIconSize(QSize(16, 16))
+    button.setAccessibleName(label)
+    button.setToolTip(label)
+    if handler is not None:
+        button.clicked.connect(handler)
+    return button
+
+
+def style_icon(field, value):
+    import pyqtgraph as pg
+    from pyqtgraph.graphicsItems.ScatterPlotItem import drawSymbol
+
+    tile = QPixmap(80, 36)
+    tile.setDevicePixelRatio(2)
+    tile.fill(Qt.transparent)
+    painter = QPainter(tile)
+    painter.setRenderHint(QPainter.Antialiasing)
+    color = QColor("#527fba")
+    if field == "line" and value in ("-", "--", ":", "-."):
+        modes = {"-": Qt.SolidLine, "--": Qt.DashLine, ":": Qt.DotLine, "-.": Qt.DashDotLine}
+        painter.setPen(QPen(color, 1.7, modes[value]))
+        painter.drawLine(3, 9, 37, 9)
+    elif field == "symbol" and value in SYMBOLS and SYMBOLS[value][0]:
+        painter.translate(20, 9)
+        drawSymbol(painter, SYMBOLS[value][0], 11, pg.mkPen(color), pg.mkBrush(color))
+    elif field == "filled" and value is not None:
+        painter.translate(20, 9)
+        drawSymbol(painter, "o", 11, pg.mkPen(color), pg.mkBrush(color if value else None))
+    painter.end()
+    return QIcon(tile)
+
+
+def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
@@ -17,37 +59,68 @@ def edit_fields(parent, title, fields, values, validate):
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         layout.addWidget(scroll)
-        dialog.resize(min(600, parent.screen().availableGeometry().width() - 50),
-                      min(560, parent.screen().availableGeometry().height() - 70))
+        room = dialog.screen().availableGeometry()
+        dialog.resize(min(600, room.width() - 50), min(560, room.height() - 70))
     else:
         layout.addWidget(body)
-    readers = {}
+    readers, baselines = {}, {}
+    effective = effective or {}
     for name, label, kind in fields:
-        value = values.get(name)
+        original = values.get(name)
+        value = effective.get(name, original)
+        inherited = value != original and name not in mixed
         if kind is bool:
             widget = QCheckBox()
-            widget.setChecked(bool(value))
+            if name in mixed:
+                widget.setTristate(True)
+                widget.setCheckState(Qt.PartiallyChecked)
+            else:
+                widget.setChecked(bool(value))
+            read = widget.checkState
             readers[name] = widget.isChecked
         elif isinstance(kind, dict):
             widget = QComboBox()
+            if name in ("symbol", "line", "filled"):
+                widget.setIconSize(QSize(40, 18))
             for key, text in kind.items():
-                widget.addItem(text, key)
-            widget.setCurrentIndex(list(kind).index(value))
+                if name in ("symbol", "line", "filled"):
+                    widget.addItem(style_icon(name, key), text, key)
+                else:
+                    widget.addItem(text, key)
+            widget.setPlaceholderText("Mixed" if name in mixed else "Automatic")
+            widget.setCurrentIndex(list(kind).index(value) if name not in mixed and value in kind else -1)
+            read = widget.currentIndex
             readers[name] = widget.currentData
         else:
-            entry = QLineEdit("" if value is None else str(value))
-            readers[name] = lambda w=entry, t=kind: w.text() if t in (str, "color") else (
-                t(w.text()) if w.text().strip() else None)
+            entry = QLineEdit("" if value is None or name in mixed else str(value))
+            if name in mixed:
+                entry.setPlaceholderText("Mixed")
+            def read_entry(w=entry, t=kind):
+                return w.text() if t in (str, "color", "scientific") else (
+                    t(w.text()) if w.text().strip() else None)
+            read = entry.text
+            readers[name] = read_entry
             widget = entry
-            if kind == "color":
+            if kind in ("color", "scientific") or inherited:
                 widget = QWidget()
                 row = QHBoxLayout(widget)
                 row.setContentsMargins(0, 0, 0, 0)
-                pick = QPushButton("Choose…")
-                pick.clicked.connect(lambda _=False, field=entry: choose_color(dialog, field))
-                entry.setPlaceholderText("#rrggbb or blank")
+                row.setSpacing(3)
                 row.addWidget(entry)
-                row.addWidget(pick)
+                if kind == "color":
+                    pick = QPushButton("Choose…")
+                    pick.clicked.connect(lambda _=False, field=entry: choose_color(dialog, field))
+                    row.addWidget(pick)
+                if kind == "scientific":
+                    for tag, icon in (("sub", "x₂"), ("sup", "x²")):
+                        button = QToolButton()
+                        button.setText(icon)
+                        button.setToolTip("Format selection as subscript" if tag == "sub" else "Format selection as superscript")
+                        button.clicked.connect(lambda _=False, field=entry, tag=tag: format_selection(field, tag))
+                        row.addWidget(button)
+        if inherited:
+            label += " (inherited)"
+        baselines[name] = read, read()
         form.addRow(label, widget)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     layout.addWidget(buttons)
@@ -55,7 +128,13 @@ def edit_fields(parent, title, fields, values, validate):
 
     def accept():
         try:
-            result.append(validate({key: read() for key, read in readers.items()}))
+            changed = {key: read() for key, read in readers.items()
+                       if baselines[key][0]() != baselines[key][1]}
+            if changed_only and not changed:
+                dialog.accept()
+                return
+            result.append(validate(changed if changed_only else {
+                key: changed.get(key, values.get(key)) for key in readers}))
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check the plot properties", str(exc))
             return
@@ -66,6 +145,47 @@ def edit_fields(parent, title, fields, values, validate):
     return result[0] if dialog.exec() else None
 
 
+def format_selection(field, tag):
+    selection = field.selectedText()
+    if selection:
+        field.insert(f"<{tag}>{selection}</{tag}>")
+        field.setFocus()
+
+
+def edit_curves(parent, title, options, effective):
+    initial = options[0].model_dump()
+    fields = [row for row in CURVE_FIELDS if len(options) == 1 or row[0] != "label"]
+    mixed = {key for key in initial if any(row[key] != effective[0][key] for row in effective[1:])}
+    return edit_fields(parent, title, fields, initial,
+                       lambda changes: [CurveOptions.model_validate(style.model_dump() | changes) for style in options],
+                       effective=effective[0], mixed=mixed, changed_only=True)
+
+
+def edit_axis_options(parent, title, settings, effective, extra=()):
+    def validate(changes):
+        if {"low", "high"} & changes.keys():
+            for key in ("low", "high"):
+                changes.setdefault(key, effective.get(key, getattr(settings, key)))
+            if changes["low"] is None or changes["high"] is None:
+                changes.update(low=None, high=None)
+        return AxisOptions.model_validate(settings.model_dump() | changes)
+    return edit_fields(parent, title, (*AXIS_FIELDS, *extra), settings.model_dump(), validate,
+                       effective=effective, changed_only=True)
+
+
+def pg_axis_values(widget, direction, current):
+    name = "bottom" if direction == "x" else "left"
+    axis = widget.getAxis(name)
+    low, high = widget.viewRange()[0 if direction == "x" else 1]
+    major = axis.tickSpacing(low, high, max(1, axis.width() if direction == "x" else axis.height()))
+    if current.logarithmic:
+        low, high = 10 ** low, 10 ** high
+    return {"label": current.label or axis.labelText, "low": current.low if current.low is not None else low,
+            "high": current.high if current.high is not None else high,
+            "interval": current.interval or (major[0][0] if major and not current.logarithmic else None)}
+
+
+
 def choose_color(parent, field):
     color = QColorDialog.getColor(QColor(field.text()), parent)
     if color.isValid():
@@ -73,7 +193,7 @@ def choose_color(parent, field):
 
 
 AXIS_FIELDS = (
-    ("label", "Display label", str), ("low", "Minimum (blank for auto)", float),
+    ("label", "Display label", "scientific"), ("low", "Minimum (blank for auto)", float),
     ("high", "Maximum (blank for auto)", float), ("interval", "Major tick interval", float),
     ("minor", "Minor ticks", bool), ("minor_interval", "Minor tick interval", float),
     ("direction", "Tick direction", {"in": "Inward", "out": "Outward"}),
@@ -81,29 +201,35 @@ AXIS_FIELDS = (
     ("logarithmic", "Logarithmic scale", bool),
 )
 CURVE_FIELDS = (
-    ("label", "Legend label", str), ("color", "Color", "color"), ("width", "Line width", float),
+    ("label", "Legend label", "scientific"), ("color", "Color", "color"), ("width", "Line width", float),
     ("line", "Line style", {"default": "Default", "-": "Solid", "--": "Dashed", ":": "Dotted",
                             "-.": "Dash-dot", "none": "No line"}),
     ("visible", "Show curve", bool),
     ("symbol", "Symbol", {key: key.capitalize() for key in
-                           ("default", "none", "circle", "square", "triangle", "diamond", "cross", "plus")}),
+                           ("default", *SYMBOLS)}),
     ("filled", "Fill", {None: "Default", True: "Filled", False: "Open"}),
     ("edge_color", "Symbol edge color", "color"), ("edge_width", "Symbol edge width", float),
     ("legend_order", "Legend sort order", int), ("size", "Symbol size", float), ("every", "One symbol every N points", int), ("opacity", "Opacity (0 to 1)", float),
 )
 GENERAL_FIELDS = (
-    ("title", "Plot title", str), ("font", "Font family", str), ("font_size", "Font size (pt)", int),
+    ("title", "Plot title", "scientific"), ("font", "Font family", str), ("font_size", "Font size (pt)", int),
     ("background", "Plot background", "color"),
     ("legend", "Legend", {v: v.capitalize() for v in
                           ("default", "upper left", "upper right", "lower left", "lower right", "hidden")}),
     ("legend_font_size", "Legend font size (pt)", int),
+    ("legend_title", "Legend title", "scientific"),
     ("frame", "Axis frame", {"full": "Rectangular", "left-bottom": "Left and bottom"}),
     ("grid", "Grid", {None: "Default", True: "Shown", False: "Hidden"}),
+)
+TEXT_FIELDS = (
+    ("family", "Font family", str), ("size", "Font size (pt)", int), ("color", "Text color", "color"),
+    ("bold", "Bold", {None: "Inherited", True: "Bold", False: "Normal"}),
+    ("italic", "Italic", {None: "Inherited", True: "Italic", False: "Upright"}),
 )
 ANNOTATION_FIELDS = (
     ("kind", "Type", {"text": "Text", "vertical": "Vertical line", "horizontal": "Horizontal line",
                       "x-range": "Shaded X range"}),
-    ("x", "X / range start", float), ("y", "Y", float), ("end", "Range end", float), ("text", "Text", str),
+    ("x", "X / range start", float), ("y", "Y", float), ("end", "Range end", float), ("text", "Text", "scientific"), ("visible", "Show annotation", bool),
 )
 
 

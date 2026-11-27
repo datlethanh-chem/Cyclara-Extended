@@ -29,7 +29,10 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
+import pyqtgraph as pg
 
+from .panels import CompactLabel, Panel
+from .plot_controls import plot_button
 from .. import __author__, __url__, __version__, methods_text, origin_export, workflow
 from ..cycling import cycle_capacity
 from ..metadata import _raw_header, exported_from
@@ -518,8 +521,7 @@ class MainWindow(QMainWindow):
         self.plot_windows = []
         self.plot_focus = False
         self.panel_preferences = {name: self.settings.value(f"panels/{name}", None)
-                                  for name in ("files", "cell_info", "cycles", "results",
-                                               "comparison_cells", "comparison_tools")}
+                                  for name in self.PLOT_PANELS}
         self._next_color = 0
         self._analysis_sequence = 0
         self._exports = 0
@@ -600,8 +602,8 @@ class MainWindow(QMainWindow):
 
         # top bar: the mark (About), the menus (in the bar on Windows and Linux, in the system bar on macOS),
         # opening, undo, search, the readiness pill, theme and export
-        bar = QWidget(); bar.setObjectName("Bar"); bar.setFixedHeight(54)
-        b = QHBoxLayout(bar); b.setContentsMargins(10, 8, 14, 8); b.setSpacing(6)
+        bar = QWidget(); bar.setObjectName("Bar"); bar.setFixedHeight(46)
+        b = QHBoxLayout(bar); b.setContentsMargins(8, 4, 10, 4); b.setSpacing(6)
         self.mark = QToolButton()
         self.mark.setIconSize(QSize(26, 26))
         self.mark.setStyleSheet("padding: 3px;")
@@ -622,6 +624,12 @@ class MainWindow(QMainWindow):
             self.menubar.setObjectName("Inline")       # in the top bar: no extra row above it
             b.addWidget(self.menubar, 0, Qt.AlignVCenter)
             b.addSpacing(6)
+        self.menu_button = QToolButton()
+        self.menu_button.setText("☰")
+        self.menu_button.setToolTip("Application menu (Ctrl+Shift+M toggles the menu bar)")
+        self.menu_button.setAccessibleName("Application menu")
+        self.menu_button.setPopupMode(QToolButton.InstantPopup)
+        b.addWidget(self.menu_button)
         self.btn_open = self._tool("Open", "file", self.open_files, f"Open files ({sc(QKeySequence.Open)})")
         self.btn_folder = self._tool("Folder", "folder", self.open_folder, f"Open a folder ({sc('Ctrl+Shift+O')})")
         b.addWidget(self.btn_open); b.addWidget(self.btn_folder)
@@ -653,10 +661,10 @@ class MainWindow(QMainWindow):
         v.addWidget(bar)
 
         # body
-        split = QSplitter(Qt.Horizontal); split.setHandleWidth(6); split.setChildrenCollapsible(False)
+        split = QSplitter(Qt.Horizontal); split.setHandleWidth(3); split.setChildrenCollapsible(False)
         self.main_split = split
         body = QWidget(); body.setObjectName("Frame")
-        bl = QHBoxLayout(body); bl.setContentsMargins(10, 10, 10, 6); bl.addWidget(split)
+        bl = QHBoxLayout(body); bl.setContentsMargins(4, 4, 4, 3); bl.addWidget(split)
         v.addWidget(body, 1)
 
         left = QFrame(); left.setObjectName("Panel"); left.setMinimumWidth(210); left.setMaximumWidth(340)
@@ -668,7 +676,9 @@ class MainWindow(QMainWindow):
         self.files.setContextMenuPolicy(Qt.CustomContextMenu)
         self.files.customContextMenuRequested.connect(self._file_menu)
         ll.addWidget(self.files, 1)
-        split.addWidget(left)
+        self.files_panel = Panel(left, "Files", edge="left")
+        self.files_panel.toggled.connect(lambda on: self._set_panel("files", on))
+        split.addWidget(self.files_panel)
 
         # centre: home (0), the workspace (1), the reading screen (2)
         self.centre = FadeStack()
@@ -676,14 +686,15 @@ class MainWindow(QMainWindow):
         self.centre.addWidget(self.empty)
         work = QWidget(); work.setObjectName("Frame")
         wl = QVBoxLayout(work); wl.setContentsMargins(6, 0, 6, 0); wl.setSpacing(8)
-        tl = QVBoxLayout(); tl.setSpacing(1)
-        self.title = QLabel(""); self.title.setProperty("role", "title")
-        self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.meta = QLabel(""); self.meta.setProperty("role", "secondary")
-        self.meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        tl.addWidget(self.title); tl.addWidget(self.meta)
-        wl.addLayout(tl)
-        head = QHBoxLayout(); head.setContentsMargins(0, 2, 0, 0)
+        head = QHBoxLayout(); head.setContentsMargins(0, 0, 0, 0); head.setSpacing(3)
+        self.title = CompactLabel()
+        self.title.setStyleSheet("font-weight: 600;")
+        self.title.setMaximumWidth(180)
+        self.title.setTextFormat(Qt.PlainText)
+        self.meta = CompactLabel()
+        self.meta.setTextFormat(Qt.PlainText)
+        self.meta.setProperty("role", "muted")
+        head.addWidget(self.title, 1)
         seg = QWidget(); seg.setObjectName("Segmented")
         sg = QGridLayout(seg); sg.setContentsMargins(3, 3, 3, 3); sg.setSpacing(2)
         self.view_buttons = QButtonGroup(self)
@@ -691,7 +702,7 @@ class MainWindow(QMainWindow):
             tb = QToolButton(); tb.setText(n); tb.setCheckable(True); tb.setChecked(k == 0)
             shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
             tb.setToolTip(f"{n} ({sc(shortcut)})")
-            tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 30)
+            tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 16)
             if n == "Figures":
                 tb.setIcon(theme.icon("figure")); tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
                 tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 54)
@@ -699,29 +710,24 @@ class MainWindow(QMainWindow):
             tb.clicked.connect(lambda _=False, k=k: self.show_view(k))
             self.view_buttons.addButton(tb, k); sg.addWidget(tb, 0, k)
         head.addWidget(seg)
-        self.panel_button = QToolButton()
-        self.panel_button.setText("Panels")
+        self.panel_button = plot_button("more", "More plot controls and panel visibility")
         self.panel_button.setPopupMode(QToolButton.InstantPopup)
         head.addWidget(self.panel_button)
-        self.detach_button = QToolButton()
-        self.detach_button.setText("↗")
-        self.detach_button.setAccessibleName("Open in Separate Window")
-        self.detach_button.setToolTip("Open in Separate Window")
-        self.detach_button.clicked.connect(lambda: self.open_plot_window())
+        self.detach_button = plot_button("detach", "Open in Separate Window", lambda: self.open_plot_window())
         head.addWidget(self.detach_button)
-        head.addSpacing(4)
+        head.addWidget(plot_button("focus", "Focus Plot", lambda: self.act["focus_plot"].trigger()))
+        head.addWidget(plot_button("fit", "Fit plot", self.fit_view))
         self.stale = QLabel("Updating for your last answer: until it is done, plots and tables show your previous answers")
         self.stale.setProperty("role", "provisional")
         self.stale.setWordWrap(True)
         self.stale.hide()
         head.addWidget(self.stale, 1)
-        head.addStretch(0)
         wl.addLayout(head)
 
-        vsplit = QSplitter(Qt.Vertical); vsplit.setHandleWidth(6); vsplit.setChildrenCollapsible(False)
+        vsplit = QSplitter(Qt.Vertical); vsplit.setHandleWidth(3); vsplit.setChildrenCollapsible(False)
         self.vsplit = vsplit
         upper = QFrame(); upper.setObjectName("Panel")
-        ul = QVBoxLayout(upper); ul.setContentsMargins(12, 10, 12, 8); ul.setSpacing(6)
+        ul = QVBoxLayout(upper); ul.setContentsMargins(4, 4, 4, 2); ul.setSpacing(2)
         self.stack = FadeStack()
         self.views = []
         for n, cls in VIEWS:
@@ -752,13 +758,16 @@ class MainWindow(QMainWindow):
         self.comparison.compositionRequested.connect(self._edit_composition)
         self.comparison.differentialRequested.connect(self.set_differential_settings)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
+        self.comparison.cells_panel.toggled.connect(lambda on: self._set_panel("comparison_cells", on))
+        self.comparison.analysis_panel.toggled.connect(lambda on: self._set_panel("comparison_tools", on))
+        self.studio.list_panel.toggled.connect(lambda on: self._set_panel("figure_list", on))
+        self.studio.checks_panel.toggled.connect(lambda on: self._set_panel("figure_checks", on))
         self.stack.addWidget(self.comparison)
         saved_table = self.settings.value("panels/comparison_height", 0, type=int)
         if saved_table:
             self.comparison.split.setSizes([saved_table, 400])
             self.comparison._initial_table_size = True
-        self.comparison.split.splitterMoved.connect(lambda *_: self.settings.setValue(
-            "panels/comparison_height", self.comparison.split.sizes()[0]))
+        self.comparison.split.splitterMoved.connect(lambda *_: self._save_comparison_height())
         self.cleaning = CleaningView(self.undo, self.open_records)
         self.cleaning.applyRequested.connect(self._apply_cleaning)
         self.cleaning.processingRequested.connect(self._edit_differential)
@@ -795,7 +804,9 @@ class MainWindow(QMainWindow):
         self.strip.focusChanged.connect(self.set_focus_cycle)
         self.strip.propertiesRequested.connect(self._cycle_plot_menu)
         sr.addWidget(self.strip)
-        ul.addWidget(self.strip_row)
+        self.cycles_panel = Panel(self.strip_row, "Cycles bar", edge="bottom")
+        self.cycles_panel.toggled.connect(lambda on: self._set_panel("cycles", on))
+        ul.addWidget(self.cycles_panel)
         vsplit.addWidget(upper)
         lower = QFrame(); lower.setObjectName("Panel")
         self.lower = lower
@@ -804,7 +815,11 @@ class MainWindow(QMainWindow):
         self.results.cycleActivated.connect(self.set_focus_cycle)
         self.results.collapsedChanged.connect(self._tables_folded)
         lo.addWidget(self.results)
-        vsplit.addWidget(lower)
+        self.numerical_panel = Panel(lower, "Numerical results")
+        self.results.toggle.hide()
+        self.results.header.insertWidget(1, self.meta, 1)
+        self.numerical_panel.toggled.connect(self.toggle_tables)
+        vsplit.addWidget(self.numerical_panel)
         vsplit.setSizes([640, 220])
         vsplit.setStretchFactor(0, 3)
         wl.addWidget(vsplit, 1)
@@ -819,7 +834,9 @@ class MainWindow(QMainWindow):
         self.inspector = Inspector()
         self.inspector.answersChanged.connect(self._answer)
         self.inspector.clearRestored.connect(self._clear_restored)
-        split.addWidget(self.inspector)
+        self.info_panel = Panel(self.inspector, "Cell Info", edge="right")
+        self.info_panel.toggled.connect(lambda on: self._set_panel("cell_info", on))
+        split.addWidget(self.info_panel)
         split.setSizes([self.settings.value("panels/files_width", 250, type=int), 900,
                         self.settings.value("panels/info_width", 340, type=int)])
         split.setStretchFactor(1, 1)
@@ -871,7 +888,8 @@ class MainWindow(QMainWindow):
             button.style().unpolish(button)
             button.style().polish(button)
             extra = (12 if compact else 30) + (24 if button is self.figures_button else 0)
-            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + extra)
+            button.setMinimumWidth(max(button.fontMetrics().horizontalAdvance(button.text()) + extra,
+                                       button.minimumSizeHint().width()))
 
     def _restyle_chrome(self):
         """Everything in the frame whose colour is drawn rather than styled: icons and the mark."""
@@ -939,6 +957,7 @@ class MainWindow(QMainWindow):
             act(f"view{k}", f"Show {n}", shortcut, lambda _=False, k=k: self.show_view(k))
         act("detach", "Open in Separate Window", "", lambda: self.open_plot_window())
         act("focus_plot", "Focus Plot", "Ctrl+Shift+J", self._focus_plot, checkable=True)
+        act("menu_bar", "Show menu bar", "Ctrl+Shift+M", self._set_menu_bar, checkable=True)
         for panel, title in self.PLOT_PANELS.items():
             act(f"panel_{panel}", title, "", lambda on, p=panel: self._set_panel(p, on), checkable=True)
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
@@ -995,9 +1014,16 @@ class MainWindow(QMainWindow):
         panels.addActions(panel_actions)
         quick_panels = styled_menu(QMenu(self.panel_button))
         quick_panels.addActions([A["focus_plot"], A["detach"]])
+        quick_panels.addAction("Pan plots", lambda: self._mouse_mode(pg.ViewBox.PanMode))
+        quick_panels.addAction("Zoom box", lambda: self._mouse_mode(pg.ViewBox.RectMode))
         quick_panels.addSeparator()
         quick_panels.addActions(panel_actions)
         self.panel_button.setMenu(quick_panels)
+        v.addAction(A["menu_bar"])
+        compact_menu = styled_menu(QMenu(self.menu_button))
+        compact_menu.aboutToShow.connect(lambda: self._populate_compact_menu(compact_menu))
+        self.menu_button.setMenu(compact_menu)
+        self._set_menu_bar(self.settings.value("panels/menu_bar", True, type=bool))
         cm = styled_menu(v.addMenu("Cycles")); cm.addActions([A[k] for k in self._cycle_keys])
         v.addSeparator()
         v.addActions([A["theme"], A["fullscreen"]])
@@ -1705,6 +1731,18 @@ class MainWindow(QMainWindow):
             self._show_record()
             self.project.changed()
 
+    def _populate_compact_menu(self, menu):
+        menu.clear()
+        menu.addAction(self.act["menu_bar"])
+        menu.addSeparator()
+        menu.addActions(self.menubar.actions())
+
+    def _set_menu_bar(self, shown):
+        self.menubar.setVisible(shown)
+        self.menu_button.setVisible(not shown)
+        self.settings.setValue("panels/menu_bar", shown)
+        self.act["menu_bar"].setChecked(shown)
+
     PLOT_PANELS = {
         "files": "Files and project navigation",
         "cell_info": "Cell Info",
@@ -1712,11 +1750,15 @@ class MainWindow(QMainWindow):
         "results": "Numerical results",
         "comparison_cells": "Comparison cells",
         "comparison_tools": "Comparison tools",
+        "figure_list": "Figure List",
+        "figure_checks": "Figure Checks",
     }
 
     def _set_panel(self, name, visible):
         self._save_panel_sizes()
         self.panel_preferences[name] = "show" if visible else "hide"
+        if name == "results":
+            self.results.set_collapsed(not visible)
         self.settings.setValue(f"panels/{name}", self.panel_preferences[name])
         self._panels()
 
@@ -1767,9 +1809,9 @@ class MainWindow(QMainWindow):
         if self.plot_focus:
             return
         sizes = self.main_split.sizes()
-        if sizes[0] > 0:
+        if self.files_panel.open and sizes[0] > Panel.extent:
             self.settings.setValue("panels/files_width", sizes[0])
-        if sizes[2] > 0:
+        if self.info_panel.open and sizes[2] > Panel.extent:
             self.settings.setValue("panels/info_width", sizes[2])
         height = self.vsplit.sizes()[1]
         if height > 70 and not self.results.collapsed:
@@ -1796,32 +1838,43 @@ class MainWindow(QMainWindow):
         self.left_panel.setMinimumWidth(210 if self.width() >= 1280 else 170)
         before_left, before_right = self.left_panel.isHidden(), self.inspector.isHidden()
         before_results = self.lower.isHidden()
-        self.left_panel.setVisible(rec is not None and self._panel_shown("files", show))
+        self.files_panel.set_open(self._panel_shown("files", show))
+        self.files_panel.setVisible(rec is not None and not self.plot_focus)
         if self.left_panel.isVisibleTo(self):
             self._files_shown_for = n
         if first and self.left_panel.isVisibleTo(self): # the file list appears with a file: the keyboard starts there
             self.files.setFocus(Qt.OtherFocusReason)
         cleaning = self.stack.currentWidget() is self.cleaning
-        self.lower.setVisible(self._panel_shown("results", True) and not on_figures and not comparing and not cleaning)
-        self.strip_row.setVisible(self._panel_shown("cycles", True) and not comparing and not cleaning)
+        results_here = not on_figures and not comparing and not cleaning and not self.plot_focus
+        self.numerical_panel.set_open(self._panel_shown("results", True) and not self.results.collapsed)
+        self.numerical_panel.setVisible(results_here)
+        self.cycles_panel.set_open(self._panel_shown("cycles", True))
+        self.cycles_panel.setVisible(not comparing and not cleaning and not self.plot_focus)
         # on the Figures page the questions stay beside the preview only where there is room for both;
         # on a narrow window the pill ("1 answer needed") brings them back
-        default_info = not comparing and not cleaning and (not on_figures or (
+        default_info = self.width() >= 1100 and not comparing and not cleaning and (not on_figures or (
             self.width() >= 1200 and bool(rec and open_questions(rec.answers, rec.loaded, rec.run))))
-        self.inspector.setVisible(rec is not None and not rec.needs_mapping and self._panel_shown("cell_info", default_info))
+        self.info_panel.set_open(self._panel_shown("cell_info", default_info))
+        self.info_panel.setVisible(rec is not None and not rec.needs_mapping and not self.plot_focus)
         self.comparison.set_panels(self._panel_shown("comparison_cells", True),
-                                   self._panel_shown("comparison_tools", True))
+                                   self._panel_shown("comparison_tools", True), self.plot_focus)
+        self.studio.list_panel.set_open(self._panel_shown("figure_list", True))
+        self.studio.checks_panel.set_open(self._panel_shown("figure_checks", True))
+        self.studio.list_panel.setVisible(not self.plot_focus)
+        self.studio.checks_panel.setVisible(not self.plot_focus)
         if (before_left and not self.left_panel.isHidden()) or (before_right and not self.inspector.isHidden()):
-            left = self.settings.value("panels/files_width", 250, type=int) if not self.left_panel.isHidden() else 0
-            right = self.settings.value("panels/info_width", 340, type=int) if not self.inspector.isHidden() else 0
+            left = self.settings.value("panels/files_width", 250, type=int) if not self.left_panel.isHidden() else Panel.extent
+            right = self.settings.value("panels/info_width", 340, type=int) if not self.inspector.isHidden() else Panel.extent
             self.main_split.setSizes([left, max(300, self.main_split.width() - left - right), right])
         if before_results and not self.lower.isHidden() and not self.results.collapsed:
             self.vsplit.setSizes([max(150, self.vsplit.height() - self._tables_height), self._tables_height])
         if hasattr(self, "act"):
+            self.act["tables"].setChecked(self.numerical_panel.open)
             visible = {"files": not self.left_panel.isHidden(), "cell_info": not self.inspector.isHidden(),
                        "results": not self.lower.isHidden(), "cycles": not self.strip_row.isHidden(),
                        "comparison_cells": self._panel_shown("comparison_cells", True),
-                       "comparison_tools": self._panel_shown("comparison_tools", True)}
+                       "comparison_tools": self._panel_shown("comparison_tools", True),
+                       "figure_list": self.studio.list_panel.open, "figure_checks": self.studio.checks_panel.open}
             for name, enabled in visible.items():
                 self.act[f"panel_{name}"].setChecked(enabled)
 
@@ -1849,6 +1902,7 @@ class MainWindow(QMainWindow):
         comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
         if rec.needs_mapping and not comparing:
             self.title.setText(rec.label)
+            self.title.setToolTip(str(rec.path))
             self.meta.setText(self._meta(rec))
             if self.mapping.rec is not rec:
                 self.mapping.show_record(rec)
@@ -1862,7 +1916,10 @@ class MainWindow(QMainWindow):
             return
         self.centre.fade_to(2 if self._ingesting is rec and not comparing else 1)
         self.title.setText("Comparison" if comparing else rec.label)
-        self.meta.setText("" if comparing else self._meta(rec))
+        metadata = "" if comparing else self._meta(rec)
+        self.title.setToolTip("\n".join(detail for detail in (str(rec.path), metadata) if detail))
+        self.meta.setText(metadata)
+        self.meta.setToolTip(metadata)
         if rec.needs_mapping:
             return
         sel = rec.selected_cycles()
@@ -2142,6 +2199,10 @@ class MainWindow(QMainWindow):
             if settings is not None:
                 self.set_differential_settings(self.rec.dataset_id, settings)
 
+    def _save_comparison_height(self):
+        if self.comparison.cells_panel.open:
+            self.settings.setValue("panels/comparison_height", self.comparison.split.sizes()[0])
+
     def open_native_publication(self, kind):
         from .native_publication import GROUPS
         figure = next((name for name, kinds in GROUPS.items() if kind in kinds), None)
@@ -2191,6 +2252,13 @@ class MainWindow(QMainWindow):
             self.comparison.settings.journal = journal
             self.comparison.settings.formats = formats or ("pdf",)
         self.project.changed()
+
+    def _mouse_mode(self, mode):
+        view = self.stack.currentWidget()
+        plots = (view.plot,) if view is self.comparison else getattr(view, "plots", ())
+        for plot in plots:
+            if plot.isVisible():
+                plot.getViewBox().setMouseMode(mode)
 
     def fit_view(self):
         w = self.stack.currentWidget()
@@ -2572,7 +2640,6 @@ class MainWindow(QMainWindow):
         self.search.setMinimumWidth(220 if w >= 1180 else 160 if w >= 1100 else 116)
         self.btn_folder.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if w >= 1180 else Qt.ToolButtonIconOnly)
         self._compact_switcher(w < 1600, w < 1500)
-        self._panels()
         cls = "tall" if h >= 820 else "short" if h >= 760 else "low"
         self.strip.setFixedHeight(74 if cls == "tall" else 48)
         self.strip_hint.setVisible(cls == "tall" and w >= 1300)
@@ -2580,7 +2647,7 @@ class MainWindow(QMainWindow):
             before, self._height_class = self._height_class, cls
             self._auto_folding = True
             try:
-                if cls == "low" and not self.results.collapsed:
+                if cls == "low" and not self.results.collapsed and self.panel_preferences["results"] is None:
                     self._auto_folded = True
                     self.results.set_collapsed(True)
                 elif cls != "low" and before == "low" and self._auto_folded and self.results.collapsed:
@@ -2588,6 +2655,7 @@ class MainWindow(QMainWindow):
                     self.results.set_collapsed(False)
             finally:
                 self._auto_folding = False
+        self._panels()
         if cls == "short" and not self.results.collapsed:
             total = sum(self.vsplit.sizes())
             if total > 0 and self.vsplit.sizes()[1] > 140:
@@ -2601,19 +2669,19 @@ class MainWindow(QMainWindow):
         if folded:
             if sizes[1] > 60:
                 self._tables_height = sizes[1]
-            h = self.results.header_height() + 14       # the tab row and the panel's margins
-            self.lower.setMaximumHeight(h)
-            self.vsplit.setSizes([max(total - h, 0), h])
+            self.numerical_panel.set_open(False)
+            self.vsplit.setSizes([max(total - Panel.extent, 0), Panel.extent])
         else:
             if not self._auto_folding:
                 self._auto_folded = False
-            self.lower.setMaximumHeight(16777215)
+            self.numerical_panel.set_open(self._panel_shown("results", True))
             want = getattr(self, "_tables_height", 220 if self.height() >= 820 else 130)
             want = min(want, max(130, total // 2))
             self.vsplit.setSizes([max(total - want, 0), want])
 
     def toggle_tables(self, show: bool | None = None):
-        self.results.set_collapsed(self.results.collapsed if show is None else not show)
+        show = not self.numerical_panel.open if show is None else show
+        self._set_panel("results", show)
 
 
 def main(argv=None):

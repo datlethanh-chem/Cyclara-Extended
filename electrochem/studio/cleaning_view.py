@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 
+from .panels import Panel
 from ..table import with_potential
 from . import theme
 from .differential_preview import add_preview
@@ -216,7 +217,16 @@ class CleaningView(QWidget):
         self.model.modelReset.connect(self._model_reset)
         self.model.checked.connect(lambda row, checked: self.edit({row}, not checked))
         self.table.selectionModel().selectionChanged.connect(self._table_selection)
-        split.addWidget(self.table)
+        self.table_panel = Panel(self.table, "Measurement table", edge="bottom")
+        self.table_height = 160
+        def remember_table(opened):
+            if not opened:
+                self.table_height = split.sizes()[1] or self.table_height
+            else:
+                self.table_panel.set_open(True)
+                split.setSizes([max(100, split.height() - self.table_height), self.table_height])
+        self.table_panel.toggled.connect(remember_table)
+        split.addWidget(self.table_panel)
         layout.addWidget(split, 1)
 
         controls = QHBoxLayout()

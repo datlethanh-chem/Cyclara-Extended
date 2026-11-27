@@ -11,6 +11,7 @@ from math import isfinite
 import numpy as np
 
 from .. import plotting
+from ..scientific_text import decorate, mpl_text
 from ..composition import ProfileAxes, Transform, chronology, common_transform, profile_coordinates
 from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_capacity
 from ..table import CELL_NAMES
@@ -610,6 +611,13 @@ def write_tables(out, data, stem):
     (out / f"{stem}_plot_settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
+def _finite_tick(value):
+    try:
+        return isfinite(float(value))
+    except ValueError:
+        return False
+
+
 def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     """Use Cyclara's publication style and the same numeric arrays as PyQtGraph and CSV."""
     from matplotlib import pyplot as plt
@@ -634,18 +642,24 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                 markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                 markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)
-        if trace.reconstructed is not None:
+        if appearance.publication_guides and trace.reconstructed is not None:
             idx = trace.reconstructed & np.isfinite(trace.plotted_y)
             if idx.any():
                 label = "Reconstructed" if "Reconstructed" not in ax.get_legend_handles_labels()[1] else None
                 ax.scatter(trace.x[idx], trace.plotted_y[idx], facecolors="none", edgecolors=color, s=12, label=label)
         if trace.sd is not None:
             ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=color, alpha=options.opacity)
-        if appearance.show_excluded and trace.excluded.any():
+        if appearance.publication_guides and trace.excluded.any():
             ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
+    if data.plot == "differential":
+        notes = {warning for warning in data.warnings if "reconstruct" in warning.lower() or "interpolat" in warning.lower()
+                 or "resampl" in warning.lower()}
+        notes.update("Uniform Q(V) resampling" for trace in data.series
+                     if trace.interpolation is not None and "spacing" in trace.interpolation)
+        fig._cyclara_processing = sorted(set(getattr(fig, "_cyclara_processing", ())) | notes)
     if data.plot not in CURVES | TIME_PLOTS and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     for axis, settings, scale, limits, current, side, opposite in (
@@ -683,7 +697,10 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         ax.set_facecolor(appearance.background)
     if appearance.title:
         ax.set_title(appearance.title, parse_math=False)
-    for note in appearance.annotations:
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    for index, note in enumerate(appearance.annotations):
+        if not note.visible:
+            continue
         if note.kind == "vertical":
             ax.axvline(note.x, color="gray", linestyle="--")
         elif note.kind == "horizontal":
@@ -691,9 +708,9 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         elif note.kind == "x-range":
             ax.axvspan(note.x, note.end, color="gray", alpha=0.2)
         else:
-            ax.text(note.x, note.y, note.text, parse_math=False)
+            label = ax.text(note.x, note.y, note.text, gid=f"annotation:{index}")
+            decorate(label, note.text, **note.style.model_dump())
     boundaries = set()
-    xlim, ylim = ax.get_xlim(), ax.get_ylim()
     for stage, label in data.stages:
         lo, hi = stage.start - .5, stage.end + .5
         if stage.shade:
@@ -711,7 +728,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         vertical = mode == "voltage_at_capacity"
         if not (appearance.x if vertical else appearance.y).logarithmic or value > 0:
             (ax.axvline if vertical else ax.axhline)(value, color="#CC6677", linestyle="--")
-    if boundaries or data.stages or data.extraction_marker:
+    if boundaries or data.stages or data.extraction_marker or appearance.annotations:
         ax.set_xlim(xlim)
         ax.set_ylim(ylim)
     if branch_legend(data) and appearance.legend != "hidden":
@@ -722,8 +739,11 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         legend = (ax.legend(loc="best" if panel or data.secondary else "lower left",
                             bbox_to_anchor=None if panel or data.secondary else (0, 1.01), ncols=min(3, len(data.series)))
                   if appearance.legend == "default" else ax.legend(loc=appearance.legend))
-        for label in legend.get_texts():
-            label.set_parse_math(False)
+        legend.set_title(appearance.legend_title)
+        for label in [*legend.get_texts(), legend.get_title()]:
+            original = label.get_text()
+            label._cyclara_legend_key = original
+            decorate(label, appearance.legend_labels.get(original, original))
     if appearance.font or appearance.font_size:
         from matplotlib.text import Text
         for label in ax.findobj(Text):
@@ -734,13 +754,28 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     if ax.get_legend() is not None and appearance.legend_font_size is not None:
         for label in ax.get_legend().get_texts():
             label.set_fontsize(appearance.legend_font_size)
-    for axis, style in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
-        if style.font or style.font_size is not None:
-            for label in (axis.label, axis.get_offset_text(), *axis.get_ticklabels(which="both")):
-                if style.font:
-                    label.set_fontfamily(style.font)
-                if style.font_size is not None:
-                    label.set_fontsize(style.font_size)
+    decorate(ax.title, appearance.title, **appearance.title_style.model_dump())
     if data.profile_axes.mode != "capacity":
-        plotting.composition_axes(ax, data.profile_axes, data.secondary, data.appearance.x.label or data.xlabel)
+        top = plotting.composition_axes(ax, data.profile_axes, data.secondary, appearance.x.label or data.xlabel)
+        if top is not None:
+            decorate(top.xaxis.label, top.get_xlabel())
+    for axis, options in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
+        style = {"family": options.font, "size": options.font_size}
+        style.update({k: v for k, v in options.text_style.model_dump().items() if v not in ("", None)})
+        decorate(axis.label, axis.label.get_text(), **style)
+        if options.tick_labels:
+            from matplotlib.ticker import FuncFormatter
+            formatter = axis.get_major_formatter()
+            formatter.set_locs(axis.get_majorticklocs())
+            overrides = {float(key): text for key, text in options.tick_labels.items()
+                         if _finite_tick(key)}
+            axis.set_major_formatter(FuncFormatter(
+                lambda value, pos, original=formatter, labels=overrides:
+                mpl_text(labels[value]) if value in labels else original(value, pos)))
+        for label in (axis.get_offset_text(), *axis.get_ticklabels(which="both")):
+            decorate(label, **({"family": options.font, "size": options.font_size}
+                              | {k: v for k, v in options.tick_style.model_dump().items() if v not in ("", None)}))
+    if ax.get_legend() is not None:
+        for label in (*ax.get_legend().get_texts(), ax.get_legend().get_title()):
+            decorate(label, **appearance.legend_style.model_dump())
     return fig

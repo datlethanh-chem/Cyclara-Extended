@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGrap
 from .. import plotting, workflow
 from . import theme, worker
 from .figure_editor import FigureEditor
+from .panels import Panel
+from .plot_controls import plot_button
 from .publication import Page, PageOptions, build_page, click_targets
 
 RENDER_LOCK = threading.Lock()
@@ -136,7 +138,7 @@ class FigureStudio(QWidget):
         self._timer = QTimer(self, singleShot=True, interval=180)
         self._timer.timeout.connect(self._render)
 
-        root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(12)
+        root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(3)
 
         # ---- controls
         side_panel = QFrame(); side_panel.setObjectName("Panel"); side_panel.setFixedWidth(280)
@@ -147,9 +149,6 @@ class FigureStudio(QWidget):
         side = QWidget(); side_scroll.setWidget(side)
         spl.addWidget(side_scroll)
         sl = QVBoxLayout(side); sl.setContentsMargins(12, 12, 12, 12); sl.setSpacing(5)
-        h = QLabel("Figures"); h.setProperty("role", "h2"); sl.addWidget(h)
-        hint = QLabel("Choose a figure to preview. Ticked figures are exported.")
-        hint.setProperty("role", "muted"); hint.setWordWrap(True); sl.addWidget(hint)
         self.list = QListWidget()
         self.list.setFixedHeight(len(ORDER) * 34 + 10)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -207,7 +206,8 @@ class FigureStudio(QWidget):
         self.processing_btn.clicked.connect(self.processingRequested)
         brow.addWidget(self.processing_btn)
         spl.addLayout(brow)
-        root.addWidget(side_panel)
+        self.list_panel = Panel(side_panel, "Figure List", edge="left")
+        root.addWidget(self.list_panel)
 
         # ---- preview
         mid = QVBoxLayout(); mid.setSpacing(6)
@@ -234,7 +234,7 @@ class FigureStudio(QWidget):
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setAlignment(Qt.AlignCenter)
         self.canvas = QWidget(); self.canvas.setObjectName("Frame")
-        cl = QVBoxLayout(self.canvas); cl.setContentsMargins(28, 28, 28, 28); cl.setAlignment(Qt.AlignCenter)
+        cl = QVBoxLayout(self.canvas); cl.setContentsMargins(8, 8, 8, 8); cl.setAlignment(Qt.AlignCenter)
         self.sheet = QLabel(); self.sheet.setAlignment(Qt.AlignCenter)
         self.sheet.setStyleSheet("background: white; border: 1px solid #D8DEE5;")
         shadow = QGraphicsDropShadowEffect(self.sheet); shadow.setBlurRadius(28); shadow.setOffset(0, 6)
@@ -242,19 +242,14 @@ class FigureStudio(QWidget):
         self.sheet.setAccessibleName("Figure preview")
         cl.addWidget(self.sheet)
         self.editor = FigureEditor(self)
-        self.customize = QToolButton()
-        self.customize.setText("Customize")
+        self.customize = plot_button("properties", "Customize figure")
         self.customize.setPopupMode(QToolButton.InstantPopup)
         self.customize.setMenu(self.editor.menu())
         bar.insertWidget(2, self.customize)
-        self.compose_button = QToolButton()
-        self.compose_button.setText("Compose…")
-        self.compose_button.clicked.connect(self.composeRequested)
+        self.compose_button = plot_button("figure", "Compose multi-panel figure…", self.composeRequested)
         bar.insertWidget(3, self.compose_button)
-        self.save_figure_button = QToolButton()
-        self.save_figure_button.setText("Save figure…")
-        self.save_figure_button.clicked.connect(self.saveFigureRequested)
-        sl.insertWidget(1, self.save_figure_button)
+        self.save_figure_button = plot_button("save", "Save figure…", self.saveFigureRequested)
+        bar.insertWidget(4, self.save_figure_button)
         self.scroll.setWidget(self.canvas)
         mid.addWidget(self.scroll, 1)
         self.scale_note = QLabel(" "); self.scale_note.setProperty("role", "muted"); self.scale_note.setWordWrap(True)
@@ -272,7 +267,8 @@ class FigureStudio(QWidget):
         cl2.addWidget(self.checks, 1)
         self.rules = QLabel(""); self.rules.setProperty("role", "muted"); self.rules.setWordWrap(True)
         cl2.addWidget(self.rules)
-        root.addWidget(chk)
+        self.checks_panel = Panel(chk, "Figure Checks", edge="right")
+        root.addWidget(self.checks_panel)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -602,6 +598,8 @@ class FigureStudio(QWidget):
         return None
 
     def publication_changed(self):
+        self.editor.targets = []
+        self.editor.drag = None
         self._token += 1
         self.configurationChanged.emit()
         self._timer.start()

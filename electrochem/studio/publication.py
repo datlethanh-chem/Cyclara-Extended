@@ -5,6 +5,7 @@ from string import ascii_lowercase
 import numpy as np
 from pydantic import Field
 
+from ..scientific_text import decorate
 from .comparison import ComparisonData, build_figure, write_tables
 from .plot_edit import CurveOptions, Options, PlotAppearance, curve_presentation, legend_series
 
@@ -46,7 +47,8 @@ class StylePreset(Options):
             name = curves.get(trace.key, CurveOptions()).label
             curves[trace.key] = style.model_copy(update={"label": name})
         # Limits, scales and annotations are source-coordinate dependent.
-        changes = {"curves": curves, "annotations": data.appearance.annotations}
+        changes = {"curves": curves, "annotations": data.appearance.annotations,
+                   "panel_label": data.appearance.panel_label, "legend_labels": data.appearance.legend_labels}
         for index, (side, quantity) in enumerate((("x", (data.x_quantity, data.x_unit)),
                                                   ("y", (data.y_quantity, data.y_unit)))):
             source, target = getattr(self.appearance, side), getattr(data.appearance, side)
@@ -111,7 +113,10 @@ def build_page(page, journal):
             axis.text(.5, .5, "No compatible current results", ha="center", va="center", transform=axis.transAxes)
         if page.grid is not None:
             label = page.labels[i] if i < len(page.labels) and page.labels[i] else f"({ascii_lowercase[i]})"
-            axis.set_title(label + ("  " + axis.get_title() if axis.get_title() else ""), loc="left", parse_math=False)
+            label = label if data.appearance.panel_label is None else data.appearance.panel_label
+            rules = plotting.JOURNALS[journal]
+            title = axis.set_title(label, loc="left", gid="panel-label", fontsize=rules.panel_pt, fontweight="bold")
+            decorate(title, label, **data.appearance.panel_style.model_dump())
         if layout.shared_legend or page.dual_ce:
             if axis.get_legend() is not None:
                 for handle, label in zip(*axis.get_legend_handles_labels()):
@@ -149,10 +154,16 @@ def build_page(page, journal):
                          fontsize=6)
     if legend_entries:
         handles, labels = zip(*legend_entries.values())
+        style = page.panels[0].appearance
         if page.dual_ce:
-            panels[0].legend(handles, labels, loc="best")
+            legend = panels[0].legend(handles, labels, loc="best")
         else:
-            fig.legend(handles, labels, loc="outside lower center", ncols=min(4, len(handles)))
+            legend = fig.legend(handles, labels, loc="outside lower center", ncols=min(4, len(handles)))
+        legend.set_title(style.legend_title)
+        for text in (*legend.get_texts(), legend.get_title()):
+            key = text.get_text()
+            text._cyclara_legend_key = key
+            decorate(text, style.legend_labels.get(key, key), **style.legend_style.model_dump())
     return fig
 
 
@@ -164,8 +175,9 @@ def click_targets(fig):
     if not getattr(fig, "axes", None):
         return []
     targets = []
-    for axis in fig.axes:
-        index = getattr(axis, "_cyclara_panel", 0)
+    renderer = fig.canvas.get_renderer()
+    for position, axis in enumerate(fig.axes):
+        index = getattr(axis, "_cyclara_panel", position)
         box = axis.bbox
         lines = []
         for line in axis.lines:
@@ -183,8 +195,43 @@ def click_targets(fig):
             keep = (codes != Path.STOP) & np.isfinite(values).all(axis=1)
             if keep.any():
                 lines.append((line.get_gid(), values[keep] / scale))
-        targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines))
+        artists = [(axis.title, "title", None), (axis._left_title, "panel_label", None)]
+        artists.extend((artist, "annotation", int(artist.get_gid().split(":")[1])) for artist in axis.texts
+                       if (artist.get_gid() or "").startswith("annotation:"))
+        legends = ([axis.get_legend()] if axis.get_legend() is not None else []) + (fig.legends if position == 0 else [])
+        for legend in legends:
+            artists.append((legend.get_title(), "legend_title", None))
+            artists.extend((text, "legend_entry", getattr(text, "_cyclara_legend_key", text.get_text()))
+                           for text in legend.get_texts())
+        texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
+                  _text_values(artist)) for artist, kind, key in artists
+                 if artist.get_visible() and artist.get_text()]
+        axes = {}
+        for side in ("x", "y"):
+            mpl_axis = getattr(axis, f"{side}axis")
+            low, high = sorted(getattr(axis, f"get_{side}lim")())
+            interval = np.diff(mpl_axis.get_majorticklocs())
+            axes[side] = _text_values(mpl_axis.label) | {
+                "label": getattr(mpl_axis.label, "_cyclara_text", mpl_axis.label.get_text()),
+                "low": float(low), "high": float(high),
+                "interval": float(interval[0]) if len(interval) and mpl_axis.get_scale() == "linear" and interval[0] > 0 else None,
+                "minor_interval": _minor_interval(mpl_axis), "scale": mpl_axis.get_scale(),
+                "limits": getattr(axis, f"get_{side}lim")()}
+        targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets
+
+
+def _text_values(artist):
+    from matplotlib.colors import to_hex
+
+    return {"text": getattr(artist, "_cyclara_text", artist.get_text()), "family": artist.get_fontfamily()[0],
+            "size": round(artist.get_fontsize()), "color": to_hex(artist.get_color()),
+            "bold": artist.get_fontweight() in ("bold", 700), "italic": artist.get_fontstyle() != "normal"}
+
+
+def _minor_interval(axis):
+    spacing = np.diff(axis.get_minorticklocs())
+    return float(min(spacing)) if len(spacing) and axis.get_scale() == "linear" and min(spacing) > 0 else None
 
 
 def export_page(page, out, journal, formats, annotation, size, page_options):

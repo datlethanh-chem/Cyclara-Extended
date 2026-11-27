@@ -3,8 +3,9 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, edit_fields
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, legend_groups
+from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_axis_options, edit_curves,
+                            edit_fields)
+from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, curve_effective, legend_groups
 from .publication import PageOptions, StylePreset
 
 
@@ -13,18 +14,31 @@ class FigureEditor(QObject):
         super().__init__(studio)
         self.studio = studio
         self.targets = []
+        self.drag = None
         self.presets = None
         studio.sheet.installEventFilter(self)
 
-    def menu(self, panel=None, target=None):
+    def menu(self, panel=None, target=None, text_hit=None):
         menu = QMenu(self.studio)
+        if text_hit is not None:
+            menu.addAction("Edit this text…", lambda: self.edit_text_hit(panel, *text_hit))
+            if text_hit[0] == "annotation":
+                menu.addAction("Hide annotation", lambda: self.annotation_change(panel, text_hit[1], visible=False))
+                menu.addAction("Delete annotation", lambda: self.annotation_change(panel, text_hit[1], delete=True))
+            menu.addSeparator()
         for text, action in (
             ("Curve properties…", lambda: self.curves(panel, target)),
             ("Horizontal axis…", lambda: self.axis("x", panel)),
             ("Vertical axis…", lambda: self.axis("y", panel)),
             ("Plot and legend…", lambda: self.general(panel)),
+            ("Title text and style…", lambda: self.edit_text_hit(panel, "title", None, {})),
+            ("Legend text and style…", lambda: self.edit_text_hit(panel, "legend_title", None, {})),
+            ("Panel label…", lambda: self.edit_text_hit(panel, "panel_label", None, {})),
+            ("Horizontal tick labels…", lambda: self.edit_tick_labels(panel, "x")),
+            ("Vertical tick labels…", lambda: self.edit_tick_labels(panel, "y")),
             ("Figure cycles…", lambda: self.cycles(panel)),
             ("Add annotation or reference line…", lambda: self.annotate(panel)),
+            ("Edit, show or delete annotation…", lambda: self.manage_annotations(panel)),
             ("Clear panel annotations", lambda: self.change(panel, annotations=[])),
             ("Reset panel to source appearance", lambda: self.reset(panel)),
         ):
@@ -52,21 +66,49 @@ class FigureEditor(QObject):
         if self.studio.current is None:
             return False
         if event.type() == QEvent.ContextMenu:
+            hit = self.text_at(event.pos())
             panel, curve, _ = self.at(event.pos())
-            self.menu(panel, curve).exec(event.globalPos())
+            if hit:
+                panel, *hit = hit
+            self.menu(panel, curve, hit).exec(event.globalPos())
             return True
+        if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            hit = self.text_at(event.position())
+            if hit and hit[1] == "annotation":
+                self.drag = (hit, event.position())
+        if event.type() == QEvent.MouseButtonRelease and self.drag is not None:
+            hit, start = self.drag
+            self.drag = None
+            if (event.position() - start).manhattanLength() > 4:
+                self.move_annotation(hit[0], hit[2], start, event.position())
+                return True
         if event.type() == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
+            self.drag = None
+            if hit := self.text_at(event.position()):
+                self.edit_text_hit(*hit)
+                return True
             panel, _, side = self.at(event.position())
             if panel is not None and side:
                 self.axis(side, panel)
                 return True
         return False
 
-    def at(self, pos):
+    def position(self, pos):
         size = np.array([max(1, self.studio.sheet.width() - 2), max(1, self.studio.sheet.height() - 2)])
-        x, y = (pos.x() - 1) / size[0], 1 - (pos.y() - 1) / size[1]
+        return ((pos.x() - 1) / size[0], 1 - (pos.y() - 1) / size[1]), size
+
+    def text_at(self, pos):
+        (x, y), _ = self.position(pos)
+        for index, _, _, texts, _ in reversed(self.targets):
+            for kind, key, (left, bottom, right, top), appearance in reversed(texts):
+                if left <= x <= right and bottom <= y <= top:
+                    return index, kind, key, appearance
+        return None
+
+    def at(self, pos):
+        (x, y), size = self.position(pos)
         candidates = []
-        for panel, (left, bottom, right, top), lines in self.targets:
+        for panel, (left, bottom, right, top), lines, _, _ in self.targets:
             inside_x, inside_y = left <= x <= right, bottom <= y <= top
             if inside_x and inside_y:
                 for key, points in lines:
@@ -131,9 +173,10 @@ class FigureEditor(QObject):
                 self.studio.publication_changed()
             return
         current = getattr(data.appearance, side)
-        fields = (*AXIS_FIELDS, ("scientific", "Scientific notation", bool),
-                  ("font", "Axis font family", str), ("font_size", "Axis font size (pt)", int))
-        changed = edit_fields(self.studio, f"Figure {side.upper()} axis", fields, current.model_dump(), AxisOptions.model_validate)
+        effective = self.axis_values(index, side)
+        changed = edit_axis_options(self.studio, f"Figure {side.upper()} axis", current, effective,
+                                    (("scientific", "Scientific notation", bool),))
+
         if changed is not None:
             self.apply(index, data.appearance.model_copy(update={side: changed}))
 
@@ -141,8 +184,15 @@ class FigureEditor(QObject):
         if (chosen := self.panel(index)) is not None:
             index, data = chosen
             app = data.appearance
-            changed = edit_fields(self.studio, "Plot and legend", GENERAL_FIELDS, app.model_dump(),
-                                  lambda fields: PlotAppearance.model_validate(app.model_dump() | fields))
+            x_axis = self.axis_values(index, "x")
+            effective = {"font": app.font or x_axis.get("family", ""),
+                         "font_size": app.font_size or x_axis.get("size"),
+                         "legend_font_size": app.legend_font_size or app.legend_style.size or x_axis.get("size"),
+                         "background": app.background or "#ffffff"}
+            fields = (*GENERAL_FIELDS, ("publication_guides", "Show exclusion and reconstruction markers", bool))
+            changed = edit_fields(self.studio, "Plot and legend", fields, app.model_dump(),
+                                  lambda changes: PlotAppearance.model_validate(app.model_dump() | changes),
+                                  effective=effective, changed_only=True)
             if changed is not None:
                 self.apply(index, changed)
 
@@ -155,13 +205,146 @@ class FigureEditor(QObject):
                 index = chosen[0]
             self.presets.edit_figure_cycles(index or 0)
 
-    def annotate(self, index):
+    def axis_values(self, index, side):
+        return next((axes[side] for k, _, _, _, axes in self.targets if k == index), {})
+
+    def edit_text_hit(self, index, kind, key, effective):
+        if kind == "annotation":
+            self.annotate(index, key, effective)
+            return
+        if (chosen := self.panel(index)) is None:
+            return
+        index, data = chosen
+        if not effective:
+            effective = next((values for k, _, _, texts, _ in self.targets if k == index
+                              for name, item, _, values in texts if name == kind and item == key),
+                             {name: value for name, value in self.axis_values(index, "x").items() if name in Typography.model_fields})
+        app = data.appearance
+        style_name = {"title": "title_style", "panel_label": "panel_style",
+                      "legend_title": "legend_style", "legend_entry": "legend_style"}[kind]
+        style = getattr(app, style_name)
+        page = self.studio.editable_page()
+        default_label = page.labels[index] if index < len(page.labels) and page.labels[index] else f"({chr(97 + index)})"
+        value = (app.legend_labels.get(key, key) if kind == "legend_entry" else
+                 default_label if kind == "panel_label" and app.panel_label is None else getattr(app, kind))
+        updated = edit_fields(self.studio, kind.replace("_", " ").capitalize(),
+                              (("text", "Text", "scientific"), *TEXT_FIELDS), {"text": value} | style.model_dump(),
+                              dict, effective=effective, changed_only=True)
+        if updated:
+            text = updated.pop("text", None)
+            change = {style_name: Typography.model_validate(style.model_dump() | updated)}
+            if text is not None:
+                if kind == "legend_entry":
+                    change["legend_labels"] = app.legend_labels | {key: text}
+                else:
+                    change[kind] = text
+            self.apply(index, app.model_copy(update=change))
+
+    def edit_tick_labels(self, index, side):
+        if (chosen := self.panel(index)) is None:
+            return
+        index, data = chosen
+        current = getattr(data.appearance, side)
+        field = current.tick_style
+        examples = "; ".join(f"{k}={val}" for k, val in current.tick_labels.items())
+        axis_style = current.text_style.model_dump()
+        def validate(changes):
+            labels = current.tick_labels
+            if "labels" in changes:
+                labels = {}
+                for entry in changes.pop("labels").split(";"):
+                    if entry.strip():
+                        value, label = entry.split("=", 1)
+                        number = float(value)
+                        if not np.isfinite(number):
+                            raise ValueError("Enter a finite tick value.")
+                        labels[str(number)] = label.strip()
+            axis_updates = {key.removeprefix("axis_"): changes.pop(key)
+                            for key in list(changes) if key.startswith("axis_")}
+            return current.model_copy(update={
+                "tick_style": Typography.model_validate(field.model_dump() | changes),
+                "text_style": Typography.model_validate(axis_style | axis_updates), "tick_labels": labels,
+            })
+        defaults = {k: v for k, v in self.axis_values(index, side).items() if k in Typography.model_fields}
+        result = edit_fields(self.studio, f"{side.upper()} axis typography",
+                             (("labels", "Tick text (value=label, separated by ;)", "scientific"), *TEXT_FIELDS,
+                              *((f"axis_{key}", "Axis label " + label.lower(), dtype) for key, label, dtype in TEXT_FIELDS)),
+                             {"labels": examples} | field.model_dump() | {f"axis_{k}": v for k, v in axis_style.items()},
+                             validate, effective=defaults | {f"axis_{k}": v for k, v in defaults.items()}, changed_only=True)
+        if result is not None:
+            self.apply(index, data.appearance.model_copy(update={side: result}))
+
+    def annotate(self, index, slot=None, effective=None):
         if (chosen := self.panel(index)) is not None:
             index, data = chosen
-            note = edit_fields(self.studio, "Figure annotation", ANNOTATION_FIELDS, Annotation(kind="text").model_dump(),
-                               Annotation.model_validate)
-            if note is not None:
-                self.apply(index, data.appearance.model_copy(update={"annotations": [*data.appearance.annotations, note]}))
+            notes = list(data.appearance.annotations)
+            axes = self.axis_values(index, "x"), self.axis_values(index, "y")
+            x, y = (sum(item.get("limits", (0., 0.))) / 2 for item in axes)
+            note = notes[slot] if slot is not None else Annotation(kind="text", x=x, y=y)
+            native = note.model_dump()
+            native.pop("style")
+            values = native | note.style.model_dump()
+            def validate(changes):
+                return Annotation.model_validate(native | {k: v for k, v in changes.items() if k in native}
+                                                | {"style": note.style.model_dump() |
+                                                   {k: v for k, v in changes.items() if k not in native}})
+            result = edit_fields(self.studio, "Figure annotation", (*ANNOTATION_FIELDS, *TEXT_FIELDS), values,
+                                 validate, effective=effective or {}, changed_only=True)
+            if result is not None:
+                if slot is None:
+                    notes.append(result)
+                else:
+                    notes[slot] = result
+                self.apply(index, data.appearance.model_copy(update={"annotations": notes}))
+
+    def manage_annotations(self, index):
+        if (chosen := self.panel(index)) is None:
+            return
+        index, data = chosen
+        names = [f"{i}. {note.text or note.kind}{'' if note.visible else ' (hidden)'}"
+                 for i, note in enumerate(data.appearance.annotations, 1)]
+        if not names:
+            self.studio.status.emit("There are no annotations on this panel.")
+            return
+        name, ok = QInputDialog.getItem(self.studio, "Figure annotations", "Annotation", names, editable=False)
+        if ok:
+            slot = names.index(name)
+            action, accepted = QInputDialog.getItem(self.studio, "Manage annotation", "Action",
+                                                   ["Edit", "Delete"], editable=False)
+            if accepted:
+                if action == "Delete":
+                    self.annotation_change(index, slot, delete=True)
+                else:
+                    self.annotate(index, slot)
+
+    def annotation_change(self, index, slot, *, delete=False, **changes):
+        if (chosen := self.panel(index)) is not None:
+            _, data = chosen
+            notes = list(data.appearance.annotations)
+            if delete:
+                del notes[slot]
+            else:
+                notes[slot] = notes[slot].model_copy(update=changes)
+            self.apply(index, data.appearance.model_copy(update={"annotations": notes}))
+
+    def move_annotation(self, index, slot, start, end):
+        if (chosen := self.panel(index)) is None:
+            return
+        note = chosen[1].appearance.annotations[slot]
+        _, (left, bottom, right, top), *_ = next(target for target in self.targets if target[0] == index)
+        (x0, y0), _ = self.position(start)
+        (x1, y1), _ = self.position(end)
+        updates = {}
+        for side, fraction in (("x", (x1-x0)/(right-left)), ("y", (y1-y0)/(top-bottom))):
+            limits = self.axis_values(index, side)
+            a, b = limits["limits"]
+            value = getattr(note, side)
+            if limits["scale"] == "log":
+                value *= (b / a) ** fraction
+            else:
+                value += (b - a) * fraction
+            updates[side] = float(value)
+        self.annotation_change(index, slot, **updates)
 
     def select_curve(self, data, key):
         if not data.series:
@@ -182,11 +365,13 @@ class FigureEditor(QObject):
         traces = self.select_curve(data, key)
         if not traces:
             return
-        current = data.appearance.curves.get(traces[0].key, CurveOptions())
-        fields = CURVE_FIELDS if len(traces) == 1 else tuple(field for field in CURVE_FIELDS if field[0] != "label")
-        updated = edit_fields(self.studio, "Figure curve properties", fields, current.model_dump(), CurveOptions.model_validate)
+        curves = dict(data.appearance.curves)
+        updated = edit_curves(self.studio, "Figure curve properties",
+                              [curves.get(trace.key, CurveOptions()) for trace in traces],
+                              [curve_effective(data, trace) for trace in traces])
         if updated is not None:
-            self.apply_curves(index, data, traces, updated)
+            curves.update({trace.key: style for trace, style in zip(traces, updated)})
+            self.apply(index, data.appearance.model_copy(update={"curves": curves}))
 
     def apply_curves(self, index, data, traces, updated):
         curves = dict(data.appearance.curves)

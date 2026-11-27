@@ -2,7 +2,6 @@
 
 import csv
 from dataclasses import replace
-from html import escape
 from pathlib import Path
 from math import isfinite
 
@@ -16,16 +15,19 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
+from ..scientific_text import qt_text
+from .panels import Panel
 from . import theme
 from .composition_controls import CompositionTopAxis, configure_axes, edit_axes
 from .differential_controls import edit_differential
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, TIME_PLOTS, ComparisonSettings, Member, collect, write_csv
 from .quantitative import RateStage, validate_stages, write_rows
 from .strip import compress
-from .plot_edit import (Annotation, AxisOptions, CurveOptions, PlotAppearance,
-                        branch_legend, curve_presentation, legend_groups, legend_series, safe_spacing)
+from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
+                        branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing)
 from .plot_clipboard import xy_columns
-from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, MaskCommand, edit_fields
+from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, edit_axis_options, edit_curves,
+                            edit_fields, pg_axis_values, plot_button)
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
 
@@ -72,10 +74,8 @@ class ComparisonView(QWidget):
         for widget in (self.plot_picker, self.basis, self.history):
             controls.addWidget(widget)
         controls.addStretch()
-        self.csv = QPushButton("Export CSV…")
-        self.csv.clicked.connect(self._export_csv)
-        self.figure = QPushButton("Publication figure…")
-        self.figure.clicked.connect(self.publicationRequested)
+        self.csv = plot_button("export", "Export CSV…", lambda: self._export_csv())
+        self.figure = plot_button("figure", "Publication figure…", self.publicationRequested)
         controls.addWidget(self.csv)
         controls.addWidget(self.figure)
         self.controls_panel = QWidget()
@@ -95,7 +95,9 @@ class ComparisonView(QWidget):
         header.setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.itemChanged.connect(self._item_changed)
         self.table.setMinimumHeight(55)
-        split.addWidget(self.table)
+        self.cells_panel = Panel(self.table, "Comparison cell selection")
+        self.cells_panel.toggled.connect(self._toggle_cells)
+        split.addWidget(self.cells_panel)
         plot_panel = QWidget()
         layout = QVBoxLayout(plot_panel)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -111,8 +113,7 @@ class ComparisonView(QWidget):
         apply_all.clicked.connect(self._apply_all)
         shortcut.addWidget(self.shared_cycles, 1)
         shortcut.addWidget(apply_all)
-        tools = QToolButton()
-        tools.setText("Plot tools")
+        tools = plot_button("more", "More plotting actions")
         tools.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(tools)
         for title, action in (
@@ -149,8 +150,7 @@ class ComparisonView(QWidget):
         self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
         tools.setMenu(menu)
         shortcut.addWidget(tools)
-        analysis = self.analysis_button = QToolButton()
-        analysis.setText("Analysis")
+        analysis = self.analysis_button = plot_button("properties", "Analysis")
         analysis.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(analysis)
         self.group_means = menu.addAction("Show replicate mean and SD")
@@ -172,16 +172,20 @@ class ComparisonView(QWidget):
         shortcut.addWidget(analysis)
         self.tools_panel = QWidget()
         self.tools_panel.setLayout(shortcut)
-        layout.addWidget(self.tools_panel)
+        self.analysis_panel = Panel(self.tools_panel, "Analysis and plot properties")
+        layout.addWidget(self.analysis_panel)
         self.plot_toolbar = QHBoxLayout()
-        for label, handler in (("Fit", self.fit), ("Pan", self._pan), ("Zoom box", self._zoom_box),
-                               ("Open in Separate Window", self.detachRequested), ("Focus Plot", self.focusRequested)):
-            if detached and label == "Open in Separate Window":
+        for key, label, handler in (
+            ("fit", "Fit plot", self.fit), ("pan", "Pan", self._pan), ("zoom", "Zoom box", self._zoom_box),
+            ("select", "Selection rectangle", self._rectangle_selection),
+            ("cursor", "Toggle cursor readout", lambda: self.cursor.setVisible(self.cursor.isHidden())),
+            ("copy", "Copy visible curves as XY columns", self._copy_visible),
+            ("detach", "Open in Separate Window", self.detachRequested),
+            ("focus", "Focus Plot", self.focusRequested),
+        ):
+            if detached and key == "detach":
                 continue
-            button = QToolButton()
-            button.setText(label)
-            button.clicked.connect(handler)
-            self.plot_toolbar.addWidget(button)
+            self.plot_toolbar.addWidget(plot_button(key, label, handler))
         self.plot_toolbar.addStretch()
         layout.addLayout(self.plot_toolbar)
 
@@ -210,10 +214,23 @@ class ComparisonView(QWidget):
         self._items = {}
         self._options_changed()
 
-    def set_panels(self, cells, tools):
-        self.controls_panel.setVisible(cells)
-        self.table.setVisible(cells)
-        self.tools_panel.setVisible(tools)
+    def _toggle_cells(self, opened):
+        if not opened and self.split.sizes()[0] > Panel.extent:
+            self._cells_height = self.split.sizes()[0]
+        self.cells_panel.set_open(opened)
+        self.controls_panel.setVisible(opened)
+        if opened:
+            height = getattr(self, "_cells_height", 120)
+            self.split.setSizes([height, max(80, self.split.height() - height)])
+
+    def set_panels(self, cells, tools, focused=False):
+        if cells != self.cells_panel.open:
+            self._toggle_cells(cells)
+        self.cells_panel.set_open(cells)
+        self.cells_panel.setVisible(not focused)
+        self.controls_panel.setVisible(cells and not focused)
+        self.analysis_panel.set_open(tools)
+        self.analysis_panel.setVisible(not focused)
 
     def _combo(self, values):
         box = QComboBox()
@@ -378,7 +395,7 @@ class ComparisonView(QWidget):
             self.group_means.setChecked(self.settings.replicate_statistics)
         theme.style_plot(self.plot, xlabel=appearance.x.label or data.xlabel, ylabel=appearance.y.label or data.ylabel)
         self.plot.setLogMode(x=appearance.x.logarithmic, y=appearance.y.logarithmic)
-        self.plot.setTitle(escape(appearance.title))
+        self.plot.setTitle(qt_text(appearance.title))
         if appearance.background:
             self.plot.setBackground(appearance.background)
         if appearance.grid is not None:
@@ -744,8 +761,8 @@ class ComparisonView(QWidget):
         if axis == "x" and self.data().profile_axes.mode != "capacity":
             return self._edit_profile_axes()
         options = getattr(self.data().appearance, axis)
-        value = edit_fields(self, f"{axis.upper()} axis properties", AXIS_FIELDS, options.model_dump(),
-                            AxisOptions.model_validate)
+        value = edit_axis_options(self, f"{axis.upper()} axis properties", options,
+                                  pg_axis_values(self.plot, axis, options))
         if value is not None:
             self._change_appearance(**{axis: value})
 
@@ -757,17 +774,17 @@ class ComparisonView(QWidget):
     def _edit_general(self):
         app = self.data().appearance
         value = edit_fields(self, "Plot appearance", GENERAL_FIELDS, app.model_dump(),
-                            lambda fields: PlotAppearance.model_validate(app.model_dump() | fields))
+                            lambda fields: PlotAppearance.model_validate(app.model_dump() | fields), changed_only=True)
         if value is not None:
             self.settings.appearance[self.settings.appearance_key] = value
             self.appearanceEdited.emit()
             self.refresh(True)
 
     def _add_legend_entry(self, item, label, traces, font=""):
-        self.legend.addItem(item, escape(label))
+        self.legend.addItem(item, qt_text(label))
         sample, caption = self.legend.items[-1]
         if font:
-            caption.setText(escape(label), family=font)
+            caption.setText(qt_text(label), family=font)
         visible = any(self._curve_options(t.key).visible for t in traces)
         for entry in (sample, caption):
             entry.setOpacity(1.0 if visible else 0.35)
@@ -834,15 +851,11 @@ class ComparisonView(QWidget):
 
     def _edit_curve(self, *traces):
         curves = dict(self.data().appearance.curves)
-        current = self._curve_options(traces[0].key)
-        fields = CURVE_FIELDS if len(traces) == 1 else tuple(row for row in CURVE_FIELDS if row[0] != "label")
-        value = edit_fields(self, traces[0].legend if len(traces) == 1 else "Selected curves",
-                            fields, current.model_dump(),
-                            lambda changes: CurveOptions.model_validate(current.model_dump() | changes))
-        if value is not None:
-            for trace in traces:
-                curves[trace.key] = value if len(traces) == 1 else value.model_copy(
-                    update={"label": self._curve_options(trace.key).label})
+        updated = edit_curves(self, traces[0].legend if len(traces) == 1 else "Selected curves",
+                              [self._curve_options(trace.key) for trace in traces],
+                              [curve_effective(self.data(), trace) for trace in traces])
+        if updated is not None:
+            curves.update({trace.key: style for trace, style in zip(traces, updated)})
             self._change_appearance(curves=curves)
 
     def _copy_xy(self, traces):
@@ -915,6 +928,8 @@ class ComparisonView(QWidget):
 
     def _draw_annotations(self, app):
         for note in app.annotations:
+            if not note.visible:
+                continue
             x = self._transform(note.x, app.x)
             y = self._transform(note.y, app.y)
             if note.kind == "vertical" and np.isfinite(x):
@@ -925,7 +940,7 @@ class ComparisonView(QWidget):
                 end = self._transform(note.end, app.x)
                 item = pg.LinearRegionItem((x, end), movable=False, brush=(128, 128, 128, 45))
             elif note.kind == "text" and np.isfinite(x) and np.isfinite(y):
-                item = pg.TextItem(note.text, color=theme.tokens().ink)
+                item = pg.TextItem(html=qt_text(note.text), color=note.style.color or theme.tokens().ink)
                 item.setPos(x, y)
             else:
                 continue

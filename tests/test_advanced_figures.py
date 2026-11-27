@@ -13,7 +13,7 @@ from test_studio import app, pump, win
 
 from electrochem.studio import project
 from electrochem.studio.comparison import ComparisonSettings, Member, collect, write_csv
-from electrochem.studio.plot_edit import AxisOptions, CurveOptions
+from electrochem.studio.plot_edit import Annotation, AxisOptions, CurveOptions, Typography
 from electrochem.studio.publication import GridOptions, Page, PageOptions, StylePreset, build_page, click_targets, export_page
 
 
@@ -84,7 +84,9 @@ def test_figure_transfer_and_preset_grid_project_roundtrip(workspace, win, app, 
     grid = project.FigureGrid(panels=[panel_a, panel_b], options=GridOptions(share_x=True))
     control.figures["Two profiles"] = project.Figure(layout=grid)
     control.open_figure("Two profiles")
-    win.studio.editor.change(1, y=AxisOptions(label="Panel B"))
+    win.studio.editor.change(1, y=AxisOptions(label="Panel B", text_style=Typography(italic=True)),
+                             panel_label="(b) LiFePO<sub>4</sub>",
+                             annotations=[Annotation(kind="text", x=.1, y=3., text="Sample", visible=False)])
     pump(app)
     assert win.studio.editor.targets
     path = tmp_path / "advanced.cyclara"
@@ -95,6 +97,9 @@ def test_figure_transfer_and_preset_grid_project_roundtrip(workspace, win, app, 
     assert page.grid.share_x and len(page.panels) == 2
     assert page.panels[0].appearance.curves[trace.key].color == "#af2453"
     assert page.panels[1].appearance.y.label == "Panel B"
+    assert page.panels[1].appearance.y.text_style.italic
+    assert page.panels[1].appearance.panel_label == "(b) LiFePO<sub>4</sub>"
+    assert not page.panels[1].appearance.annotations[0].visible
     assert "Journal" in control.publication_presets
     assert control.apply_publication_preset(control.publication_presets["Journal"]) == 2
     assert control.figures["Overlay"].appearance.publication_styles["comparison:0"].curves[trace.key].color == "#af2453"

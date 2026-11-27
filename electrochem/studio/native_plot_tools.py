@@ -1,6 +1,5 @@
 """Shared interactive controls for single-dataset plots."""
 from dataclasses import dataclass
-from html import escape
 
 import numpy as np
 import pyqtgraph as pg
@@ -8,9 +7,10 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QMenu
 
+from ..scientific_text import qt_text
 from . import theme
 from .plot_clipboard import xy_columns
-from .plot_controls import AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, edit_fields
+from .plot_controls import GENERAL_FIELDS, edit_axis_options, edit_curves, edit_fields, pg_axis_values
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, safe_spacing
 
 PENS = {"-": Qt.SolidLine, "--": Qt.DashLine, "-.": Qt.DashDotLine, ":": Qt.DotLine}
@@ -145,12 +145,12 @@ class NativePlotTools:
         for label, group in grouped.values():
             visible = any(t.item.isVisible() for t in group)
             representative = next((t.item for t in group if t.item.isVisible()), group[0].item)
-            legend.addItem(representative, escape(label))
+            legend.addItem(representative, qt_text(label))
             for entry in legend.items[-1]:
                 entry.setOpacity(1 if visible else .35)
                 entry.mouseClickEvent = lambda e, group=group: self._legend_click(e, plot, group)
         if appearance.title or getattr(plot, "_styled_title", False):
-            plot.setTitle(escape(appearance.title) or None)
+            plot.setTitle(qt_text(appearance.title) or None)
             plot._styled_title = bool(appearance.title)
         if appearance.background or getattr(plot, "_styled_background", False):
             plot.setBackground(appearance.background or theme.tokens().view)
@@ -170,7 +170,7 @@ class NativePlotTools:
             if options.label or appearance.font or appearance.font_size is not None:
                 font = {"font-family": appearance.font or theme.FAMILY,
                         "font-size": f"{appearance.font_size or 9}pt"}
-                plot.setLabel(name, escape(options.label) if options.label else axis.labelText, **font)
+                plot.setLabel(name, qt_text(options.label) if options.label else axis.labelText, **font)
             span = plot.viewRange()[0 if direction == "x" else 1]
             step = safe_spacing(options, *sorted(span))
             axis.setTickSpacing(levels=([(step, 0)] + ([(options.minor_interval or step / 2, 0)]
@@ -249,8 +249,8 @@ class NativePlotTools:
             self.owner.profileAxesRequested.emit()
             return
         current = getattr(self.appearance(kind), direction)
-        options = edit_fields(self.owner, f"{direction.upper()} axis properties", AXIS_FIELDS, current.model_dump(),
-                              AxisOptions.model_validate)
+        options = edit_axis_options(self.owner, f"{direction.upper()} axis properties", current,
+                                    pg_axis_values(plot, direction, current))
         if options is not None:
             self.save(kind, **{direction: options})
 
@@ -263,11 +263,31 @@ class NativePlotTools:
 
     def edit(self, kind, keys):
         appearance = self.appearance(kind)
-        first = appearance.curves.get(keys[0], CurveOptions())
-        fields = CURVE_FIELDS if len(keys) == 1 else tuple(f for f in CURVE_FIELDS if f[0] != "label")
-        updated = edit_fields(self.owner, "Curve properties", fields, first.model_dump(), CurveOptions.model_validate)
+        traces = [trace for entries in self.traces.values() for key, trace in entries.items() if key in keys]
+        if not traces:
+            return
+        options = [self.options(trace) for trace in traces]
+        effective = [self._effective(trace, style) for trace, style in zip(traces, options)]
+        updated = edit_curves(self.owner, "Curve properties", options, effective)
         if updated is not None:
-            self.store(kind, keys, updated)
+            self.save(kind, curves=appearance.curves | {trace.key: style for trace, style in zip(traces, updated)})
+
+    @staticmethod
+    def _effective(trace, style):
+        pen = trace.item.opts["pen"]
+        pen = pg.mkPen(pen) if pen is not None else None
+        marker = trace.defaults["symbol"]
+        default_symbol = next((key for key, value in SYMBOLS.items() if value[0] == marker), "none")
+        line = next((key for key, value in PENS.items() if pen is not None and value == pen.style()), "none")
+        brush = trace.defaults["symbolBrush"]
+        filled = brush is not None and pg.mkBrush(brush).style() != Qt.NoBrush
+        return style.model_dump() | {"color": style.color or trace.color,
+                                     "edge_color": style.edge_color or style.color or trace.color,
+                                     "width": pen.widthF() if pen is not None else style.width,
+                                     "label": style.label or trace.label or "",
+                                     "line": line, "symbol": default_symbol if style.symbol == "default" else style.symbol,
+                                     "size": trace.item.opts["symbolSize"] or style.size,
+                                     "filled": filled if style.filled is None else style.filled}
 
     def store(self, kind, keys, options):
         curves = dict(self.appearance(kind).curves)
@@ -342,7 +362,7 @@ class NativePlotTools:
     def edit_general(self, kind):
         current = self.appearance(kind)
         result = edit_fields(self.owner, "Plot appearance", GENERAL_FIELDS, current.model_dump(),
-                             lambda fields: PlotAppearance.model_validate(current.model_dump() | fields))
+                             lambda fields: PlotAppearance.model_validate(current.model_dump() | fields), changed_only=True)
         if result is not None:
             self.owner.rec.plot_appearance[self.appearance_key(kind)] = result
             self.refresh()

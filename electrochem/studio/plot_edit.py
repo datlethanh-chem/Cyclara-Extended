@@ -9,11 +9,20 @@ Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 Number = Annotated[float, Field(allow_inf_nan=False)]
 Spacing = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 SYMBOLS = {"none": (None, "None"), "circle": ("o", "o"), "square": ("s", "s"), "triangle": ("t1", "^"),
+           "inverted triangle": ("t", "v"), "star": ("star", "*"),
            "diamond": ("d", "D"), "cross": ("x", "x"), "plus": ("+", "+")}
 
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Typography(Options):
+    family: str = ""
+    size: int | None = Field(default=None, ge=6, le=48)
+    color: Color | Literal[""] = ""
+    bold: bool | None = None
+    italic: bool | None = None
 
 
 class AxisOptions(Options):
@@ -32,6 +41,10 @@ class AxisOptions(Options):
     font: str = ""
     font_size: int | None = Field(default=None, ge=6, le=36)
 
+    text_style: Typography = Field(default_factory=Typography)
+    tick_style: Typography = Field(default_factory=Typography)
+    tick_labels: dict[str, str] = Field(default_factory=dict)
+
     @model_validator(mode="after")
     def limits(self):
         if (self.low is None) != (self.high is None) or (self.low is not None and self.low >= self.high):
@@ -48,7 +61,7 @@ class CurveOptions(Options):
     width: float = Field(default=1.4, gt=0, le=20)
     line: Literal["default", "-", "--", ":", "-.", "none"] = "default"
     visible: bool = True
-    symbol: Literal["default", "none", "circle", "square", "triangle", "diamond", "cross", "plus"] = "default"
+    symbol: Literal["default", "none", "circle", "square", "triangle", "inverted triangle", "diamond", "star", "cross", "plus"] = "default"
     filled: bool | None = None
     edge_color: Color | Literal[""] = ""
     edge_width: float = Field(default=1.0, ge=0, le=10)
@@ -65,6 +78,8 @@ class Annotation(Options):
     y: Number = 0.0
     end: Number = 0.0
     text: str = ""
+    visible: bool = True
+    style: Typography = Field(default_factory=Typography)
 
     @model_validator(mode="after")
     def range_order(self):
@@ -78,7 +93,14 @@ class PlotAppearance(Options):
     y: AxisOptions = Field(default_factory=AxisOptions)
     curves: dict[str, CurveOptions] = Field(default_factory=dict)
     show_excluded: bool = False
+    publication_guides: bool = False
     title: str = ""
+    title_style: Typography = Field(default_factory=Typography)
+    legend_title: str = ""
+    legend_labels: dict[str, str] = Field(default_factory=dict)
+    legend_style: Typography = Field(default_factory=Typography)
+    panel_label: str | None = None
+    panel_style: Typography = Field(default_factory=Typography)
     legend: Literal["default", "upper left", "upper right", "lower left", "lower right", "hidden"] = "default"
     grid: bool | None = None
     frame: Literal["full", "left-bottom"] = "full"
@@ -101,6 +123,14 @@ def curve_presentation(data, trace):
         line = trace.style if profile or trace.sd is not None else "none"
     filled = options.filled if options.filled is not None else (profile or trace.branch != "charge")
     return options, options.color or trace.color, line, SYMBOLS[marker], filled, options.label or trace.legend
+
+
+def curve_effective(data, trace):
+    options, color, line, marker, filled, label = curve_presentation(data, trace)
+    symbol = next(key for key, value in SYMBOLS.items() if value == marker)
+    return options.model_dump() | {"color": color, "edge_color": options.edge_color or color,
+                                   "line": line, "symbol": symbol, "filled": filled, "label": label}
+
 
 
 def safe_spacing(settings, lo, hi):

@@ -3,6 +3,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QUndoStack
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QToolBar
 
+from . import theme
 from .comparison import PLOTS, ComparisonSettings, Member
 from .comparison_view import ComparisonView
 from .project import Study
@@ -36,6 +37,11 @@ class PlotWindow(QMainWindow):
         self.view.split.setSizes([table_height, 400])
         self.view._initial_table_size = bool(table_height)
         self._has_focus = False
+        panel_key = f"plot_windows/{source}"
+        self.view.set_panels(studio.settings.value(f"{panel_key}/cells", True, type=bool),
+                             studio.settings.value(f"{panel_key}/tools", True, type=bool))
+        self.view.cells_panel.toggled.connect(lambda on: studio.settings.setValue(f"{panel_key}/cells", on))
+        self.view.analysis_panel.toggled.connect(lambda on: studio.settings.setValue(f"{panel_key}/tools", on))
 
         toolbar = QToolBar("Plot window", self)
         self.addToolBar(toolbar)
@@ -51,14 +57,14 @@ class PlotWindow(QMainWindow):
         full.toggled.connect(lambda on: self.showFullScreen() if on else self.showNormal())
         toolbar.addAction(full)
         toolbar.addAction("Save as comparison…", self._save_study)
-        toolbar.addAction("Open in Figures", lambda: self.studio.open_detached_publication(self.view))
+        toolbar.addAction(theme.icon("figure"), "Open in Figures", lambda: self.studio.open_detached_publication(self.view))
         self._pending = QTimer(self, singleShot=True, interval=20)
         self._pending.timeout.connect(self.refresh)
         self.refresh()
 
     def _remember_table_size(self, *_):
         height = self.view.split.sizes()[0]
-        if height > 0:
+        if self.view.cells_panel.open and height > 16:
             self.studio.settings.setValue(f"plot_windows/{self.source}/table", height)
 
     def _pin(self, enabled):
@@ -67,7 +73,7 @@ class PlotWindow(QMainWindow):
 
     def _toggle_focus(self):
         self._has_focus = not self._has_focus
-        self.view.set_panels(not self._has_focus, not self._has_focus)
+        self.view.set_panels(self.view.cells_panel.open, self.view.analysis_panel.open, self._has_focus)
 
     def _main_settings(self):
         if self.source == "comparison":
