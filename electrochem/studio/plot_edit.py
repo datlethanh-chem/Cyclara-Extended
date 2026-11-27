@@ -22,6 +22,10 @@ class AxisOptions(Options):
     high: Number | None = None
     interval: Spacing | None = None
     minor: bool = False
+    minor_interval: Spacing | None = None
+    direction: Literal["in", "out"] = "in"
+    length: int = Field(default=5, ge=1, le=20)
+    width: float = Field(default=1.0, gt=0, le=5)
     precision: int | None = Field(default=None, ge=0, le=12)
     logarithmic: bool = False
 
@@ -31,7 +35,7 @@ class AxisOptions(Options):
             raise ValueError("Enter two increasing limits, or leave both blank for automatic limits.")
         if self.logarithmic and self.low is not None and self.low <= 0:
             raise ValueError("Logarithmic limits must both be positive.")
-        if self.logarithmic and self.interval is not None:
+        if self.logarithmic and (self.interval is not None or self.minor_interval is not None):
             raise ValueError("Fixed tick intervals are available on linear axes only.")
         return self
 
@@ -43,6 +47,9 @@ class CurveOptions(Options):
     visible: bool = True
     symbol: Literal["default", "none", "circle", "square", "triangle", "diamond", "cross", "plus"] = "default"
     filled: bool | None = None
+    edge_color: Color | Literal[""] = ""
+    edge_width: float = Field(default=1.0, ge=0, le=10)
+    legend_order: int = Field(default=0, ge=0)
     size: float = Field(default=6, gt=0, le=50)
     every: int = Field(default=1, ge=1)
     opacity: float = Field(default=1, ge=0, le=1)
@@ -71,6 +78,8 @@ class PlotAppearance(Options):
     title: str = ""
     legend: Literal["default", "upper left", "upper right", "lower left", "lower right", "hidden"] = "default"
     grid: bool | None = None
+    frame: Literal["full", "left-bottom"] = "full"
+    legend_font_size: int | None = Field(default=None, ge=6, le=36)
     font: str = ""
     font_size: int | None = Field(default=None, ge=6, le=36)
     background: Color | Literal[""] = ""
@@ -97,3 +106,8 @@ def safe_spacing(settings, lo, hi):
     if interval is not None and hi - lo <= 500 * interval:
         return interval
     return None
+
+
+def legend_series(data):
+    return sorted(data.series, key=lambda trace: (
+        data.appearance.curves[trace.key].legend_order if trace.key in data.appearance.curves else 0))

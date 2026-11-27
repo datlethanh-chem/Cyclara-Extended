@@ -14,7 +14,7 @@ from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_c
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
-from .plot_edit import PlotAppearance, curve_presentation, safe_spacing
+from .plot_edit import PlotAppearance, curve_presentation, legend_series, safe_spacing
 
 PLOTS = {
     "profiles": "Potential / voltage vs. capacity",
@@ -381,12 +381,13 @@ def build_figure(data: ComparisonData, journal):
     from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
 
     appearance = data.appearance
-    for trace in data.series:
+    for trace in legend_series(data):
         options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
         if not options.visible:
             continue
         ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
+                markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                 markevery=options.every, alpha=options.opacity, label=label)
         if appearance.show_excluded and trace.excluded.any():
             ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
@@ -395,10 +396,17 @@ def build_figure(data: ComparisonData, journal):
     ax.yaxis.label.set_parse_math(False)
     if data.plot not in CURVES and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    for axis, settings, scale, limits, current in (
-        (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim),
-        (ax.yaxis, appearance.y, ax.set_yscale, ax.set_ylim, ax.get_ylim),
+    for axis, settings, scale, limits, current, side, opposite in (
+        (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim, "bottom", "top"),
+        (ax.yaxis, appearance.y, ax.set_yscale, ax.set_ylim, ax.get_ylim, "left", "right"),
     ):
+        ax.spines[side].set_linewidth(settings.width)
+        ax.spines[opposite].set_linewidth(settings.width)
+        ax.spines[opposite].set_visible(appearance.frame == "full")
+        axis.set_tick_params(which="major", length=settings.length * 0.6, width=settings.width,
+                             direction=settings.direction, **{opposite: appearance.frame == "full"})
+        axis.set_tick_params(which="minor", length=settings.length * 0.35, width=settings.width,
+                             direction=settings.direction, **{opposite: appearance.frame == "full"})
         if settings.logarithmic:
             scale("log", nonpositive="mask")
         if settings.low is not None:
@@ -406,7 +414,10 @@ def build_figure(data: ComparisonData, journal):
         if spacing := safe_spacing(settings, *sorted(current())):
             axis.set_major_locator(MultipleLocator(spacing))
         if settings.minor and not settings.logarithmic:
-            axis.set_minor_locator(AutoMinorLocator())
+            lo, hi = sorted(current())
+            interval = settings.minor_interval
+            axis.set_minor_locator(MultipleLocator(interval) if interval and hi - lo <= 500 * interval
+                                   else AutoMinorLocator())
         if settings.precision is not None and not settings.logarithmic:
             axis.set_major_formatter(FormatStrFormatter(f"%.{settings.precision}f"))
     if appearance.grid is not None:
@@ -436,4 +447,7 @@ def build_figure(data: ComparisonData, journal):
                 label.set_fontfamily(appearance.font)
             if appearance.font_size:
                 label.set_fontsize(appearance.font_size)
+    if ax.get_legend() is not None and appearance.legend_font_size is not None:
+        for label in ax.get_legend().get_texts():
+            label.set_fontsize(appearance.legend_font_size)
     return fig

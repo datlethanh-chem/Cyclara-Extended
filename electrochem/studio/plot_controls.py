@@ -64,7 +64,9 @@ def choose_color(parent, field):
 AXIS_FIELDS = (
     ("label", "Display label", str), ("low", "Minimum (blank for auto)", float),
     ("high", "Maximum (blank for auto)", float), ("interval", "Major tick interval", float),
-    ("minor", "Minor ticks", bool), ("precision", "Decimal places", int), ("logarithmic", "Logarithmic scale", bool),
+    ("minor", "Minor ticks", bool), ("minor_interval", "Minor tick interval", float),
+    ("direction", "Tick direction", {"in": "Inward", "out": "Outward"}),
+    ("length", "Tick length", int), ("width", "Axis thickness", float), ("precision", "Decimal places", int), ("logarithmic", "Logarithmic scale", bool),
 )
 CURVE_FIELDS = (
     ("label", "Legend label", str), ("color", "Color", "color"), ("width", "Line width", float),
@@ -74,13 +76,16 @@ CURVE_FIELDS = (
     ("symbol", "Symbol", {key: key.capitalize() for key in
                            ("default", "none", "circle", "square", "triangle", "diamond", "cross", "plus")}),
     ("filled", "Fill", {None: "Default", True: "Filled", False: "Open"}),
-    ("size", "Symbol size", float), ("every", "One symbol every N points", int), ("opacity", "Opacity (0 to 1)", float),
+    ("edge_color", "Symbol edge color", "color"), ("edge_width", "Symbol edge width", float),
+    ("legend_order", "Legend sort order", int), ("size", "Symbol size", float), ("every", "One symbol every N points", int), ("opacity", "Opacity (0 to 1)", float),
 )
 GENERAL_FIELDS = (
     ("title", "Plot title", str), ("font", "Font family", str), ("font_size", "Font size (pt)", int),
     ("background", "Plot background", "color"),
     ("legend", "Legend", {v: v.capitalize() for v in
                           ("default", "upper left", "upper right", "lower left", "lower right", "hidden")}),
+    ("legend_font_size", "Legend font size (pt)", int),
+    ("frame", "Axis frame", {"full": "Rectangular", "left-bottom": "Left and bottom"}),
     ("grid", "Grid", {None: "Default", True: "Shown", False: "Hidden"}),
 )
 ANNOTATION_FIELDS = (

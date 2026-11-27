@@ -16,7 +16,7 @@ import pyqtgraph as pg
 from . import theme
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
 from .strip import compress
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, curve_presentation, safe_spacing
+from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, curve_presentation, legend_series, safe_spacing
 from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, MaskCommand, edit_fields
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
@@ -35,6 +35,9 @@ class ComparisonView(QWidget):
         self.undo = undo
         self.selection = set()
         self.rectangle = None
+        self._legend_timer = QTimer(self, singleShot=True)
+        self._legend_timer.timeout.connect(self._legend_toggle)
+        self._legend_pending = None
         self.settings = ComparisonSettings()
         self._rows = ()
         self._data = None
@@ -101,6 +104,8 @@ class ComparisonView(QWidget):
             ("Y axis…", lambda: self._edit_axis("y")),
             ("Reset axis limits to automatic", self._reset_limits),
             ("Curve properties…", self._choose_curve),
+            ("Show all curves", lambda: self._legend_all(True)),
+            ("Hide all curves", lambda: self._legend_all(False)),
             ("Plot appearance…", self._edit_general),
             ("Add annotation…", self._annotate),
             ("Clear annotations", lambda: self._change_appearance(annotations=[])),
@@ -125,6 +130,7 @@ class ComparisonView(QWidget):
         self.plot = pg.PlotWidget(axisItems=theme.plain_axes())
         self.plot.setAccessibleName("Comparison overlay")
         self.legend = self.plot.addLegend(colCount=2)
+        self.legend.setToolTip("Click to toggle, double-click to isolate or show all, right-click for properties")
         layout.addWidget(self.plot, 1)
         self.cursor = QLabel("Click a point to select it. Use Plot tools to exclude or restore it.")
         self.cursor.setTextFormat(Qt.PlainText)
@@ -182,6 +188,9 @@ class ComparisonView(QWidget):
         return self._data
 
     def _options_changed(self, *_):
+        if self.settings.plot != self.plot_picker.currentData():
+            self._legend_timer.stop()
+            self._legend_pending = None
         self.settings.plot = self.plot_picker.currentData()
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
@@ -294,14 +303,16 @@ class ComparisonView(QWidget):
         if appearance.grid is not None:
             self.plot.showGrid(x=appearance.grid, y=appearance.grid, alpha=0.15)
         self.legend.setVisible(appearance.legend != "hidden")
+        self.legend.setBrush(pg.mkBrush(QColor(appearance.background or theme.tokens().view)))
+        self.legend.setPen(pg.mkPen(theme.tokens().line))
+        self.legend.setLabelTextColor(theme.tokens().ink)
+        self.legend.setLabelTextSize(f"{appearance.legend_font_size or appearance.font_size or 9}pt")
         right = appearance.legend.endswith("right")
         lower = appearance.legend.startswith("lower")
         corner = (int(right), int(lower))
         self.legend.anchor(corner, corner, (-10 if right else 10, -10 if lower else 10))
-        for trace in data.series:
+        for trace in legend_series(data):
             options, color, line, (marker, _), filled, label = curve_presentation(data, trace)
-            if not options.visible:
-                continue
             shade = QColor(color)
             shade.setAlphaF(options.opacity)
             pen = None if line == "none" else pg.mkPen(shade, width=options.width, style=PENS[line])
@@ -309,14 +320,24 @@ class ComparisonView(QWidget):
             if marker and options.every > 1:
                 symbols = [marker if i % options.every == 0 else None for i in range(len(trace.x))]
             yy = trace.plotted_y
-            item = self.plot.plot(trace.x, yy, pen=pen, connect="finite", name=escape(label),
-                                  symbol=symbols, symbolPen=shade, symbolBrush=shade if filled else None,
+            edge = QColor(options.edge_color or color)
+            edge.setAlphaF(options.opacity)
+            item = self.plot.plot(trace.x, yy, pen=pen, connect="finite",
+                                  symbol=symbols, symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=shade if filled else None,
                                   symbolSize=options.size)
             self._items[trace.key] = item
+            item.setVisible(options.visible)
+            self.legend.addItem(item, escape(label))
+            sample, caption = self.legend.items[-1]
+            if appearance.font:
+                caption.setText(escape(label), family=appearance.font)
+            for entry in (sample, caption):
+                entry.setOpacity(1.0 if options.visible else 0.35)
+                entry.mouseClickEvent = lambda ev, t=trace: self._legend_click(ev, t)
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
-            if appearance.show_excluded and trace.excluded.any():
+            if options.visible and appearance.show_excluded and trace.excluded.any():
                 self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
                                symbolPen="#888888", symbolSize=6)
         self._draw_annotations(appearance)
@@ -330,9 +351,17 @@ class ComparisonView(QWidget):
             interval = safe_spacing(axis_settings, *sorted(ranges[index]))
             levels = [(interval, 0)] if interval is not None else None
             if levels and axis_settings.minor:
-                levels.append((interval / 2, 0))
+                minor = axis_settings.minor_interval or interval / 2
+                if minor < interval and abs(ranges[index][1] - ranges[index][0]) <= 500 * minor:
+                    levels.append((minor, 0))
             axis.setTickSpacing(levels=levels)
-            axis.setStyle(maxTickLevel=2 if axis_settings.minor else 0)
+            axis.setStyle(maxTickLevel=2 if axis_settings.minor else 0,
+                          tickLength=axis_settings.length * (-1 if axis_settings.direction == "in" else 1))
+            axis.setPen(pg.mkPen(theme.tokens().muted, width=axis_settings.width))
+            opposite = self.plot.getAxis(("top", "right")[index])
+            opposite.setPen(pg.mkPen(theme.tokens().muted, width=axis_settings.width))
+            opposite.setStyle(tickLength=axis_settings.length * (-1 if axis_settings.direction == "in" else 1))
+            self.plot.getPlotItem().showAxis(("top", "right")[index], appearance.frame == "full")
             axis.picture = None
             if appearance.font or appearance.font_size:
                 font = QFont(appearance.font or theme.FAMILY)
@@ -419,20 +448,74 @@ class ComparisonView(QWidget):
             self.settings.appearance[self.settings.plot] = value
             self.refresh(True)
 
+    def _legend_click(self, event, trace):
+        event.accept()
+        if event.button() == Qt.RightButton:
+            self._edit_curve(trace)
+        elif event.button() == Qt.LeftButton:
+            if event.double():
+                self._legend_timer.stop()
+                self._legend_pending = None
+                self._legend_isolate(trace.key)
+            else:
+                self._legend_pending = trace.key
+                self._legend_timer.start(QApplication.doubleClickInterval())
+
+    def _legend_toggle(self):
+        key, self._legend_pending = self._legend_pending, None
+        if key is not None:
+            self._set_visibility({key: not self._curve_options(key).visible})
+
+    def _curve_options(self, key):
+        return self.data().appearance.curves.get(key) or CurveOptions()
+
+    def _set_visibility(self, values):
+        curves = dict(self.data().appearance.curves)
+        for key, visible in values.items():
+            curves[key] = self._curve_options(key).model_copy(update={"visible": visible})
+        self._change_appearance(curves=curves)
+
+    def _legend_all(self, visible):
+        self._set_visibility({trace.key: visible for trace in self.data().series})
+
+    def _legend_isolate(self, key):
+        keys = [trace.key for trace in self.data().series]
+        restore = [k for k in keys if self._curve_options(k).visible] == [key]
+        self._set_visibility({k: restore or k == key for k in keys})
+
     def _choose_curve(self):
         traces = self.data().series
-        names = [f"{index + 1}. {trace.legend}" for index, trace in enumerate(traces)]
-        if names:
-            choice, ok = QInputDialog.getItem(self, "Curve properties", "Curve", names, editable=False)
-            if ok:
-                self._edit_curve(traces[names.index(choice)])
+        if not traces:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Style one or more curves")
+        layout = QVBoxLayout(dialog)
+        rows = QListWidget()
+        rows.setSelectionMode(QListWidget.ExtendedSelection)
+        for trace in traces:
+            rows.addItem(QListWidgetItem(trace.legend))
+        layout.addWidget(rows)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec():
+            chosen = [traces[rows.row(item)] for item in rows.selectedItems()]
+            if chosen:
+                self._edit_curve(*chosen)
 
-    def _edit_curve(self, trace):
-        curves = self.data().appearance.curves
-        current = curves.get(trace.key, CurveOptions())
-        value = edit_fields(self, trace.legend, CURVE_FIELDS, current.model_dump(), CurveOptions.model_validate)
+    def _edit_curve(self, *traces):
+        curves = dict(self.data().appearance.curves)
+        current = self._curve_options(traces[0].key)
+        fields = CURVE_FIELDS if len(traces) == 1 else tuple(row for row in CURVE_FIELDS if row[0] != "label")
+        value = edit_fields(self, traces[0].legend if len(traces) == 1 else "Selected curves",
+                            fields, current.model_dump(),
+                            lambda changes: CurveOptions.model_validate(current.model_dump() | changes))
         if value is not None:
-            self._change_appearance(curves=curves | {trace.key: value})
+            for trace in traces:
+                curves[trace.key] = value if len(traces) == 1 else value.model_copy(
+                    update={"label": self._curve_options(trace.key).label})
+            self._change_appearance(curves=curves)
 
     def _annotate(self):
         value = edit_fields(self, "Add plot annotation", ANNOTATION_FIELDS, Annotation(kind="text").model_dump(),

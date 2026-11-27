@@ -11,3 +11,9 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 5 | Validate and package | Original and extension suites pass with scientifically checked reference cases. Validate Windows launch, import, save/reopen, export, and install/upgrade/uninstall on native Windows. Build and verify signed or published checksum evidence according to upstream release practice. |
 
 Replicate statistics and advanced comparison features are outside this roadmap.
+
+## Later comparison and figure work
+
+- Advanced Figures customization, reusable publication style presets, multi-panel composition, and batch export of saved figures.
+- Replicate mean and standard deviation, rate-capability stage labels, custom retention reference cycles, voltage at a selected capacity, capacity at a selected voltage, and peak tracking across cycles.
+- Multi-cell Origin export.
