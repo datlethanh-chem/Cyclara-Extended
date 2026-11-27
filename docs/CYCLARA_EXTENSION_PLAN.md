@@ -44,6 +44,12 @@ In **Comparison**, use **Plot tools → Show only the active cell** to edit one 
 
 Axis, curve, legend, title, and annotation edits carry through to **Publication figure** and can be reused through named comparisons and saved comparison figures. The dQ/dE bin-width action uses the existing calculation; it is a scientific setting, separate from display editing. The original single-cell tabs and their publication recipes remain available.
 
+## Phase 4.6 — scientific voltage cleaning
+
+Open **Data Cleaning** after configuring a dataset. Uncheck rows or select them using the plot, rectangle, or X range, then choose **Exclude selected**. Edits are draft until **Apply Cleaning and Recalculate**. Use **Compare dQ/dV** to overlay the original and applied results and locate original measurements in a potential range. A derivative bin can depend on several measurements.
+
+Cleaning masks the resolved potential column and keeps source rows, time, current and charge intact. It leaves gaps without interpolating across them. Ambiguous overlapping derivative ranges and voltage-dependent metrics that require missing endpoints are withheld. Current-only and whole-record exclusions are unavailable. Projects save both draft and applied masks. The Cleaning export includes original and applied-cleaning measurement CSVs and a source-linked exclusion report.
+
 ## Phase 5 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

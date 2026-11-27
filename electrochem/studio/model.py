@@ -187,6 +187,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     """The readers.ImportProfile the file was read with, for a file from another instrument."""
 
     dataset_id: str = field(default_factory=lambda: str(uuid4()), kw_only=True)
+    voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
+    draft_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     plot_masks: set[str] = field(default_factory=set, kw_only=True)
     display_label: str = field(default="", kw_only=True)
     color: str | None = field(default=None, kw_only=True)
@@ -265,6 +267,7 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     def current(self) -> bool:
         """A result is shown only for the inputs it was computed from (U01 decision 10)."""
         return (self.run is not None and not self.analysis_error and self.run.loaded is self.loaded
+                and self.run.tab.excluded_voltage_rows == self.voltage_exclusions
                 and self.run_settings == self.effective_settings() and self.run.dqde_mv == self.differential.bin_mV)
 
     def available_cycles(self) -> list[int]:

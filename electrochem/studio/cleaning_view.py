@@ -1,0 +1,540 @@
+"""Original measurement inspection and draft voltage masks."""
+
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, Qt, Signal
+from PySide6.QtGui import QUndoCommand
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
+)
+
+from ..differential import curve
+from ..table import with_potential
+from . import theme
+
+
+class Measurements(QAbstractTableModel):
+    checked = Signal(int, bool)
+    headers = ("Include", "Original row ID", "Cycle", "Step", "Branch", "Time (s)", "Potential / voltage (V)",
+               "Current (mA)", "Instrument charge (mAh)", "Voltage status")
+    branch_names = {0: "", 1: "Charge", 2: "Discharge", 3: "Rest"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.arrays = ()
+        self.ids = np.empty(0, dtype=int)
+        self.lookup = self.ids
+        self.mask = np.empty(0, dtype=bool)
+        self.filters = (None, None, 0, 0)
+        self.order = (1, Qt.AscendingOrder)
+        self.changing = False
+
+    def populate(self, tab, run):
+        n = tab.n if tab is not None else 0
+        empty = np.full(n, np.nan)
+        cycles = tab.cycle if tab is not None and tab.cycle is not None else np.full(n, np.nan)
+        branches = np.zeros(n, dtype=np.uint8)
+        if run is not None:
+            for branch in run.seg.branches:
+                branches[branch.rows] = {"charge": 1, "discharge": 2}.get(branch.direction, 0)
+            if tab.mode is not None:
+                branches[tab.mode == 3] = 3
+            if tab.cycle is None:
+                for pair in run.seg.pairs:
+                    for branch in (pair.charge, pair.discharge):
+                        if branch is not None:
+                            cycles[branch.rows] = pair.index
+        self.arrays = (np.arange(n) + 1, cycles, tab.ns if tab is not None and tab.ns is not None else empty,
+                       branches, tab.t if tab is not None else empty,
+                       tab.e if tab is not None and tab.e is not None else empty,
+                       tab.i * 1000 if tab is not None and tab.i is not None else empty,
+                       tab.q_instrument / 3.6 if tab is not None and tab.q_instrument is not None else empty)
+        self.mask = np.zeros(n, dtype=bool)
+
+    def set_mask(self, rows):
+        self.mask.fill(False)
+        if rows:
+            self.mask[list(rows)] = True
+        self.rebuild()
+
+    def rebuild(self):
+        self.changing = True
+        self.beginResetModel()
+        if self.arrays:
+            cycle, step, direction, status = self.filters
+            keep = np.ones(len(self.mask), dtype=bool)
+            if cycle is not None:
+                keep &= self.arrays[1] == cycle
+            if step is not None:
+                keep &= self.arrays[2] == step
+            if direction:
+                keep &= self.arrays[3] == direction
+            if status:
+                keep &= self.mask if status == 2 else ~self.mask
+            ids = np.flatnonzero(keep)
+            column, order = self.order
+            values = self.mask if column in (0, 9) else self.arrays[column - 1]
+            if column == 1:
+                self.ids = ids if order == Qt.AscendingOrder else ids[::-1]
+            else:
+                sortable = values[ids]
+                ranked = np.argsort(sortable if order == Qt.AscendingOrder else -sortable.astype(float), kind="stable")
+                self.ids = ids[ranked]
+        self.lookup = np.full(len(self.mask), -1, dtype=int)
+        self.lookup[self.ids] = np.arange(len(self.ids))
+        self.endResetModel()
+        self.changing = False
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.ids)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.headers[section]
+        return None
+
+    def flags(self, index):
+        return super().flags(index) | Qt.ItemIsUserCheckable if index.isValid() and index.column() == 0 else super().flags(index)
+
+    def value(self, row, column):
+        if column in (0, 9):
+            return "Excluded" if self.mask[row] else "Included"
+        value = self.arrays[column - 1][row]
+        if column == 4:
+            return self.branch_names[value]
+        if not np.isfinite(value):
+            return ""
+        return str(int(value)) if column <= 3 else format(value, ".15g")
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row, column = self.ids[index.row()], index.column()
+        if role == Qt.CheckStateRole and column == 0:
+            return Qt.Unchecked if self.mask[row] else Qt.Checked
+        if role == Qt.DisplayRole and column:
+            return self.value(row, column)
+        return None
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if index.isValid() and index.column() == 0 and role == Qt.CheckStateRole:
+            self.checked.emit(int(self.ids[index.row()]), Qt.CheckState(value) == Qt.Checked)
+            return True
+        return False
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        if 0 <= column < len(self.headers):
+            self.order = column, order
+            self.rebuild()
+
+
+class DraftCommand(QUndoCommand):
+    def __init__(self, view, record, rows):
+        super().__init__("Edit voltage exclusions")
+        self.view, self.record = view, record
+        self.before, self.after = record.draft_voltage_exclusions, rows
+
+    def _set(self, rows):
+        if self.record not in self.view.records():
+            self.view.status.emit("That file was closed; the step was dropped")
+            self.setObsolete(True)
+            return
+        self.view.set_draft(self.record, rows)
+
+    def redo(self):
+        self._set(self.after)
+
+    def undo(self):
+        self._set(self.before)
+
+
+class CleaningView(QWidget):
+    applyRequested = Signal(object)
+    changed = Signal()
+    status = Signal(str)
+
+    plots = {"Potential / voltage vs. time": (5, 6), "Potential / voltage vs. capacity": (8, 6),
+             "Current vs. time": (5, 7), "Capacity vs. time": (5, 8)}
+
+    def __init__(self, undo, records):
+        super().__init__()
+        self.undo, self.records = undo, records
+        self.record = self.table_source = self.run = None
+        self.selected = set()
+        self.syncing = False
+        self.rectangle = None
+        self.model = Measurements(self)
+        layout = QVBoxLayout(self)
+        scope = QLabel("Voltage-only cleaning preserves charge, current and cycle boundaries. "
+                       "Current-only and whole-row exclusions are unavailable.")
+        scope.setWordWrap(True)
+        layout.addWidget(scope)
+        filters = QHBoxLayout()
+        self.cycle = QLineEdit()
+        self.step = QLineEdit()
+        for field, name in ((self.cycle, "Cycle"), (self.step, "Step")):
+            field.setPlaceholderText(f"All {name.lower()}s")
+            field.setAccessibleName(f"{name} filter")
+            field.editingFinished.connect(self._filter)
+            filters.addWidget(field)
+        self.branch = QComboBox()
+        self.branch.addItems(("All branches", "Charge", "Discharge", "Rest"))
+        self.visibility = QComboBox()
+        self.visibility.addItems(("All measurements", "Included only", "Excluded only"))
+        self.yx = QComboBox()
+        self.yx.addItems(self.plots)
+        for combo in (self.branch, self.visibility):
+            combo.currentIndexChanged.connect(self._filter)
+        self.yx.currentIndexChanged.connect(self._plot)
+        for combo in (self.branch, self.visibility, self.yx):
+            filters.addWidget(combo)
+        layout.addLayout(filters)
+
+        split = QSplitter(Qt.Vertical)
+        self.graph = pg.PlotWidget(axisItems=theme.plain_axes())
+        self.graph.setMinimumHeight(100)
+        self.graph.scene().sigMouseClicked.connect(self._click)
+        split.addWidget(self.graph)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionMode(QTableView.ExtendedSelection)
+        self.table.verticalHeader().hide()
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(1, Qt.AscendingOrder)
+        self.model.modelReset.connect(self._model_reset)
+        self.model.checked.connect(lambda row, checked: self.edit({row}, not checked))
+        self.table.selectionModel().selectionChanged.connect(self._table_selection)
+        split.addWidget(self.table)
+        layout.addWidget(split, 1)
+
+        controls = QHBoxLayout()
+        for title, action in (("Exclude selected", lambda: self.edit(self.selected, True)),
+                              ("Restore selected", lambda: self.edit(self.selected, False)),
+                              ("Restore all", lambda: self.edit(self.record.draft_voltage_exclusions, False) if self.record else None),
+                              ("Rectangle", self._rectangle), ("X range…", self._range),
+                              ("Copy rows", self._copy), ("Compare dQ/dV…", self._compare_derivative),
+                              ("Export…", self._export)):
+            button = QPushButton(title)
+            button.clicked.connect(action)
+            controls.addWidget(button)
+        layout.addLayout(controls)
+        footer = QHBoxLayout()
+        self.show_excluded = QCheckBox("Show excluded points")
+        self.show_excluded.setChecked(True)
+        self.show_excluded.toggled.connect(self._plot)
+        footer.addWidget(self.show_excluded)
+        self.counts = QLabel()
+        self.counts.setWordWrap(True)
+        footer.addWidget(self.counts, 1)
+        self.apply = QPushButton("Apply Cleaning and Recalculate")
+        self.apply.setProperty("kind", "primary")
+        self.apply.clicked.connect(self._apply)
+        footer.addWidget(self.apply)
+        layout.addLayout(footer)
+
+    def show_record(self, record):
+        source = record.loaded.tab if record and record.loaded else None
+        run = record.run if record else None
+        if record is self.record and source is self.table_source and run is self.run:
+            self._counts()
+            return
+        if record is not self.record or source is not self.table_source:
+            self.selected.clear()
+        self.record, self.table_source, self.run = record, source, run
+        tab = with_potential(source, record.effective_settings().potential_role) if source is not None else None
+        self.model.populate(tab, run)
+        self.model.set_mask(record.draft_voltage_exclusions if tab is not None else ())
+
+    def set_draft(self, record, rows):
+        if record not in self.records():
+            return
+        record.draft_voltage_exclusions = rows
+        if self.record is record:
+            self.model.set_mask(rows)
+        self.changed.emit()
+
+    def edit(self, rows, exclude):
+        rec = self.record
+        if rec is None or self.table_source is None or self.table_source.e is None:
+            self.status.emit("Scientific cleaning requires a voltage or potential signal.")
+            return
+        prior = rec.draft_voltage_exclusions
+        rows = frozenset(rows)
+        result = prior | rows if exclude else prior - rows
+        if result != prior:
+            self.undo.push(DraftCommand(self, rec, result))
+
+    def _filter(self):
+        try:
+            cycle, step = (int(field.text()) if field.text().strip() else None for field in (self.cycle, self.step))
+        except ValueError:
+            self.status.emit("Enter a whole number or leave the cycle and step filters blank.")
+            return
+        self.model.filters = cycle, step, self.branch.currentIndex(), self.visibility.currentIndex()
+        self.model.rebuild()
+
+    def _model_reset(self):
+        self._sync_table()
+        self._plot()
+        self._counts()
+
+    def _counts(self):
+        rec = self.record
+        total = len(self.model.mask)
+        draft = int(np.count_nonzero(self.model.mask))
+        applied = len(rec.voltage_exclusions) if rec else 0
+        self.counts.setText(f"{total:,} rows · {total - draft:,} included · {draft:,} draft exclusions · "
+                            f"{applied:,} applied · {len(self.selected):,} selected")
+        self.apply.setEnabled(bool(rec and self.table_source is not None and self.table_source.e is not None
+                                   and rec.draft_voltage_exclusions != rec.voltage_exclusions))
+
+    def _apply(self):
+        if self.record is not None and self.apply.isEnabled():
+            self.applyRequested.emit(self.record)
+            self._counts()
+
+    def _table_selection(self, *_):
+        if self.syncing or self.model.changing:
+            return
+        self.selected = {int(self.model.ids[index.row()]) for index in self.table.selectionModel().selectedRows()}
+        self._highlight()
+        self._counts()
+
+    def _sync_table(self, scroll=False):
+        self.syncing = True
+        try:
+            positions = sorted(self.model.lookup[row] for row in self.selected if self.model.lookup[row] >= 0)
+            selection = QItemSelection()
+            if positions:
+                runs = np.split(positions, np.flatnonzero(np.diff(positions) != 1) + 1)
+                for segment in runs:
+                    selection.select(self.model.index(segment[0], 0), self.model.index(segment[-1], 0))
+            self.table.selectionModel().select(selection, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+            if scroll and positions:
+                self.table.scrollTo(self.model.index(positions[0], 0))
+        finally:
+            self.syncing = False
+
+    def select_rows(self, rows, extend=False):
+        self.selected = self.selected | set(rows) if extend else set(rows)
+        self._sync_table(scroll=True)
+        self._highlight()
+        self._counts()
+
+    def _axes(self):
+        x, y = self.plots[self.yx.currentText()]
+        return self.model.arrays[x - 1], self.model.arrays[y - 1]
+
+    def _visible_rows(self):
+        x, y = self._axes()
+        ids = np.sort(self.model.ids)
+        available = np.isfinite(x[ids]) & np.isfinite(y[ids])
+        if not self.show_excluded.isChecked():
+            available &= ~self.model.mask[ids]
+        return ids[available]
+
+    @staticmethod
+    def _sample(rows):
+        return rows[::max(1, math.ceil(len(rows) / 30000))]
+
+    def _plot(self, *_):
+        self.graph.clear()
+        self.rectangle = self.highlight = None
+        self.rendered_rows = np.empty(0, dtype=int)
+        col_x, col_y = self.plots[self.yx.currentText()]
+        theme.style_plot(self.graph, xlabel=self.model.headers[col_x], ylabel=self.model.headers[col_y])
+        if not self.model.arrays:
+            return
+        x, y = self._axes()
+        ids = self._visible_rows()
+        shown = []
+        for excluded, color, symbol in ((False, theme.tokens().secondary, "o"), (True, "#808080", "x")):
+            rows = self._sample(ids[self.model.mask[ids] == excluded])
+            if rows.size:
+                shown.append(rows)
+                self.graph.plot(x[rows], y[rows], pen=None, symbol=symbol, symbolSize=4,
+                                symbolBrush=color, symbolPen=color)
+        if shown:
+            self.rendered_rows = np.concatenate(shown)
+        if len(ids) > len(self.rendered_rows):
+            self.status.emit("The plot samples large selections for display. The table and range tools use every row.")
+        self._highlight()
+
+    def _highlight(self):
+        if not self.model.arrays:
+            return
+        if self.highlight is not None:
+            self.graph.removeItem(self.highlight)
+        rows = self._sample(np.intersect1d(self._visible_rows(), np.fromiter(self.selected, dtype=int)))
+        x, y = self._axes()
+        self.highlight = pg.PlotDataItem(x[rows], y[rows], pen=None, symbol="o", symbolSize=9,
+                                         symbolPen="#FF9800", symbolBrush=None)
+        self.graph.addItem(self.highlight, ignoreBounds=True)
+
+    def _click(self, event):
+        view = self.graph.getViewBox()
+        if (not self.model.arrays or event.button() != Qt.LeftButton or self.rectangle is not None
+                or not view.sceneBoundingRect().contains(event.scenePos())):
+            return
+        rows = self.rendered_rows
+        if not rows.size:
+            return
+        x, y = self._axes()
+        point = view.mapSceneToView(event.scenePos())
+        dx, dy = map(abs, view.viewPixelSize())
+        if dx > 0 and dy > 0:
+            metric = ((x[rows] - point.x()) / dx)**2 + ((y[rows] - point.y()) / dy)**2
+            index = int(np.argmin(metric))
+            if metric[index] <= 100:
+                self.select_rows({int(rows[index])}, bool(event.modifiers() & Qt.ControlModifier))
+
+    def _rectangle(self):
+        if not self.model.arrays:
+            return
+        if self.rectangle is None:
+            (left, right), (bottom, top) = self.graph.getViewBox().viewRange()
+            self.rectangle = pg.RectROI(((left + right) / 2, (bottom + top) / 2),
+                                        ((right - left) / 4, (top - bottom) / 4), pen="#FF9800")
+            self.graph.addItem(self.rectangle, ignoreBounds=True)
+            self.status.emit("Move or resize the rectangle, then click Rectangle again to select its rows.")
+            return
+        left, bottom = self.rectangle.pos()
+        width, height = self.rectangle.size()
+        self.graph.removeItem(self.rectangle)
+        self.rectangle = None
+        self._select_limits(left, left + width, bottom, bottom + height)
+
+    def _numeric_range(self, title):
+        text, accepted = QInputDialog.getText(self, title, "Enter minimum and maximum, separated by a comma")
+        if accepted:
+            try:
+                lo, hi = map(float, text.split(","))
+                if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+                    raise ValueError
+            except ValueError:
+                self.status.emit("Enter two increasing, finite limits.")
+            else:
+                return lo, hi
+        return None
+
+    def _range(self):
+        limits = self._numeric_range("Select X range")
+        if limits is not None:
+            self._select_limits(*limits)
+
+    def _compare_derivative(self):
+        rec = self.record
+        run = rec.valid_run() if rec else None
+        if run is None or not run.all_cycles or run.tab.e is None:
+            self.status.emit("A current analysis with voltage and paired cycles is needed for dQ/dV.")
+            return
+        cycle, ok = QInputDialog.getInt(self, "Original and cleaned dQ/dV", "Cyclara cycle",
+                                        rec.focus_cycle or run.all_cycles[0], 1, run.all_cycles[-1])
+        if not ok:
+            return
+        pair = next((pair for pair in run.seg.pairs if pair.index == cycle), None)
+        if pair is None:
+            self.status.emit("That cycle is unavailable.")
+            return
+        original = with_potential(run.loaded.tab, run.settings.potential_role)
+        branches = [branch for branch in (pair.charge, pair.discharge) if branch is not None]
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Cycle {cycle} · Original and applied-cleaning derivative")
+        dialog.resize(720, 480)
+        layout = QVBoxLayout(dialog)
+        graph = pg.PlotWidget(axisItems=theme.plain_axes())
+        graph.addLegend()
+        layout.addWidget(graph)
+        unit = ""
+        for branch in branches:
+            color = "#0072B2" if branch.direction == "charge" else "#D55E00"
+            for label, source, style in (("Original", original, Qt.DashLine), ("Applied", run.tab, Qt.SolidLine)):
+                data = curve(source, run.seg, run.settings, branch, cycle, run.dqde_mv)
+                if data is not None:
+                    unit = data.basis
+                    graph.plot(data.voltage_V, data.dqdv, name=f"{branch.direction.capitalize()} · {label}",
+                               pen=pg.mkPen(color, style=style), connect="finite")
+        theme.style_plot(graph, xlabel="Potential / voltage (V)", ylabel=f"Differential capacity ({unit})" if unit
+                         else "Differential capacity")
+        layout.addWidget(QLabel("A voltage range finds original measurements in this cycle. Derivative bins can "
+                                "depend on several measurements."))
+        locate = QPushButton("Find original measurements by voltage range…")
+        layout.addWidget(locate)
+
+        def locate_rows():
+            limits = self._numeric_range("Find original measurements by voltage")
+            if limits is None:
+                return
+            lo, hi = limits
+            selected = set()
+            for branch in branches:
+                voltage = original.e[branch.rows]
+                selected.update(map(int, branch.start + np.flatnonzero((voltage >= lo) & (voltage <= hi))))
+            self.cycle.clear()
+            self.step.clear()
+            self.branch.setCurrentIndex(0)
+            self.visibility.setCurrentIndex(0)
+            self._filter()
+            self.show_excluded.setChecked(True)
+            self.yx.setCurrentIndex(0)
+            self.select_rows(selected)
+            dialog.accept()
+
+        locate.clicked.connect(locate_rows)
+        dialog.exec()
+
+    def _select_limits(self, lo, hi, bottom=-np.inf, top=np.inf):
+        if not self.model.arrays:
+            return
+        rows = self._visible_rows()
+        x, y = self._axes()
+        keep = (x[rows] >= lo) & (x[rows] <= hi) & (y[rows] >= bottom) & (y[rows] <= top)
+        self.select_rows(set(map(int, rows[keep])))
+
+    def _copy(self):
+        rows = [int(self.model.ids[index.row()]) for index in self.table.selectionModel().selectedRows()]
+        if rows:
+            fields = range(1, len(self.model.headers))
+            QApplication.clipboard().setText("\n".join(
+                ["\t".join(self.model.headers[1:])] +
+                ["\t".join(self.model.value(row, column) for column in fields) for row in rows]))
+
+    def _export(self):
+        if self.record is None or self.table_source is None:
+            return
+        path, _ = QFileDialog.getExistingDirectory(self, "Export original and cleaned measurements")
+        if not path:
+            return
+        try:
+            self.export_measurements(Path(path))
+            self.status.emit("Exported original, cleaned and excluded-row CSV files.")
+        except OSError as exc:
+            self.status.emit(f"Could not export measurements: {exc}")
+
+    def export_measurements(self, directory):
+        applied = self.record.voltage_exclusions
+        for name in ("original", "cleaned", "exclusions"):
+            with (directory / f"{name}_measurements.csv").open("x", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                if name == "exclusions":
+                    writer.writerow(("original_row_id", "scope", "source_sha256"))
+                    writer.writerows((row + 1, "voltage", self.record.source_fingerprint) for row in sorted(applied))
+                    continue
+                writer.writerow(self.model.headers[1:])
+                for row in range(len(self.model.mask)):
+                    values = [self.model.value(row, col) for col in range(1, len(self.model.headers))]
+                    values[-1] = "Excluded" if row in applied else "Included"
+                    if name == "cleaned" and row in applied:
+                        values[5] = ""
+                    writer.writerow(values)

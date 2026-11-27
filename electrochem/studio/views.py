@@ -114,6 +114,8 @@ def no_curve_why(run, cycle, direction) -> str:
         return "interrupted"
     if br is not None and getattr(br, "pauses", 0):
         return "paused partway"
+    if br is not None and any(br.start <= row <= br.end for row in run.tab.excluded_voltage_rows):
+        return "insufficient unambiguous voltage support after cleaning"
     return "too few points or too narrow a range outside constant-voltage stages"
 
 
@@ -601,7 +603,7 @@ class TimelineView(View):
                 continue
             item = pg.PlotDataItem(th, y, pen=_pen(col, 1.0))
             w.addItem(item)
-            if big:
+            if big and not (tab.excluded_voltage_rows and w is self.top):
                 # after addItem: pyqtgraph 0.14 looks up the item's view while the scene adopts it, before the
                 # ViewBox is its parent, and clip-to-view then asks the PlotWidget for autoRangeEnabled (an
                 # AttributeError on every large file). Time is monotonic, so peak downsampling is valid.
@@ -808,11 +810,13 @@ class DataView(View):
         t = theme.tokens()
         item = pg.PlotDataItem(x, y, pen=_pen("#0072B2" if t.name == "light" else "#56B4E9", 1.0))
         pi.addItem(item)
-        if tab.n > 100_000 and np.all(np.diff(x) >= 0):          # after addItem: see TimelineView.redraw
+        if tab.n > 100_000 and not tab.excluded_voltage_rows and np.all(np.diff(x) >= 0):          # after addItem: see TimelineView.redraw
             item.setDownsampling(auto=True, method="peak"); item.setClipToView(True)
         self._points.append((self.plot, np.asarray(x, float), np.asarray(y, float),
                              lambda k: f"row {k + 1}: {xn} {x[k]:.6g}, {yn} {y[k]:.6g}"))
-        self.set_note(["Columns as recorded, read from the analysed table. Nothing here is recalculated."])
+        self.set_note(["Applied voltage exclusions leave gaps. Use Data Cleaning to view the original measurements."
+                       if tab.excluded_voltage_rows else
+                       "Columns as recorded, read from the analysed table. Nothing here is recalculated."])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
 

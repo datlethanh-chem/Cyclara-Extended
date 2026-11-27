@@ -114,6 +114,7 @@ class ComparisonData:
     series: tuple[Series, ...] = ()
     warnings: tuple[str, ...] = ()
     appearance: PlotAppearance = field(default_factory=PlotAppearance)
+    scientific_voltage_exclusions: dict[str, list[int]] = field(default_factory=dict)
 
     @property
     def xlabel(self):
@@ -267,7 +268,11 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         if axis.logarithmic and any(np.any(np.isfinite(getattr(trace, field)) & (getattr(trace, field) <= 0))
                                     for trace in series):
             warnings.append(f"Logarithmic {field.upper()} axis does not display nonpositive values.")
-    return ComparisonData(plot, *quantities[plot], tuple(series), tuple(warnings), appearance)
+    cleaning = {rec.dataset_id: [row + 1 for row in sorted(run.tab.excluded_voltage_rows)]
+                for rec, _, _, run, _, _ in inputs if run.tab.excluded_voltage_rows}
+    if cleaning:
+        warnings.append("Scientific voltage exclusions are applied before the plotted results are calculated.")
+    return ComparisonData(plot, *quantities[plot], tuple(series), tuple(warnings), appearance, cleaning)
 
 
 def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles):

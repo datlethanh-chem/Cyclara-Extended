@@ -25,7 +25,7 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QProcess, QProcessEnvironment,
                             QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap,
                            QUndoCommand, QUndoStack)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
@@ -36,6 +36,7 @@ from ..metadata import _raw_header, exported_from
 from ..readers import is_eclab, looks_tabular
 from ..workflow import DEFAULT_CYCLES, EC_LAB_DEFAULT_MASS_MG, parse_cycles
 from . import brand, platform_support, theme, worker
+from .cleaning_view import CleaningView
 from .comparison_view import ComparisonView
 from .figures import FigureStudio
 from .help_dialogs import CiteDialog, MethodsDialog
@@ -76,6 +77,7 @@ class AnswerCommand(QUndoCommand):
     def redo(self):
         rec = self.win.record_by_id(self.dataset_id)
         if rec is None:
+            self.win._status("That file was closed; the step was dropped")
             self.setObsolete(True)
             return
         if self._given:
@@ -88,6 +90,7 @@ class AnswerCommand(QUndoCommand):
     def undo(self):
         rec = self.win.record_by_id(self.dataset_id)
         if rec is None:
+            self.win._status("That file was closed; the step was dropped")
             self.setObsolete(True)
             return
         self.win._bring_forward(rec)
@@ -256,7 +259,7 @@ class Toast(QFrame):
 VIEWS = [("Overview", OverviewView), ("Profiles", ProfilesView), ("Capacity", CapacityView),
          ("dQ/dE", DifferentialView), ("Evolution", EvolutionView), ("Voltage", VoltageView), ("Timeline", TimelineView),
          ("Data", DataView)]
-VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison"]
+VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison", "Data Cleaning"]
 ISSUES = f"{__url__}/issues"
 # what the window opens: EC-Lab files, and the text or workbook exports of any other cycler
 DATA_SUFFIXES = (".mpr", ".mpt", ".cex", ".txt", ".csv", ".tsv", ".dat", ".xlsx", ".xlsm", ".xls", ".nda", ".ndax", ".res")
@@ -669,11 +672,11 @@ class MainWindow(QMainWindow):
         wl.addLayout(tl)
         head = QHBoxLayout(); head.setContentsMargins(0, 2, 0, 0)
         seg = QWidget(); seg.setObjectName("Segmented")
-        sg = QHBoxLayout(seg); sg.setContentsMargins(3, 3, 3, 3); sg.setSpacing(2)
+        sg = QGridLayout(seg); sg.setContentsMargins(3, 3, 3, 3); sg.setSpacing(2)
         self.view_buttons = QButtonGroup(self)
         for k, n in enumerate(VIEW_NAMES):
             tb = QToolButton(); tb.setText(n); tb.setCheckable(True); tb.setChecked(k == 0)
-            shortcut = f"Ctrl+{k + 1}" if k < 9 else "Ctrl+0"
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
             tb.setToolTip(f"{n} ({sc(shortcut)})")
             tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 30)
             if n == "Figures":
@@ -681,7 +684,7 @@ class MainWindow(QMainWindow):
                 tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 54)
                 self.figures_button = tb
             tb.clicked.connect(lambda _=False, k=k: self.show_view(k))
-            self.view_buttons.addButton(tb, k); sg.addWidget(tb)
+            self.view_buttons.addButton(tb, k); sg.addWidget(tb, 0, k)
         head.addWidget(seg)
         head.addSpacing(10)
         self.stale = QLabel("Updating for your last answer: until it is done, plots and tables show your previous answers")
@@ -714,6 +717,11 @@ class MainWindow(QMainWindow):
         self.comparison.differentialRequested.connect(self._comparison_bin)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.stack.addWidget(self.comparison)
+        self.cleaning = CleaningView(self.undo, self.open_records)
+        self.cleaning.applyRequested.connect(self._apply_cleaning)
+        self.cleaning.changed.connect(self._cleaning_changed)
+        self.cleaning.status.connect(self._status)
+        self.stack.addWidget(self.cleaning)
         ul.addWidget(self.stack, 1)
         # cycle strip row
         self.strip_row = QWidget()
@@ -796,19 +804,25 @@ class MainWindow(QMainWindow):
         b.setToolTip(tip); b.setAccessibleName(tip.split(" (")[0]); b.clicked.connect(fn)
         return b
 
-    def _compact_switcher(self, compact: bool):
-        """Narrow windows: the view buttons lose padding rather than the last one being cut off."""
-        if getattr(self, "_compact", None) == compact:
+    def _compact_switcher(self, compact: bool, wrap: bool):
+        """Keep every workspace reachable on small windows."""
+        mode = compact, wrap
+        if getattr(self, "_compact", None) == mode:
             return
-        self._compact = compact
-        seg = self.view_buttons.buttons()[0].parentWidget()
-        seg.layout().setSpacing(1 if compact else 2)
-        seg.layout().setContentsMargins(*((2, 3, 2, 3) if compact else (3, 3, 3, 3)))
-        for b in self.view_buttons.buttons():
-            b.setProperty("compact", compact)
-            b.style().unpolish(b); b.style().polish(b)
-            extra = (12 if compact else 30) + (24 if b is self.figures_button else 0)
-            b.setMinimumWidth(b.fontMetrics().horizontalAdvance(b.text()) + extra)
+        self._compact = mode
+        buttons = self.view_buttons.buttons()
+        grid = buttons[0].parentWidget().layout()
+        grid.setSpacing(1 if compact else 2)
+        grid.setContentsMargins(*((2, 3, 2, 3) if compact else (3, 3, 3, 3)))
+        for k, button in enumerate(buttons):
+            grid.removeWidget(button)
+            row, column = divmod(k, 6) if wrap else (0, k)
+            grid.addWidget(button, row, column)
+            button.setProperty("compact", compact)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            extra = (12 if compact else 30) + (24 if button is self.figures_button else 0)
+            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + extra)
 
     def _restyle_chrome(self):
         """Everything in the frame whose colour is drawn rather than styled: icons and the mark."""
@@ -872,7 +886,7 @@ class MainWindow(QMainWindow):
         act("again", "Analyse again", ["F5", "Ctrl+R"], lambda: self.request_analysis(self.rec) if self.rec else None)
         act("search", "Search actions…", "Ctrl+K", lambda: self.show_palette())
         for k, n in enumerate(VIEW_NAMES):
-            shortcut = f"Ctrl+{k + 1}" if k < 9 else "Ctrl+0"
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
             act(f"view{k}", f"Show {n}", shortcut, lambda _=False, k=k: self.show_view(k))
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
         act("tables", "Show the tables", "Ctrl+J", lambda on: self.toggle_tables(on), checkable=True)
@@ -1426,6 +1440,20 @@ class MainWindow(QMainWindow):
             if rec is self.rec:
                 self._show_record()
 
+    def _cleaning_changed(self):
+        self.project.enabled = True
+        self.project.changed()
+        self._update_chrome()
+
+    def _apply_cleaning(self, rec):
+        if rec not in self.records or rec.draft_voltage_exclusions == rec.voltage_exclusions:
+            return
+        rec.voltage_exclusions = rec.draft_voltage_exclusions
+        self.request_analysis(rec)
+        self._cleaning_changed()
+        if rec is self.rec:
+            self._show_record()
+
     def _start_analysis(self, rec):
         revision = rec._analysis_revision
         rec._analysis_job = revision
@@ -1436,7 +1464,8 @@ class MainWindow(QMainWindow):
         else:
             self._sync_busy()
         worker.start(worker.Job((rec.dataset_id, revision), workflow.analyse_file, rec.loaded,
-                                rec.effective_settings(), dqde_mv=rec.differential.bin_mV),
+                                rec.effective_settings(), dqde_mv=rec.differential.bin_mV,
+                                excluded_voltage_rows=rec.voltage_exclusions),
                      done=self._analysed, failed=self._analysis_failed)
         self._refresh_files()
 
@@ -1627,11 +1656,12 @@ class MainWindow(QMainWindow):
             self._files_shown_for = n
         if first:                                     # the file list appears with a file: the keyboard starts there
             self.files.setFocus(Qt.OtherFocusReason)
-        self.lower.setVisible(not on_figures and not comparing)
-        self.strip_row.setVisible(not comparing)
+        cleaning = self.stack.currentWidget() is self.cleaning
+        self.lower.setVisible(not on_figures and not comparing and not cleaning)
+        self.strip_row.setVisible(not comparing and not cleaning)
         # on the Figures page the questions stay beside the preview only where there is room for both;
         # on a narrow window the pill ("1 answer needed") brings them back
-        self.inspector.setVisible(not comparing and rec is not None and not rec.needs_mapping and (not on_figures or (
+        self.inspector.setVisible(not comparing and not cleaning and rec is not None and not rec.needs_mapping and (not on_figures or (
             self.width() >= 1200 and bool(open_questions(rec.answers, rec.loaded, rec.run)))))
 
     def _show_record(self, keep_view=True):
@@ -1639,6 +1669,10 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self._panels()
         self._refresh_methods()
+        if self.stack.currentWidget() is self.cleaning:
+            self.cleaning.show_record(rec)
+        elif rec is None and self.cleaning.record is not None:
+            self.cleaning.show_record(None)
         if self.mapping.rec is not None and (self.mapping.rec is not rec or not rec.needs_mapping):
             self.mapping.show_record(None)
         if rec is None:
@@ -1869,6 +1903,8 @@ class MainWindow(QMainWindow):
             button.setFocus(Qt.OtherFocusReason)
         if self.stack.currentWidget() is self.comparison:
             self.comparison.refresh(True)
+        if self.stack.currentWidget() is self.cleaning:
+            self.cleaning.show_record(self.rec)
         if leaving_comparison or self.stack.currentWidget() is self.comparison or comparison_figure:
             self._show_record()
         else:
@@ -1988,7 +2024,8 @@ class MainWindow(QMainWindow):
         write_csv(out / "comparison.csv", data)
         if any(trace.excluded.any() for trace in data.series):
             write_csv(out / "comparison_original.csv", data, original=True)
-        metadata = {"appearance": data.appearance.model_dump(mode="json"), "plot_only_exclusions": {
+        metadata = {"appearance": data.appearance.model_dump(mode="json"),
+                    "scientific_voltage_exclusions": data.scientific_voltage_exclusions, "plot_only_exclusions": {
             trace.key: [trace.point_id(i) for i, excluded in enumerate(trace.excluded) if excluded]
             for trace in data.series if trace.excluded.any()}}
         (out / "comparison_plot_settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
@@ -2180,6 +2217,8 @@ class MainWindow(QMainWindow):
         self.strip.update()
         self.studio.restyle()
         self.comparison.restyle()
+        if self.stack.currentWidget() is self.cleaning:
+            self.cleaning._plot()
         self.results.restyle()
         self.mapping.restyle()
         self._restyle_chrome()
@@ -2260,7 +2299,7 @@ class MainWindow(QMainWindow):
         self.search_key.setVisible(w >= 1220)
         self.search.setMinimumWidth(220 if w >= 1180 else 160)
         self.btn_folder.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if w >= 1180 else Qt.ToolButtonIconOnly)
-        self._compact_switcher(w < 1360)
+        self._compact_switcher(w < 1360, w < 1160)
         self._panels()
         cls = "tall" if h >= 820 else "short" if h >= 760 else "low"
         self.strip.setFixedHeight(74 if cls == "tall" else 48)

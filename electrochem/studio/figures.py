@@ -368,7 +368,8 @@ class FigureStudio(QWidget):
         self.rec = rec
         self.list.blockSignals(True)
         self.list.clear()
-        run = replace(rec.run, selected=self.selected_cycles(rec)) if rec and rec.run else None
+        mask_pending = bool(rec and rec.run and rec.run.tab.excluded_voltage_rows != rec.voltage_exclusions)
+        run = replace(rec.run, selected=self.selected_cycles(rec)) if rec and rec.run and not mask_pending else None
         avail = workflow.figure_builders(run, self.options()) if run else {}
         kept = self.ticks.get(rec.dataset_id, {}) if rec else {}
         for name in ORDER:
@@ -405,7 +406,7 @@ class FigureStudio(QWidget):
     def _short_why(rec):
         if rec is None or rec.error:
             return "the file could not be read"
-        if rec.loaded is None or rec.run is None:
+        if rec.loaded is None or rec.run is None or rec.run.tab.excluded_voltage_rows != rec.voltage_exclusions:
             return "not analysed yet"
         return "needs an answer"
 
@@ -428,6 +429,8 @@ class FigureStudio(QWidget):
             return f"This file could not be read: {rec.error}"
         if not rec or not rec.run:
             return "The file has not been analysed yet."
+        if rec.run.tab.excluded_voltage_rows != rec.voltage_exclusions:
+            return "Waiting for analysis with the applied voltage exclusions."
         s = rec.run.settings
         if name in ("average_voltage", "summary") and not s.energy_allowed:
             return "Needs what the potential column measures."

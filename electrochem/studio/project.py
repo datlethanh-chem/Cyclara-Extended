@@ -85,6 +85,8 @@ class Dataset(Model):
     explicit_cycles: bool = False
     focus_cycle: Cycle | None = None
     potential_column: str | None = None
+    voltage_exclusions: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
+    draft_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
     plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
 
@@ -172,7 +174,7 @@ class Manifest(Model):
     figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
     active_dataset: UUID | None = None
     active_workspace: Literal["Overview", "Profiles", "Capacity", "dQ/dE", "Evolution", "Voltage", "Timeline",
-                              "Data", "Figures", "Comparison"] = "Overview"
+                              "Data", "Figures", "Comparison", "Data Cleaning"] = "Overview"
     active_comparison: str | None = None
     active_figure: str | None = None
     comparison_publication: bool = False
@@ -333,10 +335,16 @@ def load_archive(path: Path):
                                  answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"))
+                    rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
+                    draft = dataset.draft_voltage_exclusions
+                    rec.draft_voltage_exclusions = rec.voltage_exclusions if draft is None else frozenset(draft)
+                    if any(row >= loaded.tab.n for row in rec.voltage_exclusions | rec.draft_voltage_exclusions):
+                        raise ValueError("A cleaning row is outside the original measurements")
                     rec._cycles_explicit = dataset.explicit_cycles
                     rec.run_settings = rec.effective_settings()
                     try:
-                        rec.run = workflow.analyse_file(loaded, rec.run_settings, dqde_mv=rec.differential.bin_mV)
+                        rec.run = workflow.analyse_file(loaded, rec.run_settings, dqde_mv=rec.differential.bin_mV,
+                                                        excluded_voltage_rows=rec.voltage_exclusions)
                         rec.run.selected = rec.selected_cycles()
                     except (ValueError, RuntimeError) as exc:
                         rec.analysis_error = str(exc)
@@ -354,8 +362,10 @@ def load_archive(path: Path):
 
 def signature(rec):
     """Fingerprint scientific inputs independently of presentation and machine paths."""
-    raw = json.dumps([workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
+    inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
                       rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(),
-                      Processing.model_validate(asdict(rec.differential)).model_dump()],
-                     sort_keys=True, allow_nan=False, default=str).encode("utf-8")
+                      Processing.model_validate(asdict(rec.differential)).model_dump()]
+    if rec.voltage_exclusions:
+        inputs.append({"scientific_voltage_exclusions": sorted(rec.voltage_exclusions)})
+    raw = json.dumps(inputs, sort_keys=True, allow_nan=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

@@ -107,7 +107,8 @@ class ProjectUI:
         # Dirty tracking compares authored settings, so a worker completing does not dirty a project.
         return (
             [(rec.dataset_id, rec.path, rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
-              rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks)) for rec in self.win.records],
+              rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
+              rec.voltage_exclusions, rec.draft_voltage_exclusions) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
             self.win.rec.dataset_id if self.win.rec else None, self._workspace(),
@@ -176,6 +177,9 @@ class ProjectUI:
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
                 explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
+                voltage_exclusions=sorted(rec.voltage_exclusions),
+                draft_voltage_exclusions=(sorted(rec.draft_voltage_exclusions)
+                                          if rec.draft_voltage_exclusions != rec.voltage_exclusions else None),
                 potential_column=rec.valid_run().tab.labels.get("potential") if rec.valid_run() else None,
             ))
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None

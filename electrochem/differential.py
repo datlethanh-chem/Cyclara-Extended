@@ -106,6 +106,9 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0) -> DqdvCurve | None:
     elif kind == "areal":
         q = q / s.area_cm2; basis = "mAh/(cm2 V)"
     e = tab.e[branch.rows]
+    if tab.excluded_voltage_rows and any(branch.start <= row <= branch.end for row in tab.excluded_voltage_rows):
+        mode = tab.mode[branch.rows] if tab.mode is not None else None
+        return _curve_with_voltage_gaps(e, q, mode, cycle, branch, bin_mV, basis)
     if tab.mode is not None:
         keep = tab.mode[branch.rows] != 2
         q, e = q[keep], e[keep]
@@ -126,11 +129,68 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0) -> DqdvCurve | None:
     return DqdvCurve(cycle, branch.index, branch.direction, grid, d, basis, bin_mV, qi)
 
 
+def _finite_sections(valid):
+    edges = np.flatnonzero(np.diff(np.r_[False, valid, False]))
+    return zip(edges[::2], edges[1::2])
+
+
+def _curve_with_voltage_gaps(e, q, mode, cycle, branch, bin_mV, basis):
+    """Use each time-contiguous stretch independently on a common potential grid.
+
+    A bin supported by multiple stretches is ambiguous. A bin between stretches
+    and a join with no spare grid bin are withheld so no derivative crosses a gap.
+    """
+    stretches = []
+    for start, stop in _finite_sections(np.isfinite(e)):
+        potential, charge = e[start:stop], q[start:stop]
+        if mode is not None:
+            keep = mode[start:stop] != 2
+            potential, charge = potential[keep], charge[keep]
+        if len(potential) >= 4 and np.ptp(potential) > 0:
+            order = np.argsort(potential, kind="stable")
+            stretches.append((potential[order], charge[order]))
+    if not stretches:
+        return None
+    step = bin_mV / 1000.0
+    lo = min(v[0] for v, _ in stretches)
+    hi = max(v[-1] for v, _ in stretches)
+    grid = lo + step * np.arange(int(np.floor((hi - lo) / step + 1e-9)) + 1)
+    owner = np.zeros(len(grid), dtype=int)
+    charge_at_grid = np.full(len(grid), np.nan)
+    for index, (potential, charge) in enumerate(stretches, 1):
+        start = np.searchsorted(grid, potential[0])
+        stop = np.searchsorted(grid, potential[-1], side="right")
+        domain = slice(start, stop)
+        claim = owner[domain] == 0
+        owner[domain] = np.where(claim, index, -1)
+        charge_at_grid[domain] = np.where(claim, np.interp(grid[domain], potential, charge), np.nan)
+    joined = (owner[1:] > 0) & (owner[:-1] > 0) & (owner[1:] != owner[:-1])
+    charge_at_grid[np.flatnonzero(joined) + 1] = np.nan
+    derivative = np.full(len(grid), np.nan)
+    for start, stop in _finite_sections(np.isfinite(charge_at_grid)):
+        if stop - start >= 3:
+            derivative[start:stop] = np.gradient(charge_at_grid[start:stop], grid[start:stop])
+        else:
+            charge_at_grid[start:stop] = np.nan
+    if not np.isfinite(derivative).any():
+        return None
+    return DqdvCurve(cycle, branch.index, branch.direction, grid, derivative, basis, bin_mV, charge_at_grid)
+
+
 def _find(c: DqdvCurve, min_prominence_fraction):
     y = np.abs(c.dqdv)
     if y.size < 5 or not np.isfinite(y).any() or np.nanmax(y) <= 0:
         return np.array([], int), {"prominences": np.array([]), "widths": np.array([])}
-    return find_peaks(y, prominence=min_prominence_fraction * np.nanmax(y), width=1)
+    prominence = min_prominence_fraction * np.nanmax(y)
+    if np.isfinite(y).all():
+        return find_peaks(y, prominence=prominence, width=1)
+    indices, heights, widths = [], [], []
+    for lo, hi in _finite_sections(np.isfinite(y)):
+        found, props = find_peaks(y[lo:hi], prominence=prominence, width=1)
+        indices.extend(found + lo)
+        heights.extend(props["prominences"])
+        widths.extend(props["widths"])
+    return np.asarray(indices, dtype=int), {"prominences": np.asarray(heights), "widths": np.asarray(widths)}
 
 
 def peak_search(c: DqdvCurve, min_prominence_fraction=MIN_PROMINENCE_FRACTION, max_peaks=MAX_PEAKS):
@@ -175,12 +235,13 @@ def peak_windows(c: DqdvCurve, found: list[DqdvPeak]) -> list[tuple[int, int]]:
     y = np.abs(np.asarray(c.dqdv, float))
     v = np.asarray(c.voltage_V, float)
     idx = [int(np.argmin(np.abs(v - p.voltage_V))) for p in sorted(found, key=lambda p: p.voltage_V)]
-    valleys = [_argmin(y, idx[k], idx[k + 1], False) for k in range(len(idx) - 1)]
     out = []
-    for k, p in enumerate(idx):
-        lo = valleys[k - 1] if k > 0 else _argmin(y, 0, p, True)
-        hi = valleys[k] if k < len(idx) - 1 else _argmin(y, p, len(y) - 1, False)
-        out.append((lo, hi))
+    for start, stop in _finite_sections(np.isfinite(y)):
+        group = [p for p in idx if start <= p < stop]
+        for k, p in enumerate(group):
+            lo = _argmin(y, group[k - 1], p, False) if k else _argmin(y, start, p, True)
+            hi = _argmin(y, p, group[k + 1], False) if k + 1 < len(group) else _argmin(y, p, stop - 1, False)
+            out.append((lo, hi))
     return out
 
 
@@ -197,7 +258,7 @@ def peak_charges(c: DqdvCurve, found: list[DqdvPeak]) -> list[tuple[float, float
 def curve_capacity(c: DqdvCurve) -> float:
     """Capacity spanned by the dQ/dE curve: the branch capacity with constant-voltage stages excluded."""
     q = c.grid_capacity()
-    return float(abs(q[-1] - q[0])) if len(q) else 0.0
+    return float(sum(abs(q[hi - 1] - q[lo]) for lo, hi in _finite_sections(np.isfinite(q))))
 
 
 # ------------------------------------------------------------------ pairing within a cycle

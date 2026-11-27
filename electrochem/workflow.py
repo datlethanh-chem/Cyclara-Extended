@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from . import CREDIT, __version__, citation, differential, methods_text, origin_export, plotting
+from .cleaning import exclude_voltage
 from .cycling import Settings, analyse, cumulative_charge, rows
 from .metadata import _raw_header, from_header, sibling_export, theoretical_from_header
 from .segment import segment
@@ -333,7 +334,8 @@ EC_LAB_DEFAULT_MASS_MG = 0.001          # what EC-Lab writes when the mass field
 
 
 def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde_mv: float = 10.0,
-                 peak_pair_window_mV: float | None = None) -> Run:
+                 peak_pair_window_mV: float | None = None, *,
+                 excluded_voltage_rows: frozenset[int] = frozenset()) -> Run:
     """peak_pair_window_mV, when given, replaces s.peak_pair_window_mV in the run's copy of the settings."""
     if peak_pair_window_mV is not None:
         s = replace(s, peak_pair_window_mV=float(peak_pair_window_mV))
@@ -342,12 +344,19 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
         raise ValueError("the peak-pairing window must be a positive number of mV")
     tab = with_potential(loaded.tab, s.potential_role)
     seg = segment(tab, charge=s.charge, order=s.cycle_order, rest_current_a=s.rest_current_a)
+    tab = exclude_voltage(tab, excluded_voltage_rows)
     an = analyse(tab, seg, s)
+    warnings = mass_warnings(loaded, s)
+    if excluded_voltage_rows:
+        warnings.append(f"Scientific voltage-only cleaning: {len(excluded_voltage_rows)} original rows excluded. "
+                        "Charge and cycle boundaries use the original current and time. "
+                        "dQ/dE leaves gaps where voltage support is missing. Energy and voltage metrics "
+                        "requiring the missing measurements are withheld.")
     wanted = [int(x) for x in cycles.split(",") if x.strip()] if re.fullmatch(r"[\d,\s]*", cycles) \
         else parse_cycles(cycles, [p.index for p in seg.pairs])
     available = [p.index for p in seg.pairs]
     selected = [c for c in wanted if c in available] or available[:5]
-    return Run(loaded, replace(s), seg, an, selected, dqde_mv, mass_warnings(loaded, s), tab)
+    return Run(loaded, replace(s), seg, an, selected, dqde_mv, warnings, tab)
 
 
 # ---------------------------------------------------------------- exporting
@@ -570,6 +579,9 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
             profile_name=meta.get("profile") if meta else None, mass_warnings=tuple(run.warnings))),
         "citation": {"reference": citation.plain(), "bibtex": citation.bibtex()},
     }
+    if tab.excluded_voltage_rows:
+        record["scientific_cleaning"] = {"scope": "voltage", "row_id_base": 1,
+                                         "excluded_row_ids": [i + 1 for i in sorted(tab.excluded_voltage_rows)]}
     if o.annotation:
         record["figure_style"]["annotation"] = o.annotation
     if o.figure_size_mm is not None:
