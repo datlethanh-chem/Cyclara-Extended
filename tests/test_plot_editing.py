@@ -69,7 +69,7 @@ def test_plot_edits_preserve_science_and_round_trip_through_project(win, app, tm
         assert all(entry.opacity() < 0.5 for entry in view.legend.items[0])
         view.legend.items[0][0].mouseClickEvent(Click(double=True))
         view.redraw()
-        assert [item.isVisible() for item in view._items.values()].count(True) == 1
+        assert [item.isVisible() for item in view._items.values()].count(True) == 2
         view.legend.items[0][0].mouseClickEvent(Click(double=True))
         view.redraw()
         assert all(item.isVisible() for item in view._items.values())

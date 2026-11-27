@@ -106,6 +106,7 @@ class FigureStudio(QWidget):
         super().__init__(parent)
         self.rec = None
         self.profile_snapshot = None
+        self.plot_style_snapshot = None
         self.annotation = ""
         self.cycle_override = None
         self.size_override = None
@@ -277,7 +278,10 @@ class FigureStudio(QWidget):
                                       annotation=self.annotation, figure_size_mm=self.size_override,
                                       figure_size_plot=self.current if self.size_override is not None else None,
                                       profile_axes=self.profile_snapshot or (self.rec.profile_axes if self.rec else None),
-                                      composition=self.rec.composition if self.rec else None)
+                                      composition=self.rec.composition if self.rec else None,
+                                      studio_plot_record=(replace(self.rec, plot_appearance=self.plot_style_snapshot)
+                                                          if self.rec is not None and self.plot_style_snapshot is not None
+                                                          else self.rec))
 
     def selected_cycles(self, rec):
         if self.cycle_override is None:
@@ -294,7 +298,7 @@ class FigureStudio(QWidget):
         return Appearance(journal=journal, formats=list(formats), palette=options.palette,
                           ce_range=options.ce_range, dqde_units=options.dqde_units, origin=options.origin,
                           evolution_cycles=options.evolution_cycles, plots=sorted(plots), picked=self.picked, zoom=self.zoom,
-                          profile_axes=self.profile_snapshot)
+                          profile_axes=self.profile_snapshot, plot_appearance=self.plot_style_snapshot)
 
     def set_project_appearance(self, appearance):
         from PySide6.QtCore import QSignalBlocker
@@ -306,6 +310,7 @@ class FigureStudio(QWidget):
         with QSignalBlocker(self.origin):
             self.origin.setChecked(appearance.origin)
         self.profile_snapshot = appearance.profile_axes
+        self.plot_style_snapshot = appearance.plot_appearance
         self.zoom = appearance.zoom
         self.picked = appearance.picked
         if self.comparison is None:

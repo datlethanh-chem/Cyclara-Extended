@@ -16,7 +16,7 @@ typed in the expression box.
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
@@ -43,6 +43,7 @@ def compress(cycles: list[int]) -> str:
 class CycleStrip(QWidget):
     selectionChanged = Signal(list)
     focusChanged = Signal(int)
+    propertiesRequested = Signal(int, QPoint)
 
     PAD_L, PAD_R, PAD_T, AXIS_H = 10, 10, 8, 18
 
@@ -228,6 +229,14 @@ class CycleStrip(QWidget):
         p.end()
 
     # -------------------------------------------------------------- interaction
+    def contextMenuEvent(self, event):
+        index = self._index_at(event.pos().x())
+        if index is not None:
+            self.propertiesRequested.emit(self.cycles[index], event.globalPos())
+            event.accept()
+        else:
+            super().contextMenuEvent(event)
+
     def mousePressEvent(self, e):
         if e.button() != Qt.LeftButton or not self.cycles:
             return

@@ -89,10 +89,10 @@ class PlotAppearance(Options):
 def curve_presentation(data, trace):
     """Resolve inherited line/marker styles once for both backends."""
     options = data.appearance.curves.get(trace.key) or CurveOptions()
-    profile = data.plot in {"profiles", "differential"}
+    profile = data.plot in {"profiles", "differential", "voltage_time", "current_time"}
     marker = options.symbol
     if marker == "default":
-        marker = "none" if profile else ("circle" if trace.branch == "charge" else "square")
+        marker = ("none" if profile else "circle" if data.plot == "capacity" or trace.branch == "charge" else "square")
     line = options.line
     if line == "default":
         line = trace.style if profile or trace.sd is not None else "none"
@@ -111,3 +111,25 @@ def safe_spacing(settings, lo, hi):
 def legend_series(data):
     return sorted(data.series, key=lambda trace: (
         data.appearance.curves[trace.key].legend_order if trace.key in data.appearance.curves else 0))
+
+
+def legend_groups(data):
+    """A pair shares a legend by default; a custom label names a separate branch."""
+    groups = {}
+    for trace in legend_series(data):
+        opts = data.appearance.curves.get(trace.key)
+        if opts and opts.label:
+            key, label = trace.key, opts.label
+        elif data.plot in {"profiles", "differential"}:
+            key, label = (trace.dataset_id, trace.cycle), f"{trace.label} · cycle {trace.cycle}"
+        elif data.plot == "capacity" and trace.sd is None:
+            key, label = (trace.dataset_id,), trace.label
+        else:
+            key, label = trace.key, trace.legend
+        group = groups.setdefault(key, (label, []))
+        group[1].append(trace)
+    return list(groups.values())
+
+
+def branch_legend(data):
+    return data.plot == "capacity" and any(t.branch in {"charge", "discharge"} for t in data.series)

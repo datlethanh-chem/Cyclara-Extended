@@ -25,6 +25,8 @@ from ..plotting import capacity_basis
 from . import theme
 from .model import Record, reason_for
 from .motion import Motion, animate
+from .native_plot_tools import NativePlotTools
+from .plot_cache import differential_curves
 
 pg.setConfigOptions(antialias=True, useOpenGL=False)
 
@@ -140,6 +142,8 @@ def fmt(v, d=4):
 class View(QWidget):
     """A view with a note line above and a readout line below its plots."""
     focusRequested = Signal(int)
+    detachRequested = Signal(str)
+    plotAppearanceChanged = Signal()
     title = ""
 
     def __init__(self, parent=None):
@@ -169,10 +173,12 @@ class View(QWidget):
         self.readout.setFont(theme.font(8.5, tabular=True))
         lay.addWidget(self.readout)
         self.plots: list[pg.PlotWidget] = []
+        self.plot_sources = {}
+        self.plot_tools = NativePlotTools(self)
         self._points: list = []            # (plot, x, y, label) for the readout
         self._drawn: list = []             # (item, x, y) for the first-reveal animation
 
-    def new_plot(self, xlabel=None, ylabel=None, cycles_x=False) -> pg.PlotWidget:
+    def new_plot(self, xlabel=None, ylabel=None, cycles_x=False, source=None) -> pg.PlotWidget:
         w = pg.PlotWidget(axisItems=theme.plain_axes(integer_bottom=cycles_x))
         w.setFocusPolicy(Qt.ClickFocus)       # not a Tab stop: Tab goes from the questions to the cycle list
         w.setMinimumHeight(120)
@@ -180,6 +186,8 @@ class View(QWidget):
         w.scene().sigMouseMoved.connect(lambda pos, w=w: self._hover(w, pos))
         w.setAccessibleName(self.title or "plot")
         self.plots.append(w)
+        self.plot_sources[w] = source
+        self.plot_tools.install(w)
         return w
 
     def set_empty(self, text: str | None):
@@ -195,11 +203,15 @@ class View(QWidget):
 
     def show_record(self, rec, selected, focus):
         self.rec, self.selected, self.focus = rec, list(selected), focus
+        self.plot_tools.traces.clear()
         self.redraw()
+        self.plot_tools.refresh()
 
     def set_selection(self, selected, focus):
         self.selected, self.focus = list(selected), focus
+        self.plot_tools.traces.clear()
         self.redraw()
+        self.plot_tools.refresh()
 
     def colors(self) -> dict:
         """Selected cycles take the ramp; a focused cycle outside the selection (browsing with the keyboard
@@ -218,14 +230,23 @@ class View(QWidget):
     def preview(self, c) -> bool:
         return c == self.focus and c not in self.selected
 
-    def keep(self, item, x, y):
+    def keep(self, item, x, y, *, plot=None, kind=None, cycle=None, branch="", color=None, label=None):
         self._drawn.append((item, np.asarray(x), np.asarray(y)))
+        if kind is not None:
+            self.track(plot, item, x, y, kind, cycle, branch, color, label)
+        return item
+
+    def track(self, plot, item, x, y, kind, cycle=None, branch="", color=None, label=None):
+        if self.rec is not None:
+            label = label or " · ".join(filter(None, (self.rec.label, f"cycle {cycle}" if cycle else "", branch)))
+            self.plot_tools.register(plot, item, np.asarray(x), np.asarray(y), kind, cycle, branch,
+                                     color or self.rec.display_color, label)
         return item
 
     def reveal(self):
         """Trace the curves in once, the first time a file's results are shown. Never on later redraws."""
         items = [d for d in self._drawn if d[1].size > 1]
-        if not items or not Motion.moving():
+        if not items or not Motion.moving() or (self.rec and self.rec.plot_appearance):
             return
         boxes = [w.getPlotItem().getViewBox() for w in self.plots]
         for vb in boxes:
@@ -248,6 +269,7 @@ class View(QWidget):
         for w in self.plots:
             theme.style_plot(w)
         self.redraw()
+        self.plot_tools.refresh()
 
     def fit(self):
         for w in self.plots:
@@ -362,7 +384,8 @@ class ProfilesView(View):
                 item = pg.PlotDataItem(q, e, pen=_pen(cols[c], 2.6 if focus else 1.3,
                                                       Qt.DashLine if self.preview(c) else Qt.SolidLine), connect="finite")
                 item.setZValue(10 if focus else 1)
-                pi.addItem(self.keep(item, q, e))
+                pi.addItem(self.keep(item, q, e, plot=self.plot, kind="profiles", cycle=c,
+                                     branch=br.direction, color=cols[c]))
                 d = br.direction
                 self._points.append((self.plot, q, e,
                                      lambda k, c=c, d=d, q=q, e=e: f"Cycle {c}, {d}: "
@@ -400,6 +423,8 @@ class CapacityView(View):
             w.scene().sigMouseClicked.connect(lambda ev, w=w: self._click(w, ev))
 
     def _click(self, w, ev):
+        if ev.button() != Qt.LeftButton:
+            return
         if not self.rec or not self.rec.run:
             return
         vb = w.getPlotItem().getViewBox()
@@ -447,21 +472,29 @@ class CapacityView(View):
         size = 6 if len(n) <= 150 else 4
         if not self.compact:
             _legend(self.top, t)
-        self.top.addItem(self.keep(pg.ScatterPlotItem(n, qc, symbol="o", size=size, pen=pg.mkPen(base, width=1.1),
-                                                      brush=pg.mkBrush(t.view), name="Charge (open)"), n, qc))
-        self.top.addItem(self.keep(pg.ScatterPlotItem(n, qd, symbol="o", size=size, pen=None, brush=pg.mkBrush(base),
-                                                      name="Discharge (filled)"), n, qd))
+        capacity_items = {}
+        for branch, y, fill in (("charge", qc, None), ("discharge", qd, base)):
+            point = pg.PlotDataItem(n, y, pen=None, symbol="o", symbolSize=size,
+                                    symbolPen=pg.mkPen(base, width=1.1), symbolBrush=fill)
+            capacity_items[branch] = point
+            self.top.addItem(self.keep(point, n, y, plot=self.top, kind="capacity", branch=branch, color=base,
+                                       label=f"{branch.capitalize()} · {rec.label}"))
         if np.isfinite(ce).any():
-            self.bottom.addItem(self.keep(pg.ScatterPlotItem(n, ce, symbol="t1", size=size + 1, pen=None,
-                                                             brush=pg.mkBrush(t.ink)), n, ce))
+            point = pg.PlotDataItem(n, ce, pen=None, symbol="t1", symbolSize=size + 1, symbolBrush=t.ink)
+            self.bottom.addItem(self.keep(point, n, ce, plot=self.bottom, kind="efficiency",
+                                          color=t.ink, label=f"Coulombic efficiency · {rec.label}"))
         cols = self.colors()
         idx = {int(c): k for k, c in enumerate(n)}
+        highlighted = []
         for c, col in cols.items():
             if c in idx:
                 k = idx[c]
                 ring = pg.mkPen(t.selection, width=2.0) if c == self.focus else pg.mkPen(col, width=1.0)
-                self.top.addItem(pg.ScatterPlotItem([n[k]], [qd[k]], symbol="o", size=size + 5, pen=ring,
-                                                    brush=pg.mkBrush(col)))
+                marker = pg.ScatterPlotItem([n[k]], [qd[k]], symbol="o", size=size + 5, pen=ring,
+                                           brush=pg.mkBrush(col))
+                self.top.addItem(marker)
+                highlighted.append(marker)
+        capacity_items["discharge"]._cyclara_companions = highlighted
         if self.focus in idx:
             for w in (self.top, self.bottom):
                 w.addItem(pg.InfiniteLine(self.focus, angle=90, pen=pg.mkPen(t.selection, width=1, style=Qt.DashLine)))
@@ -513,7 +546,7 @@ class DifferentialView(View):
         pi.addItem(pg.InfiniteLine(0, angle=90, pen=pg.mkPen(t.line_strong, width=1)))
         cols = self.colors()
         order = self.drawn()
-        curves, withheld = run.dqde_and_withheld(order)
+        curves, withheld = differential_curves(run, order)
         if withheld and not curves:
             self.set_note([])                        # no note of an earlier selection above the sentence
             self.set_empty(NO_DQDE.format(sym=sym))
@@ -525,9 +558,11 @@ class DifferentialView(View):
             item.setZValue(10 if focus else 1)
             if cv.reconstructed is not None and cv.reconstructed.any():
                 idx = cv.reconstructed
-                pi.plot(cv.dqdv[idx], cv.voltage_V[idx], pen=None, symbol="o", symbolSize=6,
-                        symbolBrush=None, symbolPen=cols.get(c, t.muted))
-            pi.addItem(self.keep(item, cv.dqdv, cv.voltage_V))
+                marker = pi.plot(cv.dqdv[idx], cv.voltage_V[idx], pen=None, symbol="o", symbolSize=6,
+                                 symbolBrush=None, symbolPen=cols.get(c, t.muted))
+                item._cyclara_companions = [marker]
+            pi.addItem(self.keep(item, cv.dqdv, cv.voltage_V, plot=self.plot, kind="differential", cycle=c,
+                                 branch=cv.direction, color=cols.get(c, t.muted)))
             self._points.append((self.plot, cv.dqdv, cv.voltage_V,
                                  lambda k, c=c, cv=cv: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} {unit} "
                                                        f"at {cv.voltage_V[k]:.4f} V ({cv.bin_mV:g} mV bins)"))
@@ -589,12 +624,15 @@ class VoltageView(View):
         size = 6 if len(n) <= 150 else 4
         if not self.compact:
             _legend(self.top, t)
-        self.top.addItem(self.keep(pg.ScatterPlotItem(n, vc, symbol="t1", size=size + 1, pen=None, name="Charge",
-                                                      brush=pg.mkBrush("#A8507F" if t.name == "light" else "#E59AC5")), n, vc))
-        self.top.addItem(self.keep(pg.ScatterPlotItem(n, vd, symbol="t", size=size + 1, pen=None, name="Discharge",
-                                                      brush=pg.mkBrush("#0072B2" if t.name == "light" else "#56B4E9")), n, vd))
-        self.bottom.addItem(self.keep(pg.ScatterPlotItem(n[ok], hy[ok], symbol="s", size=size, pen=None,
-                                                         brush=pg.mkBrush(t.ink)), n[ok], hy[ok]))
+        for plot, x, y, kind, branch, color, label in (
+            (self.top, n, vc, "average_voltage", "charge", "#A8507F" if t.name == "light" else "#E59AC5", "Charge"),
+            (self.top, n, vd, "average_voltage", "discharge", "#0072B2" if t.name == "light" else "#56B4E9", "Discharge"),
+            (self.bottom, n[ok], hy[ok], "hysteresis", "", t.ink, "Hysteresis"),
+        ):
+            point = pg.PlotDataItem(x, y, pen=None, symbol="t1" if branch == "charge" else "t" if branch else "s",
+                                    symbolSize=size, symbolBrush=color)
+            plot.addItem(self.keep(point, x, y, plot=plot, kind=kind, branch=branch, color=color,
+                                   label=f"{label} · {rec.label}"))
         if self.focus is not None:
             for w in (self.top, self.bottom):
                 w.addItem(pg.InfiniteLine(self.focus, angle=90, pen=pg.mkPen(t.selection, width=1, style=Qt.DashLine)))
@@ -605,6 +643,7 @@ class VoltageView(View):
 
         def lab_ok(k):
             return lab(int(np.flatnonzero(ok)[k]))
+
         self._points += [(self.top, n, vc, lab), (self.top, n, vd, lab), (self.bottom, n[ok], hy[ok], lab_ok)]
         for w in (self.top, self.bottom):
             w.getPlotItem().enableAutoRange()
@@ -628,6 +667,8 @@ class TimelineView(View):
         self._spans = []
 
     def _click(self, w, ev):
+        if ev.button() != Qt.LeftButton:
+            return
         vb = w.getPlotItem().getViewBox()
         if not vb.sceneBoundingRect().contains(ev.scenePos()):
             return
@@ -657,7 +698,9 @@ class TimelineView(View):
             if y is None:
                 continue
             item = pg.PlotDataItem(th, y, pen=_pen(col, 1.0))
-            w.addItem(item)
+            kind = "voltage_time" if w is self.top else "current_time"
+            label = f"{rec.label} · {'Potential' if w is self.top else 'Current'}"
+            w.addItem(self.track(w, item, th, y, kind, color=col, label=label))
             if big and not (tab.excluded_voltage_rows and w is self.top):
                 # after addItem: pyqtgraph 0.14 looks up the item's view while the scene adopts it, before the
                 # ViewBox is its parent, and clip-to-view then asks the PlotWidget for autoRangeEnabled (an
@@ -1034,7 +1077,8 @@ class EvolutionView(View):
                 item = pg.PlotDataItem(cv.voltage_V, y, pen=_pen(cols.get(c, t.muted), 2.4 if focus else 1.2,
                                                                  Qt.DashLine if self.preview(c) else Qt.SolidLine))
                 item.setZValue(10 if focus else 1)
-                pi.addItem(self.keep(item, cv.voltage_V, y))
+                pi.addItem(self.keep(item, cv.voltage_V, y, plot=self.plot, kind="waterfall", cycle=c,
+                                     branch=direction, color=cols.get(c, t.muted)))
                 ticks.append((rank * off, str(c)))
                 self._points.append((self.plot, cv.voltage_V, y,
                                      lambda k, c=c, cv=cv, o=rank * off: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} "

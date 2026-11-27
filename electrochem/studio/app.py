@@ -515,6 +515,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings(store, "studio")
         self.records: list[Record] = []
+        self.plot_windows = []
+        self.plot_focus = False
+        self.panel_preferences = {name: self.settings.value(f"panels/{name}", None)
+                                  for name in ("files", "cell_info", "cycles", "results",
+                                               "comparison_cells", "comparison_tools")}
         self._next_color = 0
         self._analysis_sequence = 0
         self._exports = 0
@@ -571,6 +576,8 @@ class MainWindow(QMainWindow):
         if not self.project.confirm_discard():
             e.ignore()
             return
+        for window in tuple(self.plot_windows):
+            window.close()
         self.settings.setValue("geometry", self.saveGeometry())   # size, place and maximised state, for next time
         super().closeEvent(e)
 
@@ -644,6 +651,7 @@ class MainWindow(QMainWindow):
 
         # body
         split = QSplitter(Qt.Horizontal); split.setHandleWidth(6); split.setChildrenCollapsible(False)
+        self.main_split = split
         body = QWidget(); body.setObjectName("Frame")
         bl = QHBoxLayout(body); bl.setContentsMargins(10, 10, 10, 6); bl.addWidget(split)
         v.addWidget(body, 1)
@@ -688,7 +696,17 @@ class MainWindow(QMainWindow):
             tb.clicked.connect(lambda _=False, k=k: self.show_view(k))
             self.view_buttons.addButton(tb, k); sg.addWidget(tb, 0, k)
         head.addWidget(seg)
-        head.addSpacing(10)
+        self.panel_button = QToolButton()
+        self.panel_button.setText("Panels")
+        self.panel_button.setPopupMode(QToolButton.InstantPopup)
+        head.addWidget(self.panel_button)
+        self.detach_button = QToolButton()
+        self.detach_button.setText("↗")
+        self.detach_button.setAccessibleName("Open in Separate Window")
+        self.detach_button.setToolTip("Open in Separate Window")
+        self.detach_button.clicked.connect(lambda: self.open_plot_window())
+        head.addWidget(self.detach_button)
+        head.addSpacing(4)
         self.stale = QLabel("Updating for your last answer: until it is done, plots and tables show your previous answers")
         self.stale.setProperty("role", "provisional")
         self.stale.setWordWrap(True)
@@ -706,6 +724,8 @@ class MainWindow(QMainWindow):
         for n, cls in VIEWS:
             w = cls()
             w.focusRequested.connect(self.set_focus_cycle)
+            w.detachRequested.connect(lambda kind: self.open_plot_window(kind or None))
+            w.plotAppearanceChanged.connect(self.update_plot_appearance)
             if hasattr(w, "compositionRequested"):
                 w.compositionRequested.connect(lambda: self._edit_composition())
                 w.profileAxesRequested.connect(self._edit_profile_axes)
@@ -722,12 +742,20 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.studio)
         self.comparison = ComparisonView(self.open_records, self.undo, lambda: self.rec)
         self.comparison.publicationRequested.connect(self._comparison_figure)
+        self.comparison.detachRequested.connect(lambda: self.open_plot_window("comparison"))
+        self.comparison.focusRequested.connect(lambda: self.act["focus_plot"].trigger())
         self.comparison.dataChanged.connect(self._comparison_updated)
         self.comparison.status.connect(self._status)
         self.comparison.compositionRequested.connect(self._edit_composition)
         self.comparison.differentialRequested.connect(self.set_differential_settings)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.stack.addWidget(self.comparison)
+        saved_table = self.settings.value("panels/comparison_height", 0, type=int)
+        if saved_table:
+            self.comparison.split.setSizes([saved_table, 400])
+            self.comparison._initial_table_size = True
+        self.comparison.split.splitterMoved.connect(lambda *_: self.settings.setValue(
+            "panels/comparison_height", self.comparison.split.sizes()[0]))
         self.cleaning = CleaningView(self.undo, self.open_records)
         self.cleaning.applyRequested.connect(self._apply_cleaning)
         self.cleaning.processingRequested.connect(self._edit_differential)
@@ -762,6 +790,7 @@ class MainWindow(QMainWindow):
         self.strip = CycleStrip()
         self.strip.selectionChanged.connect(self._strip_selection)
         self.strip.focusChanged.connect(self.set_focus_cycle)
+        self.strip.propertiesRequested.connect(self._cycle_plot_menu)
         sr.addWidget(self.strip)
         ul.addWidget(self.strip_row)
         vsplit.addWidget(upper)
@@ -788,8 +817,13 @@ class MainWindow(QMainWindow):
         self.inspector.answersChanged.connect(self._answer)
         self.inspector.clearRestored.connect(self._clear_restored)
         split.addWidget(self.inspector)
-        split.setSizes([250, 900, 340])
+        split.setSizes([self.settings.value("panels/files_width", 250, type=int), 900,
+                        self.settings.value("panels/info_width", 340, type=int)])
         split.setStretchFactor(1, 1)
+        split.splitterMoved.connect(self._save_panel_sizes)
+        vsplit.splitterMoved.connect(self._save_panel_sizes)
+        self._tables_height = self.settings.value("panels/results_height", 220, type=int)
+        vsplit.setSizes([640, self._tables_height])
 
         # status bar
         sb = self.statusBar()
@@ -900,6 +934,10 @@ class MainWindow(QMainWindow):
         for k, n in enumerate(VIEW_NAMES):
             shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
             act(f"view{k}", f"Show {n}", shortcut, lambda _=False, k=k: self.show_view(k))
+        act("detach", "Open in Separate Window", "", lambda: self.open_plot_window())
+        act("focus_plot", "Focus Plot", "Ctrl+Shift+J", self._focus_plot, checkable=True)
+        for panel, title in self.PLOT_PANELS.items():
+            act(f"panel_{panel}", title, "", lambda on, p=panel: self._set_panel(p, on), checkable=True)
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
         act("tables", "Show the tables", "Ctrl+J", lambda on: self.toggle_tables(on), checkable=True)
         A["tables"].setChecked(True)
@@ -948,7 +986,15 @@ class MainWindow(QMainWindow):
         e.addAction(A["search"])
         v = styled_menu(mb.addMenu("&View"))
         v.addActions([A[f"view{k}"] for k in range(len(VIEW_NAMES))]); v.addSeparator()
-        v.addActions([A["fit"], A["prev"], A["next"], A["tables"]])
+        v.addActions([A["fit"], A["prev"], A["next"], A["tables"], A["detach"], A["focus_plot"]])
+        panels = styled_menu(v.addMenu("Plot panels"))
+        panel_actions = [A[f"panel_{name}"] for name in self.PLOT_PANELS]
+        panels.addActions(panel_actions)
+        quick_panels = styled_menu(QMenu(self.panel_button))
+        quick_panels.addActions([A["focus_plot"], A["detach"]])
+        quick_panels.addSeparator()
+        quick_panels.addActions(panel_actions)
+        self.panel_button.setMenu(quick_panels)
         cm = styled_menu(v.addMenu("Cycles")); cm.addActions([A[k] for k in self._cycle_keys])
         v.addSeparator()
         v.addActions([A["theme"], A["fullscreen"]])
@@ -1637,6 +1683,7 @@ class MainWindow(QMainWindow):
             self._file_selected(self.records.index(select))
         self._update_chrome()
         self.comparison.refresh(self.stack.currentWidget() is self.comparison or self.studio.comparison is not None)
+        self._refresh_plot_windows()
         self.project.refresh_figure()
         self.project.changed()
 
@@ -1649,6 +1696,81 @@ class MainWindow(QMainWindow):
             self.rec = self.records[row]
             self._show_record()
             self.project.changed()
+
+    PLOT_PANELS = {
+        "files": "Files and project navigation",
+        "cell_info": "Cell Info",
+        "cycles": "Cycles bar",
+        "results": "Numerical results",
+        "comparison_cells": "Comparison cells",
+        "comparison_tools": "Comparison tools",
+    }
+
+    def _set_panel(self, name, visible):
+        self._save_panel_sizes()
+        self.panel_preferences[name] = "show" if visible else "hide"
+        self.settings.setValue(f"panels/{name}", self.panel_preferences[name])
+        self._panels()
+
+    def open_plot_window(self, source=None):
+        from .plot_window import PlotWindow
+        from .comparison import PLOTS
+        if source is None:
+            current = self.stack.currentWidget()
+            source = ("comparison" if current is self.comparison or self.studio.comparison is not None else
+                      "profiles" if isinstance(current, ProfilesView) else
+                      "differential" if isinstance(current, (DifferentialView, EvolutionView)) else
+                      "capacity" if isinstance(current, CapacityView) else
+                      "average_voltage" if isinstance(current, VoltageView) else
+                      "voltage_time" if isinstance(current, TimelineView) else None)
+        if source == "waterfall":
+            source = "differential"
+        if source not in PLOTS and source not in {"comparison"}:
+            choices = {**PLOTS, "comparison": "Current comparison"}
+            text, ok = QInputDialog.getItem(self, "Open in Separate Window", "Plot", list(choices.values()), editable=False)
+            if not ok:
+                return None
+            source = next(key for key, value in choices.items() if value == text)
+        window = PlotWindow(self, source)
+        self.plot_windows.append(window)
+        window.show()
+        return window
+
+    def _refresh_plot_windows(self):
+        for window in tuple(self.plot_windows):
+            window.schedule_refresh()
+
+    def update_plot_appearance(self):
+        if self.rec is not None:
+            for view in self.views:
+                if view.rec is self.rec:
+                    view.plot_tools.refresh()
+            if self.studio.isVisible() and self.studio.comparison is None:
+                self.studio.show_record(self.rec)
+        self.project.changed()
+        self._refresh_plot_windows()
+
+    def _focus_plot(self, enabled):
+        self._save_panel_sizes()
+        self.plot_focus = enabled
+        self._panels()
+
+    def _save_panel_sizes(self, *_):
+        if self.plot_focus:
+            return
+        sizes = self.main_split.sizes()
+        if sizes[0] > 0:
+            self.settings.setValue("panels/files_width", sizes[0])
+        if sizes[2] > 0:
+            self.settings.setValue("panels/info_width", sizes[2])
+        height = self.vsplit.sizes()[1]
+        if height > 70 and not self.results.collapsed:
+            self._tables_height = height
+            self.settings.setValue("panels/results_height", height)
+
+    def _panel_shown(self, name, default):
+        state = self.panel_preferences[name]
+        return not self.plot_focus and (default if state is None else state == "show")
 
     FILES_WIDE = 1680        # from this width the file list stays in view even with one file open
 
@@ -1664,20 +1786,39 @@ class MainWindow(QMainWindow):
         show = n >= 2 or (n == 1 and self.width() >= self.FILES_WIDE)
         first = show and not self.left_panel.isVisibleTo(self) and self._files_shown_for < n
         self.left_panel.setMinimumWidth(210 if self.width() >= 1280 else 170)
-        self.left_panel.setVisible(show)
-        if show:
+        before_left, before_right = self.left_panel.isHidden(), self.inspector.isHidden()
+        before_results = self.lower.isHidden()
+        self.left_panel.setVisible(rec is not None and self._panel_shown("files", show))
+        if self.left_panel.isVisibleTo(self):
             self._files_shown_for = n
-        if first:                                     # the file list appears with a file: the keyboard starts there
+        if first and self.left_panel.isVisibleTo(self): # the file list appears with a file: the keyboard starts there
             self.files.setFocus(Qt.OtherFocusReason)
         cleaning = self.stack.currentWidget() is self.cleaning
-        self.lower.setVisible(not on_figures and not comparing and not cleaning)
-        self.strip_row.setVisible(not comparing and not cleaning)
+        self.lower.setVisible(self._panel_shown("results", True) and not on_figures and not comparing and not cleaning)
+        self.strip_row.setVisible(self._panel_shown("cycles", True) and not comparing and not cleaning)
         # on the Figures page the questions stay beside the preview only where there is room for both;
         # on a narrow window the pill ("1 answer needed") brings them back
-        self.inspector.setVisible(not comparing and not cleaning and rec is not None and not rec.needs_mapping and (not on_figures or (
-            self.width() >= 1200 and bool(open_questions(rec.answers, rec.loaded, rec.run)))))
+        default_info = not comparing and not cleaning and (not on_figures or (
+            self.width() >= 1200 and bool(rec and open_questions(rec.answers, rec.loaded, rec.run))))
+        self.inspector.setVisible(rec is not None and not rec.needs_mapping and self._panel_shown("cell_info", default_info))
+        self.comparison.set_panels(self._panel_shown("comparison_cells", True),
+                                   self._panel_shown("comparison_tools", True))
+        if (before_left and not self.left_panel.isHidden()) or (before_right and not self.inspector.isHidden()):
+            left = self.settings.value("panels/files_width", 250, type=int) if not self.left_panel.isHidden() else 0
+            right = self.settings.value("panels/info_width", 340, type=int) if not self.inspector.isHidden() else 0
+            self.main_split.setSizes([left, max(300, self.main_split.width() - left - right), right])
+        if before_results and not self.lower.isHidden() and not self.results.collapsed:
+            self.vsplit.setSizes([max(150, self.vsplit.height() - self._tables_height), self._tables_height])
+        if hasattr(self, "act"):
+            visible = {"files": not self.left_panel.isHidden(), "cell_info": not self.inspector.isHidden(),
+                       "results": not self.lower.isHidden(), "cycles": not self.strip_row.isHidden(),
+                       "comparison_cells": self._panel_shown("comparison_cells", True),
+                       "comparison_tools": self._panel_shown("comparison_tools", True)}
+            for name, enabled in visible.items():
+                self.act[f"panel_{name}"].setChecked(enabled)
 
     def _show_record(self, keep_view=True):
+        self._refresh_plot_windows()
         rec = self.rec
         self._update_chrome()
         self._panels()
@@ -1832,6 +1973,45 @@ class MainWindow(QMainWindow):
         Ripple(self, self.pill, t.ok)
 
     # ---------------------------------------------------------------- selection
+    def _cycle_plot_menu(self, cycle, screen):
+        rec = self.rec
+        if rec is None:
+            return
+        view = self.stack.currentWidget()
+        from .plot_edit import CurveOptions
+        if not isinstance(view, (ProfilesView, DifferentialView)):
+            view = next(w for w in self.views if isinstance(w, ProfilesView))
+        kind = "differential" if isinstance(view, DifferentialView) else "profiles"
+        tools = view.plot_tools
+
+        def keys(cycles):
+            return [tools.key(rec, kind, c, side) for c in cycles for side in ("charge", "discharge")]
+
+        pair = keys([cycle])
+        menu = styled_menu(QMenu(self))
+        menu.addAction(f"Cycle {cycle} properties…", lambda: tools.edit(kind, pair))
+        menu.addAction("Charge curve properties…", lambda: tools.edit(kind, pair[:1]))
+        menu.addAction("Discharge curve properties…", lambda: tools.edit(kind, pair[1:]))
+        menu.addAction("Style all selected cycles…", lambda: tools.edit(kind, keys(rec.selected_cycles() or [cycle])))
+        menu.addAction("Copy charge appearance", lambda: QApplication.clipboard().setText(
+            tools.appearance(kind).curves.get(pair[0], CurveOptions()).model_dump_json()))
+        menu.addAction("Paste appearance to both branches", lambda: tools.paste(kind, pair))
+        menu.addAction("Reset cycle styles", lambda: tools.store(kind, pair, None))
+
+        def visibility(visible, isolate=False):
+            options = dict(tools.appearance(kind).curves)
+            chosen = keys(view.drawn()) if isolate else pair
+            for key in chosen:
+                options[key] = options.get(key, CurveOptions()).model_copy(update={
+                    "visible": key in pair if isolate else visible})
+            tools.save(kind, curves=options)
+
+        menu.addSeparator()
+        menu.addAction("Show cycle curves", lambda: visibility(True))
+        menu.addAction("Hide cycle curves", lambda: visibility(False))
+        menu.addAction("Isolate cycle curves", lambda: visibility(True, True))
+        menu.exec(screen)
+
     def _strip_selection(self, sel):
         if not self.rec:
             return
@@ -1888,6 +2068,7 @@ class MainWindow(QMainWindow):
             self.set_focus_cycle(nxt[0] if d > 0 else nxt[-1])
 
     def _selection_changed(self):
+        self._refresh_plot_windows()
         self.project.changed()
         rec = self.rec
         sel = rec.selected_cycles()
@@ -1958,6 +2139,7 @@ class MainWindow(QMainWindow):
             self.show_view(len(VIEWS), comparison_figure=True)
 
     def _comparison_updated(self, data):
+        self._refresh_plot_windows()
         if self.project.active_figure is not None:
             self.project.refresh_figure()
         elif self.studio.comparison is not None:
@@ -2166,6 +2348,7 @@ class MainWindow(QMainWindow):
         index = self.records.index(closing)
         self.records.remove(closing)
         self._forget_record(closing)
+        self._refresh_plot_windows()
         if closing is self.rec:
             self.rec = self.records[min(index, len(self.records) - 1)] if self.records else None
             self._show_record()
@@ -2258,6 +2441,8 @@ class MainWindow(QMainWindow):
         self.strip.update()
         self.studio.restyle()
         self.comparison.restyle()
+        for window in self.plot_windows:
+            window.view.restyle()
         if self.stack.currentWidget() is self.cleaning:
             self.cleaning._plot()
         self.results.restyle()
@@ -2341,7 +2526,7 @@ class MainWindow(QMainWindow):
         self.search.setText("  Search actions" if w >= 1100 else "  Search")
         self.search.setMinimumWidth(220 if w >= 1180 else 160 if w >= 1100 else 116)
         self.btn_folder.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if w >= 1180 else Qt.ToolButtonIconOnly)
-        self._compact_switcher(w < 1360, w < 1160)
+        self._compact_switcher(w < 1600, w < 1500)
         self._panels()
         cls = "tall" if h >= 820 else "short" if h >= 760 else "low"
         self.strip.setFixedHeight(74 if cls == "tall" else 48)

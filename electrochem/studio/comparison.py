@@ -15,9 +15,10 @@ from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_c
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
+from .plot_cache import differential_curves
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
-from .plot_edit import PlotAppearance, curve_presentation, legend_series, safe_spacing
+from .plot_edit import PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series, safe_spacing
 
 PLOTS = {
     "profiles": "Potential / voltage vs. capacity",
@@ -25,7 +26,12 @@ PLOTS = {
     "efficiency": "Coulombic efficiency vs. cycle",
     "retention": "Capacity retention vs. cycle",
     "differential": "Differential capacity vs. potential",
+    "average_voltage": "Average voltage vs. cycle",
+    "hysteresis": "Voltage hysteresis vs. cycle",
+    "voltage_time": "Potential / voltage vs. time",
+    "current_time": "Current vs. time",
 }
+TIME_PLOTS = {"voltage_time", "current_time"}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
 BRANCHES = {"both": ("charge", "discharge"), "charge": ("charge",), "discharge": ("discharge",)}
 CURVES = {"profiles", "differential"}
@@ -248,7 +254,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         if run is None:
             warnings.append(f"{label}: results unavailable ({rec.analysis_status}).")
             continue
-        if not (run.settings.terminal_voltage or run.settings.reference):
+        if plot not in TIME_PLOTS and not (run.settings.terminal_voltage or run.settings.reference):
             warnings.append(f"{label}: confirm the cell configuration and, for half-cells, the reference.")
             continue
         if curves and (problem := _potential_conflict(run)):
@@ -265,7 +271,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
                     else parse_cycles(member.cycles, available, missing, report_ranges=True))
         if missing:
             warnings.append(f"{label}: missing cycles, clipped ranges or invalid entries: {_describe(missing)}.")
-        if not selected:
+        if not selected and plot not in TIME_PLOTS:
             warnings.append(f"{label}: no available cycles for this selection.")
             continue
         inputs.append((rec, member, label, run, settings, selected))
@@ -274,12 +280,12 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     references = {ref_text(run.settings.reference) for _, _, _, run, _, _ in inputs if run.settings.reference}
     references_cycles = {run.settings.reference_cycle for _, _, _, run, _, _ in inputs}
     blocked = False
-    if len(configurations) > 1:
+    if len(configurations) > 1 and plot != "current_time":
         warnings.append("Incompatible cell configurations. Enable only half-cells or only full cells.")
         blocked = True
     if len(references) > 1:
         warnings.append("Different potential reference scales: " + ", ".join(sorted(references)) + ".")
-        blocked |= curves
+        blocked |= curves or plot in {"average_voltage", "voltage_time", "hysteresis"}
     if (plot == "retention" and len(references_cycles) > 1 and not options.replicate_statistics
             and all(member.retention == "default" for _, member, *_ in inputs)):
         detail = ", ".join(f"{label}: {run.settings.reference_cycle}" for _, _, label, run, _, _ in inputs)
@@ -307,7 +313,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
             _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles)
             if compositional:
                 series[before:] = _compose_profiles(series[before:], rec, run, axes, warnings)
-            if not curves and member.stages:
+            if not curves and plot not in TIME_PLOTS and member.stages:
                 for stage in member.stages:
                     stage_markers.setdefault(stage, []).append(label)
                 normalized = _capacity_settings(run.settings, basis)
@@ -316,7 +322,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
                                                      member.stages, BRANCHES[member.branch], CAPACITY_UNITS[basis]))
                 else:
                     warnings.append(f"{label}: normalization metadata required for the stage summary.")
-        if options.replicate_statistics and not curves:
+        if options.replicate_statistics and plot in {"capacity", "efficiency", "retention"}:
             series.extend(_group_curves(series, options, warnings))
         if plot == "retention" and series:
             warnings.append("Retention uses each cell’s own discharge reference. See the comparison warnings and CSV.")
@@ -329,6 +335,10 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         "capacity": ("Cycle", "", "Capacity", cap),
         "efficiency": ("Cycle", "", "Coulombic efficiency", "%"),
         "retention": ("Cycle", "", "Capacity retention", "%"),
+        "average_voltage": ("Cycle", "", f"Average {potential.lower()}", "V"),
+        "hysteresis": ("Cycle", "", f"{potential} hysteresis", "V"),
+        "voltage_time": ("Time", "h", potential, "V"),
+        "current_time": ("Time", "h", "Current", "mA"),
         "differential": (potential, "V", "dQ/dV" if configurations == {True} else "dQ/dE", DQU[basis]),
     }
     appearance = options.appearance.get(options.appearance_key)
@@ -445,12 +455,17 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                              plot, scope, numbers, excluded, reference_capacity, member.group.strip(),
                              reconstructed=reconstructed, interpolation=interpolation, capacity=capacity))
 
-    if plot in CURVES:
+    if plot in TIME_PLOTS:
+        values = run.tab.e if plot == "voltage_time" else run.tab.i
+        if values is not None:
+            values = values if plot == "voltage_time" else values * 1e3
+            add(run.tab.t / 3600., values, scope="row:", numbers=np.arange(len(values)))
+    elif plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
         differential = {}
         withheld = set()
         if plot == "differential":
-            resolved, withheld = run.dqde_and_withheld(cycles)
+            resolved, withheld = differential_curves(run, cycles)
             differential = {(cycle, cv.direction): cv for cycle, cv in resolved}
         unavailable, partial, no_dqde = [], [], []
         for index, cycle in enumerate(cycles):
@@ -459,7 +474,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                 if branch is None:
                     unavailable.append(f"{cycle} {side}")
                     continue
-                style = LINE_STYLES[(index * 2 + (side == "discharge") + index // 2) % len(LINE_STYLES)]
+                style = LINE_STYLES[index % len(LINE_STYLES)]
                 if plot == "profiles":
                     x, y, numbers = _profile(run, branch, settings)
                     if not branch.complete or branch.unsupported_edges:
@@ -491,7 +506,13 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
     else:
         rows = {row.cycle: row for row in run.an.cycles}
         xs = np.array(sorted(cycles))
-        if plot == "capacity":
+        if plot in {"average_voltage", "hysteresis"}:
+            sides = branches if plot == "average_voltage" else ("",)
+            for side in sides:
+                field = f"average_{side}_voltage_V" if side else "average_voltage_hysteresis_V"
+                values = [getattr(rows[c], field) if c in rows and rows[c].complete else None for c in xs]
+                add(xs, np.array(values, dtype=float), branch=side)
+        elif plot == "capacity":
             for side in branches:
                 values = [cycle_capacity(rows[c], side, settings) if c in rows and rows[c].complete else None for c in xs]
                 add(xs, np.array(values, dtype=float), branch=side)
@@ -542,7 +563,7 @@ def write_csv(path, data: ComparisonData, *, original=False):
             material = trace.composition or {}
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
-                cycle = trace.cycle if trace.cycle is not None else int(x)
+                cycle = trace.cycle if trace.cycle is not None else "" if data.plot in TIME_PLOTS else int(x)
                 writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
@@ -566,17 +587,22 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.transform.anchor_cycle if trace.transform else ""))
 
 
-def build_figure(data: ComparisonData, journal):
+def build_figure(data: ComparisonData, journal, *, ax=None):
     """Use Cyclara's publication style and the same numeric arrays as PyQtGraph and CSV."""
     from matplotlib import pyplot as plt
     from matplotlib.ticker import MaxNLocator
 
     plotting.apply_style(journal)
     width = plotting.col_width("double", journal)
-    fig, ax = plt.subplots(figsize=(width, width * 0.63), layout="constrained")
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(width, width * 0.63), layout="constrained")
+    else:
+        fig = ax.figure
     from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
 
     appearance = data.appearance
+    labels = {visible.key: label for label, group in legend_groups(data)
+              if (visible := next((trace for trace in group if curve_presentation(data, trace)[0].visible), None))}
     for trace in legend_series(data):
         options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
         if not options.visible:
@@ -584,7 +610,7 @@ def build_figure(data: ComparisonData, journal):
         ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                 markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
-                markevery=options.every, alpha=options.opacity, label=label)
+                markevery=options.every, alpha=options.opacity, label=labels.get(trace.key))
         if trace.reconstructed is not None:
             idx = trace.reconstructed & np.isfinite(trace.plotted_y)
             if idx.any():
@@ -597,7 +623,7 @@ def build_figure(data: ComparisonData, journal):
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
-    if data.plot not in CURVES and not appearance.x.logarithmic:
+    if data.plot not in CURVES | TIME_PLOTS and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     for axis, settings, scale, limits, current, side, opposite in (
         (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim, "bottom", "top"),
@@ -660,6 +686,10 @@ def build_figure(data: ComparisonData, journal):
     if boundaries or data.stages or data.extraction_marker:
         ax.set_xlim(xlim)
         ax.set_ylim(ylim)
+    if branch_legend(data) and appearance.legend != "hidden":
+        for label, fill in (("Charge", "none"), ("Discharge", "black")):
+            ax.plot([], [], linestyle="none", marker="o", markeredgecolor="black",
+                    markerfacecolor=fill, label=label)
     if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
         legend = (ax.legend(loc="best" if data.secondary else "lower left",
                             bbox_to_anchor=None if data.secondary else (0, 1.01), ncols=min(3, len(data.series)))

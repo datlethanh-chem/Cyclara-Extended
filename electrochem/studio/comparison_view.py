@@ -12,17 +12,19 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QDialog, QDialogButtonBox, QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QDialog, QDialogButtonBox, QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget, QSplitter,
 )
 import pyqtgraph as pg
 
 from . import theme
 from .composition_controls import CompositionTopAxis, configure_axes, edit_axes
 from .differential_controls import edit_differential
-from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
+from .comparison import BASES, BRANCHES, CURVES, PLOTS, TIME_PLOTS, ComparisonSettings, Member, collect, write_csv
 from .quantitative import RateStage, validate_stages, write_rows
 from .strip import compress
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, curve_presentation, legend_series, safe_spacing
+from .plot_edit import (Annotation, AxisOptions, CurveOptions, PlotAppearance,
+                        branch_legend, curve_presentation, legend_groups, legend_series, safe_spacing)
+from .plot_clipboard import xy_columns
 from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, MaskCommand, edit_fields
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
@@ -30,16 +32,20 @@ PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLi
 
 class ComparisonView(QWidget):
     publicationRequested = Signal()
+    detachRequested = Signal()
+    appearanceEdited = Signal()
+    focusRequested = Signal()
     dataChanged = Signal(object)
     status = Signal(str)
     differentialRequested = Signal(str, object)
 
     compositionRequested = Signal(object)
 
-    def __init__(self, records, undo, active_record):
+    def __init__(self, records, undo, active_record, *, detached=False):
         super().__init__()
         self.records = records
         self.active_record = active_record
+        self.detached = detached
         self.undo = undo
         self.selection = set()
         self.rectangle = None
@@ -72,7 +78,12 @@ class ComparisonView(QWidget):
         self.figure.clicked.connect(self.publicationRequested)
         controls.addWidget(self.csv)
         controls.addWidget(self.figure)
-        layout.addLayout(controls)
+        self.controls_panel = QWidget()
+        self.controls_panel.setLayout(controls)
+        layout.addWidget(self.controls_panel)
+        split = self.split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        layout.addWidget(split, 1)
 
         self.table = QTableWidget(0, 6)
         self.table.setAccessibleName("Datasets in comparison")
@@ -83,15 +94,20 @@ class ComparisonView(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.itemChanged.connect(self._item_changed)
-        self.table.setMaximumHeight(162)
-        layout.addWidget(self.table)
+        self.table.setMinimumHeight(55)
+        split.addWidget(self.table)
+        plot_panel = QWidget()
+        layout = QVBoxLayout(plot_panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        split.addWidget(plot_panel)
+        split.setStretchFactor(1, 1)
 
         shortcut = QHBoxLayout()
         self.shared_cycles = QLineEdit()
         self.shared_cycles.setPlaceholderText("1, 3, 5:10, -1")
         self.shared_cycles.setAccessibleName("Cycle expression for all datasets")
         self.shared_cycles.returnPressed.connect(self._apply_all)
-        apply_all = QPushButton("Apply cycles to all")
+        apply_all = self.apply_all_button = QPushButton("Apply cycles to all")
         apply_all.clicked.connect(self._apply_all)
         shortcut.addWidget(self.shared_cycles, 1)
         shortcut.addWidget(apply_all)
@@ -121,15 +137,19 @@ class ComparisonView(QWidget):
             ("Clear annotations", lambda: self._change_appearance(annotations=[])),
             ("Reset appearance", self._reset_appearance),
             ("dQ/dV processing…", self._change_processing),
+            ("Copy visible curves as XY columns", self._copy_visible),
+            ("Copy plot image", self._copy_plot_image),
             ("Export original plotted values…", lambda: self._export_csv(original=True)),
         ):
-            menu.addAction(title, action)
+            entry = menu.addAction(title, action)
+            if detached and title.startswith(("Exclude selected", "Restore", "Composition parameters", "dQ/dV processing")):
+                entry.setEnabled(False)
         self.show_excluded = menu.addAction("Show excluded points")
         self.show_excluded.setCheckable(True)
         self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
         tools.setMenu(menu)
         shortcut.addWidget(tools)
-        analysis = QToolButton()
+        analysis = self.analysis_button = QToolButton()
         analysis.setText("Analysis")
         analysis.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(analysis)
@@ -150,7 +170,20 @@ class ComparisonView(QWidget):
             menu.addAction(title, action)
         analysis.setMenu(menu)
         shortcut.addWidget(analysis)
-        layout.addLayout(shortcut)
+        self.tools_panel = QWidget()
+        self.tools_panel.setLayout(shortcut)
+        layout.addWidget(self.tools_panel)
+        self.plot_toolbar = QHBoxLayout()
+        for label, handler in (("Fit", self.fit), ("Pan", self._pan), ("Zoom box", self._zoom_box),
+                               ("Open in Separate Window", self.detachRequested), ("Focus Plot", self.focusRequested)):
+            if detached and label == "Open in Separate Window":
+                continue
+            button = QToolButton()
+            button.setText(label)
+            button.clicked.connect(handler)
+            self.plot_toolbar.addWidget(button)
+        self.plot_toolbar.addStretch()
+        layout.addLayout(self.plot_toolbar)
 
         self.note = QLabel()
         self.note.setTextFormat(Qt.PlainText)
@@ -177,6 +210,11 @@ class ComparisonView(QWidget):
         self._items = {}
         self._options_changed()
 
+    def set_panels(self, cells, tools):
+        self.controls_panel.setVisible(cells)
+        self.table.setVisible(cells)
+        self.tools_panel.setVisible(tools)
+
     def _combo(self, values):
         box = QComboBox()
         for value, label in values.items():
@@ -200,7 +238,8 @@ class ComparisonView(QWidget):
         live = {rec.dataset_id for rec in records}
         self.settings.members = {key: member for key, member in self.settings.members.items() if key in live}
         for rec in records:
-            self.settings.members.setdefault(rec.dataset_id, Member(cycles=compress(rec.selected_cycles()) or "1"))
+            self.settings.members.setdefault(rec.dataset_id, Member(cycles=compress(rec.selected_cycles()) or "1",
+                                                               enabled=not self.detached))
         if visible:
             self._timer.start(0)
 
@@ -227,8 +266,8 @@ class ComparisonView(QWidget):
         self.settings.plot = self.plot_picker.currentData()
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
-        self.history.setEnabled(self.settings.plot not in CURVES)
-        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention"} and
+        self.history.setEnabled(self.settings.plot not in CURVES | TIME_PLOTS)
+        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention", "average_voltage", "hysteresis"} | TIME_PLOTS and
                               not (self.settings.plot == "profiles" and self.settings.profile_axes.mode != "capacity"))
         self._timer.start(0)
 
@@ -276,7 +315,9 @@ class ComparisonView(QWidget):
                 self.table.setCellWidget(row, 5, branches)
             header_height = self.table.horizontalHeader().height() + 4
             row_height = self.table.verticalHeader().defaultSectionSize()
-            self.table.setFixedHeight(min(162, header_height + max(1, len(rows)) * row_height))
+            if not getattr(self, "_initial_table_size", False) and rows:
+                self._initial_table_size = True
+                self.split.setSizes([min(162, header_height + len(rows) * row_height), 380])
 
     def _item_changed(self, item):
         member = self.settings.members.get(self._rows[item.row()][0])
@@ -367,13 +408,6 @@ class ComparisonView(QWidget):
                                   symbolSize=options.size)
             self._items[trace.key] = item
             item.setVisible(options.visible)
-            self.legend.addItem(item, escape(label))
-            sample, caption = self.legend.items[-1]
-            if appearance.font:
-                caption.setText(escape(label), family=appearance.font)
-            for entry in (sample, caption):
-                entry.setOpacity(1.0 if options.visible else 0.35)
-                entry.mouseClickEvent = lambda ev, t=trace: self._legend_click(ev, t)
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
@@ -394,6 +428,18 @@ class ComparisonView(QWidget):
             if options.visible and appearance.show_excluded and trace.excluded.any():
                 self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
                                symbolPen="#888888", symbolSize=6)
+        for label, group in legend_groups(data):
+            representative = next((t for t in group if self._curve_options(t.key).visible), group[0])
+            item = self._items[representative.key]
+            self._add_legend_entry(item, label, group, appearance.font)
+        if branch_legend(data):
+            shade = QColor(theme.tokens().ink)
+            for branch in ("charge", "discharge"):
+                group = [trace for trace in data.series if trace.branch == branch]
+                if group:
+                    sample = pg.PlotDataItem([], [], pen=None, symbol="o", symbolPen=pg.mkPen(shade),
+                                             symbolBrush=shade if branch == "discharge" else None)
+                    self._add_legend_entry(sample, branch.capitalize(), group, appearance.font)
         self._draw_annotations(appearance)
         self._draw_analysis(data)
         if (previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel
@@ -638,6 +684,12 @@ class ComparisonView(QWidget):
             self.settings.profile_axes = axes
             self._options_changed()
 
+    def _pan(self):
+        self.plot.getViewBox().setMouseMode(pg.ViewBox.PanMode)
+
+    def _zoom_box(self):
+        self.plot.getViewBox().setMouseMode(pg.ViewBox.RectMode)
+
     def fit(self):
         self.plot.enableAutoRange()
         data = self.data()
@@ -680,10 +732,12 @@ class ComparisonView(QWidget):
     def _change_appearance(self, **fields):
         key = self.settings.appearance_key
         self.settings.appearance[key] = self.data().appearance.model_copy(update=fields)
+        self.appearanceEdited.emit()
         self.refresh(True)
 
     def _reset_appearance(self):
         self.settings.appearance.pop(self.settings.appearance_key, None)
+        self.appearanceEdited.emit()
         self.refresh(True)
 
     def _edit_axis(self, axis):
@@ -706,25 +760,38 @@ class ComparisonView(QWidget):
                             lambda fields: PlotAppearance.model_validate(app.model_dump() | fields))
         if value is not None:
             self.settings.appearance[self.settings.appearance_key] = value
+            self.appearanceEdited.emit()
             self.refresh(True)
 
-    def _legend_click(self, event, trace):
+    def _add_legend_entry(self, item, label, traces, font=""):
+        self.legend.addItem(item, escape(label))
+        sample, caption = self.legend.items[-1]
+        if font:
+            caption.setText(escape(label), family=font)
+        visible = any(self._curve_options(t.key).visible for t in traces)
+        for entry in (sample, caption):
+            entry.setOpacity(1.0 if visible else 0.35)
+            entry.mouseClickEvent = lambda ev, group=tuple(traces): self._legend_click(ev, group)
+
+    def _legend_click(self, event, traces):
         event.accept()
+        keys = tuple(t.key for t in traces)
         if event.button() == Qt.RightButton:
-            self._edit_curve(trace)
+            self._curve_menu(traces, event.screenPos())
         elif event.button() == Qt.LeftButton:
             if event.double():
                 self._legend_timer.stop()
                 self._legend_pending = None
-                self._legend_isolate(trace.key)
+                self._legend_isolate(keys)
             else:
-                self._legend_pending = trace.key
+                self._legend_pending = keys
                 self._legend_timer.start(QApplication.doubleClickInterval())
 
     def _legend_toggle(self):
-        key, self._legend_pending = self._legend_pending, None
-        if key is not None:
-            self._set_visibility({key: not self._curve_options(key).visible})
+        keys, self._legend_pending = self._legend_pending, None
+        if keys:
+            show = not any(self._curve_options(key).visible for key in keys)
+            self._set_visibility(dict.fromkeys(keys, show))
 
     def _curve_options(self, key):
         return self.data().appearance.curves.get(key) or CurveOptions()
@@ -738,10 +805,11 @@ class ComparisonView(QWidget):
     def _legend_all(self, visible):
         self._set_visibility({trace.key: visible for trace in self.data().series})
 
-    def _legend_isolate(self, key):
-        keys = [trace.key for trace in self.data().series]
-        restore = [k for k in keys if self._curve_options(k).visible] == [key]
-        self._set_visibility({k: restore or k == key for k in keys})
+    def _legend_isolate(self, selected):
+        selected = {selected} if isinstance(selected, str) else set(selected)
+        keys = {trace.key for trace in self.data().series}
+        restore = {k for k in keys if self._curve_options(k).visible} == selected
+        self._set_visibility({k: restore or k in selected for k in keys})
 
     def _choose_curve(self):
         traces = self.data().series
@@ -776,6 +844,60 @@ class ComparisonView(QWidget):
                 curves[trace.key] = value if len(traces) == 1 else value.model_copy(
                     update={"label": self._curve_options(trace.key).label})
             self._change_appearance(curves=curves)
+
+    def _copy_xy(self, traces):
+        data = self.data()
+        curves = [(trace.legend, trace.x, trace.plotted_y) for trace in traces]
+        if curves:
+            QApplication.clipboard().setText(xy_columns(curves, data.xlabel, data.ylabel))
+            self.status.emit("Copied plotted XY columns")
+
+    def _copy_visible(self):
+        self._copy_xy([trace for trace in self.data().series if self._curve_options(trace.key).visible])
+
+    def _copy_plot_image(self):
+        QApplication.clipboard().setPixmap(self.plot.grab())
+
+    def _curve_menu(self, traces, screen):
+        traces = tuple(traces)
+        first = traces[0]
+        cycle = tuple(t for t in self.data().series if t.dataset_id == first.dataset_id
+                      and t.cycle == first.cycle) if first.cycle is not None else ()
+        menu = QMenu(self)
+        menu.addAction("Curve properties…", lambda: self._edit_curve(*traces))
+        if len(cycle) > 1 and cycle != traces:
+            menu.addAction("Style both branches…", lambda: self._edit_curve(*cycle))
+        menu.addAction("Copy curve as XY columns", lambda: self._copy_xy(traces))
+        if len(cycle) > 1:
+            menu.addAction("Copy cycle as XY columns", lambda: self._copy_xy(cycle))
+        menu.addAction("Copy all visible curves as XY columns", self._copy_visible)
+        menu.addAction("Copy plot image", self._copy_plot_image)
+        menu.addAction("Copy curve appearance", lambda: QApplication.clipboard().setText(
+            self._curve_options(first.key).model_dump_json()))
+        menu.addAction("Paste curve appearance", lambda: self._paste_curve_options(traces))
+        menu.addAction("Reset curve appearance", lambda: self._store_curve_options(traces, None))
+        menu.addAction("Isolate curves", lambda: self._legend_isolate([t.key for t in traces]))
+        if not self.detached:
+            menu.addAction("Open in Separate Window", self.detachRequested.emit)
+        menu.exec(screen.toPoint() if hasattr(screen, "toPoint") else screen)
+
+    def _store_curve_options(self, traces, style):
+        options = dict(self.data().appearance.curves)
+        for trace in traces:
+            if style is None:
+                options.pop(trace.key, None)
+            else:
+                options[trace.key] = style if len(traces) == 1 else style.model_copy(
+                    update={"label": self._curve_options(trace.key).label})
+        self._change_appearance(curves=options)
+
+    def _paste_curve_options(self, traces):
+        try:
+            style = CurveOptions.model_validate_json(QApplication.clipboard().text())
+        except ValueError:
+            self.status.emit("The clipboard does not contain Cyclara curve appearance.")
+            return
+        self._store_curve_options(traces, style)
 
     def _annotate(self):
         value = edit_fields(self, "Add plot annotation", ANNOTATION_FIELDS, Annotation(kind="text").model_dump(),
@@ -844,9 +966,10 @@ class ComparisonView(QWidget):
         return result
 
     def _plot_click(self, event):
-        if event.double():
-            for name, axis in (("bottom", "x"), ("left", "y")):
-                if self.plot.getAxis(name).sceneBoundingRect().contains(event.scenePos()):
+        if event.double() or event.button() == Qt.RightButton:
+            for name, axis in (("bottom", "x"), ("left", "y"), ("top", "x")):
+                if self.plot.getAxis(name).isVisible() and self.plot.getAxis(name).sceneBoundingRect().contains(event.scenePos()):
+                    event.accept()
                     self._edit_axis(axis)
                     return
         if event.button() not in (Qt.LeftButton, Qt.RightButton) or self.rectangle is not None:
@@ -855,16 +978,25 @@ class ComparisonView(QWidget):
         if found:
             trace, index = found
             if event.button() == Qt.RightButton:
-                self._edit_curve(trace)
+                event.accept()
+                self._curve_menu((trace,), event.screenPos())
             else:
                 key = (trace.dataset_id, trace.point_id(index))
                 self.selection.symmetric_difference_update({key})
                 self._draw_selection()
+        elif event.button() == Qt.RightButton and not self.detached:
+            menu = QMenu(self)
+            menu.addAction("Open in Separate Window", self.detachRequested.emit)
+            menu.addAction("Copy visible curves as XY columns", self._copy_visible)
+            menu.addAction("Focus Plot", self.focusRequested.emit)
+            event.accept()
+            menu.exec(event.screenPos().toPoint())
 
     def _point_text(self, trace, index):
         data = self.data()
-        cycle = trace.cycle if trace.cycle is not None else int(trace.x[index])
-        text = (f"{trace.label} · cycle {cycle} {trace.branch} · "
+        cycle = trace.cycle if trace.cycle is not None else None if data.plot in TIME_PLOTS else int(trace.x[index])
+        context = f" · cycle {cycle}" if cycle is not None else ""
+        text = (f"{trace.label}{context} {trace.branch} · "
                 f"{trace.x[index]:.17g} {data.x_unit} · {trace.y[index]:.17g} {data.y_unit}")
         if trace.sd is not None:
             sd = f"{trace.sd[index]:.6g} {data.y_unit}" if np.isfinite(trace.sd[index]) else "unavailable"

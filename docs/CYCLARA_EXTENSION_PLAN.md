@@ -76,6 +76,14 @@ Per-cycle mode starts again at x₀ for each cycle. Continuous mode starts at th
 
 Selected axis settings are saved with the dataset, comparison or named figure. Figures write the original profile CSV and a companion `curves_potential_composition.csv` with original and signed specific capacity, apparent content and the effective anchor. Comparison CSVs include the corresponding provenance when a composition profile is selected.
 
+## Plot panels and desktop windows
+
+**Panels** and **View → Plot panels** show or hide Files, Cell Info, Cycles, Results, and the Comparison cells and tools. **Focus Plot** temporarily hides these panels. Use the splitters to resize sidebars, the results table, and the Comparison table. Preferences apply locally across projects.
+
+Use **Open in Separate Window** in the toolbar, View menu or plot context menu. Each window uses the Comparison plot controls and can be moved, resized, maximized or pinned above other windows. **Live linked** follows the main comparison or the active dataset. Turn it off to choose independent cells, cycles and styles. Both modes use current valid dataset results. Closing a source drops its curves. Save a window as a named comparison to persist its analysis settings. Window geometry is remembered by plot type.
+
+Right-click a curve or its legend for properties, copy/paste, or Origin-ready XY columns. For Profiles and dQ/dV, right-click a cycle on the Cycles bar to style both branches, apply styles to selected cycles, or hide and isolate them without changing science. Paired legends toggle both branches by default. Capacity comparisons include a dataset key and common open/filled branch markers. Comparison, detached plots, and separately exported styled single-cell figures use the project appearance settings.
+
 ## Phase 7 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

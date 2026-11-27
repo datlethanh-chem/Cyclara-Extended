@@ -98,6 +98,7 @@ class Dataset(Model):
     potential_column: str | None = None
     voltage_exclusions: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
     draft_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
+    plot_appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
     plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
 
@@ -116,7 +117,8 @@ class MemberSettings(Model):
 
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
-    plot: Literal["profiles", "capacity", "efficiency", "retention", "differential"] = "profiles"
+    plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
+                  "average_voltage", "hysteresis", "voltage_time", "current_time"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -151,6 +153,7 @@ class Appearance(Model):
     picked: str | None = None
     zoom: Literal["fit", "true", "x2"] = "fit"
     profile_axes: ProfileAxes | None = None
+    plot_appearance: dict[str, PlotAppearance] | None = None
 
     _journal = field_validator("journal")(Study.known_journal.__func__)
 
@@ -353,7 +356,7 @@ def load_archive(path: Path):
                     if found_sidecar != expected_sidecar:
                         raise ValueError("Could not reproduce the saved header sidecar")
                     rec = Record(source, loaded=loaded, dataset_id=str(dataset.dataset_id),
-                                 plot_masks=set(dataset.plot_masks), display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
+                                 plot_masks=set(dataset.plot_masks), plot_appearance=dataset.plot_appearance, display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
                                  answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"), composition=dataset.composition,

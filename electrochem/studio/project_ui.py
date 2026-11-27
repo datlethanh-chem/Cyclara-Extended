@@ -108,7 +108,8 @@ class ProjectUI:
         return (
             [(rec.dataset_id, rec.path, rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
-              rec.voltage_exclusions, rec.draft_voltage_exclusions) for rec in self.win.records],
+              rec.voltage_exclusions, rec.draft_voltage_exclusions,
+              rec.composition, rec.profile_axes, dict(rec.plot_appearance)) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
             self.win.rec.dataset_id if self.win.rec else None, self._workspace(),
@@ -176,7 +177,7 @@ class ProjectUI:
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
-                composition=rec.composition, profile_axes=rec.profile_axes,
+                composition=rec.composition, profile_axes=rec.profile_axes, plot_appearance=rec.plot_appearance,
                 explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
                 voltage_exclusions=sorted(rec.voltage_exclusions),
                 draft_voltage_exclusions=(sorted(rec.draft_voltage_exclusions)
@@ -350,7 +351,8 @@ class ProjectUI:
         elif win.rec is not None and win.rec.valid_run() is not None:
             figure = project.Figure(dataset_id=UUID(win.rec.dataset_id), cycles=win.studio.selected_cycles(win.rec),
                                     appearance=win.studio.project_appearance().model_copy(
-                                        update={"picked": win.studio.current, "profile_axes": win.studio.options().profile_axes}),
+                                        update={"picked": win.studio.current, "profile_axes": win.studio.options().profile_axes,
+                                                "plot_appearance": dict(win.studio.options().studio_plot_record.plot_appearance)}),
                                     annotation=annotation,
                                     size_mm=win.studio.saved_size())
         else:

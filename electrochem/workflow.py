@@ -465,6 +465,7 @@ class ExportOptions:
     figure_size_plot: str | None = None
     profile_axes: ProfileAxes | None = None
     composition: Composition | None = None
+    studio_plot_record: object = None
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
@@ -556,6 +557,9 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
             b["average_voltage"] = lambda: plotting.average_voltage(an.cycles, s, journal=j)
             b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j, processed=run.dqde_curves,
                                                            profile_axes=o.profile_axes, material=o.composition)
+    if o.studio_plot_record is not None:
+        from .studio.native_publication import figure_builders as styled_builders
+        return styled_builders(run, o, b)
     return b
 
 
