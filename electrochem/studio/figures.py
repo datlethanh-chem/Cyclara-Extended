@@ -75,10 +75,14 @@ SHAPES = {"summary": ("double", 0.80), "overview_time": ("double", 0.42), "dqde_
 def render(run, opts, name, dpi):
     """Draw one figure; returns (png bytes, checks, size in mm). Runs in a worker."""
     with RENDER_LOCK:
-        builders = workflow.figure_builders(run, opts)
-        if name not in builders:
-            raise ValueError(f"{NAMES.get(name, name)} is not available for this record")
-        fig = builders[name]()
+        if name == "comparison":
+            from .comparison import build_figure
+            fig = build_figure(run, opts.journal)
+        else:
+            builders = workflow.figure_builders(run, opts)
+            if name not in builders:
+                raise ValueError(f"{NAMES.get(name, name)} is not available for this record")
+            fig = builders[name]()
         checks = plotting.check_figure(fig, opts.journal)
         w, h = fig.get_size_inches() * 25.4
         buf = io.BytesIO()
@@ -91,10 +95,14 @@ def render(run, opts, name, dpi):
 class FigureStudio(QWidget):
     exportRequested = Signal(object)          # ExportOptions
     status = Signal(str)
+    appearanceChanged = Signal(str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rec = None
+        self.comparison = None
+        self._single_appearance = None
+        self._option_labels = {}
         self.current = "summary"
         self.picked = None                        # the figure you chose; kept while it stays available
         self.ticks = {}                           # per record: figure -> exported or not, as you left it (r05)
@@ -136,6 +144,7 @@ class FigureStudio(QWidget):
             l.setBuddy(c)
             sl.addWidget(l); sl.addWidget(c)
             setattr(self, attr, c)
+            self._option_labels[attr] = l
 
         combo("Journal rules", [(f"{j.name} ({', '.join(f'{v:g}' for v in j.widths_mm.values())} mm)", k)
                                 for k, j in plotting.JOURNALS.items()], "journal")
@@ -150,6 +159,7 @@ class FigureStudio(QWidget):
         for f, on in (("pdf", True), ("svg", True), ("png", True)):
             cb = QCheckBox(f.upper() if f != "png" else "PNG 600 dpi"); cb.setChecked(on)
             self.fmt[f] = cb; row.addWidget(cb)
+            cb.toggled.connect(self._appearance_changed)
         sl.addLayout(row)
         self.origin = QCheckBox("Origin folder (tables and build script)"); self.origin.setChecked(True)
         self.origin.setToolTip("An Origin folder: the tables in Origin's import layout and a script that builds "
@@ -234,7 +244,59 @@ class FigureStudio(QWidget):
             self.ticks.setdefault(self.rec.dataset_id, {})[it.data(Qt.UserRole)] = it.checkState() == Qt.Checked
         self._sync_export()
 
+    def _comparison_mode(self, enabled):
+        for key in ("palette", "ce", "dq", "evo"):
+            getattr(self, key).setVisible(not enabled)
+            self._option_labels[key].setVisible(not enabled)
+        self.origin.setVisible(not enabled)
+        self.list.setFixedHeight(44 if enabled else len(ORDER) * 34 + 10)
+
+    def _appearance(self):
+        return self.journal.currentData(), tuple(f for f, box in self.fmt.items() if box.isChecked())
+
+    def _apply_appearance(self, journal, formats):
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.journal):
+            self.journal.setCurrentIndex(self.journal.findData(journal))
+        for f, box in self.fmt.items():
+            with QSignalBlocker(box):
+                box.setChecked(f in formats)
+        self._update_rules()
+
+    def _appearance_changed(self, *_):
+        if self.comparison is not None:
+            self.appearanceChanged.emit(*self._appearance())
+
+    def show_comparison(self, data, settings):
+        if self.comparison is data:
+            return
+        entering = self.comparison is None
+        if entering:
+            self._single_appearance = self._appearance()
+        self.comparison = data
+        self.rec = None
+        self._token += 1
+        self._comparison_mode(True)
+        if entering:
+            self._apply_appearance(settings.journal, settings.formats)
+        self.list.blockSignals(True)
+        self.list.clear()
+        item = QListWidgetItem("Comparison overlay")
+        item.setData(Qt.UserRole, "comparison")
+        self.list.addItem(item)
+        self.list.setCurrentRow(0)
+        self.list.blockSignals(False)
+        self.current = "comparison" if data.series else None
+        self._clear(None if data.series else "No compatible comparison series are available.")
+        self._sync_export()
+        self._timer.start()
+
     def show_record(self, rec):
+        if self.comparison is not None:
+            self.comparison = None
+            self._comparison_mode(False)
+            self._apply_appearance(*self._single_appearance)
+            self._single_appearance = None
         self._token += 1
         switched = self.rec is not rec
         self.rec = rec
@@ -264,10 +326,13 @@ class FigureStudio(QWidget):
             self.list.setCurrentRow(ORDER.index(self.current))
             self.list.blockSignals(False)
         self._sync_export()
+        self._update_rules()
+        self._timer.start()
+
+    def _update_rules(self):
         j = plotting.JOURNALS[self.journal.currentData()]
         self.rules.setText(f"{j.name}: text {j.min_pt:g} to {j.max_pt:g} pt, panel labels {j.panel_pt:g} pt bold, "
                            f"maximum height {j.max_height_mm:g} mm. Source: {j.source}.")
-        self._timer.start()
 
     @staticmethod
     def _short_why(rec):
@@ -303,11 +368,12 @@ class FigureStudio(QWidget):
         return "Not available for this file."
 
     def _sync_export(self):
-        ok = self.rec is not None and self.rec.run is not None and bool(self.options().plots)
+        ok = (bool(self.comparison.series) if self.comparison is not None else
+              self.rec is not None and self.rec.run is not None and bool(self.options().plots))
         self.export_btn.setEnabled(ok)
 
     def _pick(self, row):
-        if row < 0:
+        if row < 0 or self.comparison is not None:
             return
         it = self.list.item(row)
         if not (it.flags() & Qt.ItemIsEnabled):
@@ -317,10 +383,9 @@ class FigureStudio(QWidget):
         self._timer.start()
 
     def _changed(self, *_):
-        if self.rec:
-            j = plotting.JOURNALS[self.journal.currentData()]
-            self.rules.setText(f"{j.name}: text {j.min_pt:g} to {j.max_pt:g} pt, panel labels {j.panel_pt:g} pt bold, "
-                               f"maximum height {j.max_height_mm:g} mm. Source: {j.source}.")
+        if self.rec or self.comparison is not None:
+            self._update_rules()
+        self._appearance_changed()
         self._timer.start()
 
     def _set_zoom(self, key):
@@ -336,8 +401,13 @@ class FigureStudio(QWidget):
         return scr.logicalDotsPerInch() / 25.4, False
 
     def _render(self):
-        if not self.rec or not self.rec.run or not self.current or not self.isVisible():
+        if not self.current or not self.isVisible():
             return
+        run = self.comparison
+        if run is None:
+            if not self.rec or not self.rec.run:
+                return
+            run = replace(self.rec.run, selected=self.rec.selected_cycles())
         self._token += 1
         token = self._token
         ppm, calibrated = self._px_per_mm()
@@ -345,15 +415,15 @@ class FigureStudio(QWidget):
         zoom = {"true": 1.0, "x2": 2.0}.get(self.zoom, None)
         if zoom is None:                                      # fit: scale so the width fills the view
             j = plotting.JOURNALS[self.journal.currentData()]
-            role, ratio = SHAPES.get(self.current, ("single", 0.86))
+            role, ratio = ("double", 0.63) if self.comparison is not None else SHAPES.get(self.current, ("single", 0.86))
             wmm = j.widths_mm.get(role, j.widths_mm["single"])
             hmm = wmm * ratio
             vp = self.scroll.viewport()
             zoom = max(0.3, min((vp.width() - 70) / (wmm * ppm), (vp.height() - 70) / (hmm * ppm)))
         dpi = ppm * 25.4 * zoom * dpr
         self._scale = (ppm, calibrated, zoom)
-        self.status.emit(f"Drawing {NAMES[self.current].lower()}…")
-        run = replace(self.rec.run, selected=self.rec.selected_cycles())
+        name = NAMES.get(self.current, "Comparison overlay")
+        self.status.emit(f"Drawing {name.lower()}…")
         worker.start(worker.Job(token, render, run, self.options(), self.current, dpi),
                      done=self._rendered, failed=self._failed)
 

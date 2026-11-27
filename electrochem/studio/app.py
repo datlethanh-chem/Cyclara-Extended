@@ -36,6 +36,7 @@ from ..metadata import _raw_header, exported_from
 from ..readers import is_eclab, looks_tabular
 from ..workflow import DEFAULT_CYCLES, EC_LAB_DEFAULT_MASS_MG, parse_cycles
 from . import brand, platform_support, theme, worker
+from .comparison_view import ComparisonView
 from .figures import FigureStudio
 from .help_dialogs import CiteDialog, MethodsDialog
 from .mapping import MappingPage
@@ -254,6 +255,7 @@ class Toast(QFrame):
 VIEWS = [("Overview", OverviewView), ("Profiles", ProfilesView), ("Capacity", CapacityView),
          ("dQ/dE", DifferentialView), ("Evolution", EvolutionView), ("Voltage", VoltageView), ("Timeline", TimelineView),
          ("Data", DataView)]
+VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison"]
 ISSUES = f"{__url__}/issues"
 # what the window opens: EC-Lab files, and the text or workbook exports of any other cycler
 DATA_SUFFIXES = (".mpr", ".mpt", ".cex", ".txt", ".csv", ".tsv", ".dat", ".xlsx", ".xlsm", ".xls", ".nda", ".ndax", ".res")
@@ -662,10 +664,10 @@ class MainWindow(QMainWindow):
         seg = QWidget(); seg.setObjectName("Segmented")
         sg = QHBoxLayout(seg); sg.setContentsMargins(3, 3, 3, 3); sg.setSpacing(2)
         self.view_buttons = QButtonGroup(self)
-        names = [n for n, _ in VIEWS] + ["Figures"]
-        for k, n in enumerate(names):
+        for k, n in enumerate(VIEW_NAMES):
             tb = QToolButton(); tb.setText(n); tb.setCheckable(True); tb.setChecked(k == 0)
-            tb.setToolTip(f"{n} ({sc(f'Ctrl+{k + 1}')})")
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else "Ctrl+0"
+            tb.setToolTip(f"{n} ({sc(shortcut)})")
             tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 30)
             if n == "Figures":
                 tb.setIcon(theme.icon("figure")); tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -698,6 +700,12 @@ class MainWindow(QMainWindow):
         self.studio.exportRequested.connect(self.export)
         self.studio.status.connect(self._status)
         self.stack.addWidget(self.studio)
+        self.comparison = ComparisonView(self.open_records)
+        self.comparison.publicationRequested.connect(self._comparison_figure)
+        self.comparison.dataChanged.connect(self._comparison_updated)
+        self.comparison.status.connect(self._status)
+        self.studio.appearanceChanged.connect(self._comparison_appearance)
+        self.stack.addWidget(self.comparison)
         ul.addWidget(self.stack, 1)
         # cycle strip row
         self.strip_row = QWidget()
@@ -766,7 +774,7 @@ class MainWindow(QMainWindow):
         # tab order: files -> questions -> views -> cycles -> results (P12 review finding 10, review r24).
         # The inspector chains its own controls between the file list and the first view button
         # every time it is rebuilt.
-        buttons = [self.view_buttons.button(k) for k in range(len(VIEWS) + 1)]
+        buttons = [self.view_buttons.button(k) for k in range(len(VIEW_NAMES))]
         self.inspector.set_tab_neighbours(self.files, buttons[0])
         order = [self.files, *buttons, self.expr, self.preset_button, self.strip, self.results]
         for a, b in zip(order, order[1:]):
@@ -850,8 +858,9 @@ class MainWindow(QMainWindow):
         act("next_q", "Answer the next question", "Ctrl+Return", lambda: self._pill_clicked())
         act("again", "Analyse again", ["F5", "Ctrl+R"], lambda: self.request_analysis(self.rec) if self.rec else None)
         act("search", "Search actions…", "Ctrl+K", lambda: self.show_palette())
-        for k, (n, _) in enumerate(VIEWS + [("Figures", None)]):
-            act(f"view{k}", f"Show {n}", f"Ctrl+{k + 1}", lambda _=False, k=k: self.show_view(k))
+        for k, n in enumerate(VIEW_NAMES):
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else "Ctrl+0"
+            act(f"view{k}", f"Show {n}", shortcut, lambda _=False, k=k: self.show_view(k))
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
         act("tables", "Show the tables", "Ctrl+J", lambda on: self.toggle_tables(on), checkable=True)
         A["tables"].setChecked(True)
@@ -898,7 +907,7 @@ class MainWindow(QMainWindow):
         e.addActions([A["next_q"], A["again"]]); e.addSeparator()
         e.addAction(A["search"])
         v = styled_menu(mb.addMenu("&View"))
-        v.addActions([A[f"view{k}"] for k in range(len(VIEWS) + 1)]); v.addSeparator()
+        v.addActions([A[f"view{k}"] for k in range(len(VIEW_NAMES))]); v.addSeparator()
         v.addActions([A["fit"], A["prev"], A["next"], A["tables"]])
         cm = styled_menu(v.addMenu("Cycles")); cm.addActions([A[k] for k in self._cycle_keys])
         v.addSeparator()
@@ -1365,6 +1374,8 @@ class MainWindow(QMainWindow):
         if self._ingesting is not rec:
             return
         self._ingesting = None
+        if self.stack.currentWidget() is self.comparison or self.studio.comparison is not None:
+            return
         if self.rec is rec and rec.needs_mapping:
             self.centre.fade_to(3)                 # the import review step, for a file no profile recognises
             return
@@ -1560,6 +1571,7 @@ class MainWindow(QMainWindow):
         if select is not None:
             self._file_selected(self.records.index(select))
         self._update_chrome()
+        self.comparison.refresh(self.stack.currentWidget() is self.comparison or self.studio.comparison is not None)
 
     def _file_selected(self, row):
         if row < 0 or row >= len(self.records):
@@ -1577,6 +1589,7 @@ class MainWindow(QMainWindow):
         question is answered, the inspector, so the preview has the room."""
         rec = self.rec
         on_figures = self.stack.currentWidget() is self.studio
+        comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
         n = len(self.records)
         show = n >= 2 or (n == 1 and self.width() >= self.FILES_WIDE)
         first = show and not self.left_panel.isVisibleTo(self) and self._files_shown_for < n
@@ -1586,10 +1599,11 @@ class MainWindow(QMainWindow):
             self._files_shown_for = n
         if first:                                     # the file list appears with a file: the keyboard starts there
             self.files.setFocus(Qt.OtherFocusReason)
-        self.lower.setVisible(not on_figures)
+        self.lower.setVisible(not on_figures and not comparing)
+        self.strip_row.setVisible(not comparing)
         # on the Figures page the questions stay beside the preview only where there is room for both;
         # on a narrow window the pill ("1 answer needed") brings them back
-        self.inspector.setVisible(rec is not None and not rec.needs_mapping and (not on_figures or (
+        self.inspector.setVisible(not comparing and rec is not None and not rec.needs_mapping and (not on_figures or (
             self.width() >= 1200 and bool(open_questions(rec.answers, rec.loaded, rec.run)))))
 
     def _show_record(self, keep_view=True):
@@ -1608,7 +1622,8 @@ class MainWindow(QMainWindow):
             for view in self.views:
                 view.show_record(None, [], None)
             return
-        if rec.needs_mapping:
+        comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
+        if rec.needs_mapping and not comparing:
             self.title.setText(rec.label)
             self.meta.setText(self._meta(rec))
             if self.mapping.rec is not rec:
@@ -1621,16 +1636,19 @@ class MainWindow(QMainWindow):
             self.studio.show_record(None)
             self.strip.set_data([], [])
             return
-        self.centre.fade_to(2 if self._ingesting is rec else 1)
-        self.title.setText(rec.label)
-        self.meta.setText(self._meta(rec))
+        self.centre.fade_to(2 if self._ingesting is rec and not comparing else 1)
+        self.title.setText("Comparison" if comparing else rec.label)
+        self.meta.setText("" if comparing else self._meta(rec))
+        if rec.needs_mapping:
+            return
         sel = rec.selected_cycles()
         if rec.focus_cycle not in rec.available_cycles():
             rec.focus_cycle = sel[0] if sel else None
         self._feed_strip(rec)
         for v in self.views:
             v.show_record(rec, sel, rec.focus_cycle)
-        self.studio.show_record(rec)
+        if self.studio.comparison is None:
+            self.studio.show_record(rec)
         self.results.show_record(rec)
         self.inspector.show_record(rec, rec.focus_cycle)
         if rec.focus_cycle is not None:
@@ -1713,8 +1731,12 @@ class MainWindow(QMainWindow):
         f = theme.font(9.5, 600)
         from PySide6.QtGui import QFontMetrics
         self.pill.setMinimumWidth(QFontMetrics(f).horizontalAdvance(self.pill.text()) + 34)
-        self.btn_export.setEnabled(bool(rec and rec.run))
-        self.stale.setVisible(bool(rec and rec.run is not None and not rec.current))   # review finding r21
+        comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
+        if comparing:
+            self.btn_export.setEnabled(self.comparison.has_series)
+        else:
+            self.btn_export.setEnabled(bool(rec and rec.run))
+        self.stale.setVisible(bool(not comparing and rec and rec.run is not None and not rec.current))   # review finding r21
         self.setWindowTitle(f"{rec.label} – {APP_NAME}" if rec else APP_NAME)
         # the lock-on: once, each time a file becomes ready to export
         if rec is not None:
@@ -1794,23 +1816,46 @@ class MainWindow(QMainWindow):
         if rec.run:
             rec.run.selected = sel
         self.inspector.show_record(rec, rec.focus_cycle)
-        if self.stack.currentWidget() is self.studio:
+        if self.stack.currentWidget() is self.studio and self.studio.comparison is None:
             self.studio.show_record(rec)
 
     # ---------------------------------------------------------------- views
-    def show_view(self, k):
-        if 0 <= k < self.stack.count():
-            self.stack.fade_to(k)
-            self.view_buttons.button(k).setChecked(True)
-            # focus follows the selection inside the switcher, as in a tab bar: after Ctrl+5 the focus ring
-            # must not stay on the view that was left, where it reads as a second selected view
-            if QApplication.focusWidget() in self.view_buttons.buttons():
-                self.view_buttons.button(k).setFocus(Qt.OtherFocusReason)
-            self.strip_row.setVisible(True)
-            on_figures = self.stack.currentWidget() is self.studio
+    def show_view(self, k, *, comparison_figure=False):
+        if not 0 <= k < self.stack.count():
+            return
+        previous = self.stack.currentWidget()
+        leaving_comparison = previous is self.comparison or self.studio.comparison is not None
+        if self.studio.comparison is not None and not comparison_figure:
+            self.studio.show_record(self.rec)
+        self.stack.fade_to(k)
+        button = self.view_buttons.button(k)
+        button.setChecked(True)
+        if QApplication.focusWidget() in self.view_buttons.buttons():
+            button.setFocus(Qt.OtherFocusReason)
+        if self.stack.currentWidget() is self.comparison:
+            self.comparison.refresh(True)
+        if leaving_comparison or self.stack.currentWidget() is self.comparison or comparison_figure:
+            self._show_record()
+        else:
             self._panels()
-            if on_figures and self.rec:
+            if self.stack.currentWidget() is self.studio and self.rec:
                 self.studio.show_record(self.rec)
+        self._update_chrome()
+
+    def _comparison_figure(self):
+        data = self.comparison.data()
+        if data.series:
+            self.studio.show_comparison(data, self.comparison.settings)
+            self.show_view(len(VIEWS), comparison_figure=True)
+
+    def _comparison_updated(self, data):
+        if self.studio.comparison is not None:
+            self.studio.show_comparison(data, self.comparison.settings)
+        self._update_chrome()
+
+    def _comparison_appearance(self, journal, formats):
+        self.comparison.settings.journal = journal
+        self.comparison.settings.formats = formats or ("pdf",)
 
     def fit_view(self):
         w = self.stack.currentWidget()
@@ -1826,6 +1871,8 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- export
     def export(self, opts=None):
+        if self.stack.currentWidget() is self.comparison or self.studio.comparison is not None:
+            return self._export_comparison(opts)
         rec = self.rec
         if not rec or not rec.run:
             return
@@ -1861,6 +1908,51 @@ class MainWindow(QMainWindow):
     def _export_progress(self, token, message):
         if self.rec is not None and self.rec.dataset_id == token[0]:
             self._status(message)
+
+    def _export_comparison(self, opts):
+        data = self.comparison.data()
+        if not data.series:
+            return
+        settings = self.comparison.settings
+        journal, formats = (opts.journal, opts.formats) if opts else (settings.journal, settings.formats)
+        parent = QFileDialog.getExistingDirectory(self, "Choose where the comparison folder goes",
+                                                  self.settings.value("export_dir", ""))
+        if not parent:
+            return
+        self.settings.setValue("export_dir", parent)
+        out = self._claim_folder(Path(parent), "comparison")
+        if out is None:
+            return
+        self._exports += 1
+        self._busy(True, "Exporting comparison…")
+        worker.start(worker.Job(out, self._comparison_export_job, data, out, journal, formats),
+                     done=self._comparison_exported, failed=self._comparison_export_failed)
+
+    @staticmethod
+    def _comparison_export_job(data, out, journal, formats):
+        from .comparison import build_figure, write_csv
+        from .figures import RENDER_LOCK
+        from .. import plotting
+
+        write_csv(out / "comparison.csv", data)
+        with RENDER_LOCK:
+            fig = build_figure(data, journal)
+            checks = plotting.check_figure(fig, journal)
+            plotting.save(fig, out / "comparison", formats)
+        notes = [*data.warnings, "", *(f"{check.status}: {check.name}. {check.detail}" for check in checks)]
+        (out / "comparison_notes.txt").write_text("\n".join(notes) + "\n", encoding="utf-8")
+
+    def _comparison_exported(self, out, _result):
+        self._exports -= 1
+        self._sync_busy()
+        self.toast.show_message(f"Exported comparison to {out}.",
+                                [("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(out))))])
+
+    def _comparison_export_failed(self, out, message, traceback):
+        self._exports -= 1
+        self._sync_busy()
+        self._log_error(traceback)
+        self.toast.show_message(f"Comparison export failed: {message}")
 
     def _claim_folder(self, parent: Path, stem: str):
         """Create the results folder now, on this thread, under a name nothing else has: a folder or a
@@ -1973,7 +2065,7 @@ class MainWindow(QMainWindow):
         if label is not None:
             rec.display_label = label.strip()
         self._refresh_files()
-        if rec is self.rec:
+        if rec is self.rec and self.stack.currentWidget() is not self.comparison and self.studio.comparison is None:
             self.title.setText(rec.label)
 
     def _rename_dataset(self, rec):
@@ -2026,6 +2118,7 @@ class MainWindow(QMainWindow):
             v.restyle()
         self.strip.update()
         self.studio.restyle()
+        self.comparison.restyle()
         self.results.restyle()
         self.mapping.restyle()
         self._restyle_chrome()

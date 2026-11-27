@@ -169,7 +169,8 @@ def open_file(path, *, native=False, encoding="cp1252", decimal=None, profile=No
 
 
 # --------------------------------------------------------------- analysing
-def parse_cycles(spec: str, available: list[int], missing: list | None = None) -> list[int]:
+def parse_cycles(spec: str, available: list[int], missing: list | None = None, *,
+                 report_ranges: bool = False) -> list[int]:
     """'1,2,5:10,-1' -> cycle numbers present in the file, in the order given.
 
     a:b is inclusive, negative numbers count from the last cycle (-1 = last),
@@ -182,6 +183,7 @@ def parse_cycles(spec: str, available: list[int], missing: list | None = None) -
         return []
     first, last = min(available), max(available)
     out: list[int] = []
+    avail = set(available)
 
     def num(tok: str) -> int:
         v = int(tok)
@@ -195,28 +197,37 @@ def parse_cycles(spec: str, available: list[int], missing: list | None = None) -
                 parts = tok.split(":")
                 a = num(parts[0]) if parts[0] else first
                 b = num(parts[1]) if len(parts) > 1 and parts[1] else last
-                st = max(int(parts[2]) if len(parts) > 2 and parts[2] else 1, 1)
+                step = int(parts[2]) if len(parts) > 2 and parts[2] else 1
+                if report_ranges and (len(parts) > 3 or step <= 0):
+                    if missing is not None:
+                        missing.append(tok)
+                    continue
+                st = max(step, 1)
+                start, stop = a, b
                 if a <= b:
                     if a < first:
                         a += -(-(first - a) // st) * st          # first value >= first on the same phase
                     b = min(b, last)
-                    out.extend(range(a, b + 1, st))
+                    span = range(a, b + 1, st)
                 else:
                     if a > last:
                         a -= -(-(a - last) // st) * st
                     b = max(b, first)
-                    out.extend(range(a, b - 1, -st))
+                    span = range(a, b - 1, -st)
+                if report_ranges and missing is not None and (
+                        len(span) != abs(stop - start) // st + 1 or any(c not in avail for c in span)):
+                    missing.append(tok)
+                out.extend(span)
             else:
                 v = num(tok)
                 out.append(v)
-                if missing is not None and v not in available:
+                if missing is not None and v not in avail:
                     missing.append(tok)
         except ValueError:
             if missing is not None:
                 missing.append(tok)
             continue
     seen, keep = set(), []
-    avail = set(available)
     for c in out:
         if c in avail and c not in seen:
             seen.add(c)
