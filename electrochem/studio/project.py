@@ -1,0 +1,358 @@
+"""Version 1 of the portable Cyclara Studio project archive."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from dataclasses import asdict
+from pathlib import Path, PureWindowsPath
+from typing import Annotated, Literal
+from uuid import UUID
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+
+from .. import workflow
+from ..plotting import JOURNALS
+from ..readers.profile import ImportProfile
+from .comparison import ComparisonSettings
+from .model import Answers, DifferentialSettings, Record
+
+SUFFIX = ".cyclara"
+MANIFEST = "project.json"
+MAX_MANIFEST = 16 * 1024**2
+MAX_PAYLOAD = 32 * 1024**3
+MAX_MEMBERS = 10_000
+BLOCK = 1024**2
+
+Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+Cycle = Annotated[int, Field(gt=0)]
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
+Format = Literal["pdf", "svg", "png"]
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Asset(Model):
+    name: str
+    sha256: Digest
+
+    @field_validator("name")
+    @classmethod
+    def safe_name(cls, name):
+        if (not name or name in {".", ".."} or name.endswith((".", " ")) or len(name) > 240
+                or re.search(r'[\\/:*?"<>|\x00-\x1f]', name) or PureWindowsPath(name).is_reserved()):
+            raise ValueError(f"Filename cannot be stored portably: {name!r}")
+        return name
+
+
+class ScientificAnswers(Model):
+    charge: Literal["ox", "red"] | None = None
+    configuration: Literal["half", "full"] | None = None
+    reference: str = ""
+    mass_mg: Positive | None = None
+    no_mass: StrictBool = False
+    area_cm2: Positive | None = None
+    molar_mass_g_mol: Positive | None = None
+    electrons: Positive | None = None
+    reference_cycle: Cycle = 1
+    cycle_order: Literal["charge-first", "discharge-first"] | None = None
+    use_instrument_dq: StrictBool = True
+
+
+class Processing(Model):
+    bin_mV: Positive
+    peak_pair_window_mV: Positive
+
+
+class Dataset(Model):
+    dataset_id: UUID
+    source: Asset
+    sidecar: Asset | None = None
+    mapping: ImportProfile | None = None
+    display_label: str = ""
+    color: Color | None = None
+    default_color: Color
+    answers: ScientificAnswers
+    differential: Processing
+    cycles: str
+    explicit_cycles: bool = False
+    focus_cycle: Cycle | None = None
+    potential_column: str | None = None
+
+
+class MemberSettings(Model):
+    enabled: bool = True
+    cycles: str = "1"
+    branch: Literal["both", "charge", "discharge"] = "both"
+    label: str = ""
+    color: Color | Literal[""] = ""
+
+
+class Study(Model):
+    members: dict[str, MemberSettings] = Field(default_factory=dict)
+    plot: Literal["profiles", "capacity", "efficiency", "retention", "differential"] = "profiles"
+    normalization: Literal["absolute", "specific", "areal"] = "absolute"
+    complete_history: bool = True
+    journal: str = "nature"
+    formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
+
+    @field_validator("journal")
+    @classmethod
+    def known_journal(cls, journal):
+        if journal not in JOURNALS:
+            raise ValueError("Unknown publication journal style")
+        return journal
+
+    def settings(self):
+        return ComparisonSettings.from_dict(self.model_dump(mode="json"))
+
+
+class Appearance(Model):
+    journal: str = "nature"
+    formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
+    palette: Literal["blues", "viridis", "okabe"] = "blues"
+    ce_range: Literal["auto", "full"] = "auto"
+    dqde_units: Literal["au", "real"] = "au"
+    evolution_cycles: Literal["all", "selected"] = "all"
+    origin: bool = True
+    plots: list[str] = Field(default_factory=lambda: list(workflow.FIGURE_NAMES))
+    picked: str | None = None
+    zoom: Literal["fit", "true", "x2"] = "fit"
+
+    _journal = field_validator("journal")(Study.known_journal.__func__)
+
+    @model_validator(mode="after")
+    def known_plots(self):
+        if set(self.plots) - set(workflow.FIGURE_NAMES) or (self.picked and self.picked not in workflow.FIGURE_NAMES):
+            raise ValueError("Unknown publication plot")
+        return self
+
+
+class Figure(Model):
+    dataset_id: UUID | None = None
+    comparison: Study | None = None
+    comparison_name: str | None = None
+    cycles: list[Cycle] = Field(default_factory=list)
+    appearance: Appearance = Field(default_factory=Appearance)
+    annotation: str = Field(default="", max_length=1000)
+    size_mm: tuple[Annotated[float, Field(gt=0, le=1000)], Annotated[float, Field(gt=0, le=1000)]] | None = None
+    scientific_inputs: dict[str, Digest] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if (self.dataset_id is None) == (self.comparison is None):
+            raise ValueError("A figure must link to one dataset or comparison")
+        if self.comparison_name and self.comparison is None:
+            raise ValueError("Only a comparison figure can link to a named comparison")
+        return self
+
+    def dataset_ids(self):
+        if self.dataset_id is not None:
+            return {str(self.dataset_id)}
+        return set(self.comparison.members)
+
+
+class Manifest(Model):
+    version: Literal[1] = 1
+    application_version: str = workflow.VERSION
+    datasets: list[Dataset] = Field(default_factory=list)
+    comparison: Study = Field(default_factory=Study)
+    comparisons: dict[str, Study] = Field(default_factory=dict)
+    figures: dict[str, Figure] = Field(default_factory=dict)
+    appearance: Appearance = Field(default_factory=Appearance)
+    figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
+    active_dataset: UUID | None = None
+    active_workspace: Literal["Overview", "Profiles", "Capacity", "dQ/dE", "Evolution", "Voltage", "Timeline",
+                              "Data", "Figures", "Comparison"] = "Overview"
+    active_comparison: str | None = None
+    active_figure: str | None = None
+    comparison_publication: bool = False
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def references(self):
+        ids = {str(item.dataset_id) for item in self.datasets}
+        if len(ids) != len(self.datasets) or (self.active_dataset is not None and str(self.active_dataset) not in ids):
+            raise ValueError("Invalid dataset identifiers or active dataset")
+        for dataset in self.datasets:
+            if dataset.sidecar and dataset.sidecar.name.casefold() == dataset.source.name.casefold():
+                raise ValueError("Source and sidecar filenames collide")
+        studies = [self.comparison, *self.comparisons.values()]
+        for figure in self.figures.values():
+            edges = figure.dataset_ids()
+            if edges - ids or set(figure.scientific_inputs) - edges:
+                raise ValueError("A figure references a missing dataset")
+            if figure.comparison_name is not None and figure.comparison_name not in self.comparisons:
+                raise ValueError("A figure references a missing comparison")
+        if any(set(study.members) - ids for study in studies) or set(self.figure_ticks) - ids:
+            raise ValueError("A comparison or figure setting references a missing dataset")
+        if any(set(ticks) - set(workflow.FIGURE_NAMES) for ticks in self.figure_ticks.values()):
+            raise ValueError("Unknown figure checkbox setting")
+        for configs, active in ((self.comparisons, self.active_comparison), (self.figures, self.active_figure)):
+            if (any(not name.strip() for name in configs)
+                    or (active is not None and active not in configs)):
+                raise ValueError("Invalid named workspace reference")
+        return self
+
+
+def file_stamp(path: Path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _member(digest):
+    return f"data/{digest}"
+
+
+def _assets(manifest):
+    for dataset in manifest.datasets:
+        yield dataset.source
+        if dataset.sidecar is not None:
+            yield dataset.sidecar
+
+
+def _unique_keys(pairs):
+    output = {}
+    for key, val in pairs:
+        if key in output:
+            raise ValueError(f"Duplicate manifest key: {key}")
+        output[key] = val
+    return output
+
+
+def _copy_verified(origin, destination, digest, budget=MAX_PAYLOAD):
+    checksum = hashlib.sha256()
+    total = 0
+    while chunk := origin.read(BLOCK):
+        total += len(chunk)
+        if total > budget:
+            raise ValueError("Project data exceed the supported archive size")
+        checksum.update(chunk)
+        destination.write(chunk)
+    if checksum.hexdigest() != digest:
+        raise ValueError("Source bytes changed or a project payload is corrupt")
+    return total
+
+
+def save_archive(path: Path, manifest: Manifest, files: list[tuple[Asset, Path]], expected_stamp):
+    """Write a sibling temporary file, then replace the destination in one operation."""
+    path = Path(path)
+    raw = manifest.model_dump_json().encode("utf-8")
+    Manifest.model_validate_json(raw)
+    expected = {asset.sha256 for asset in _assets(manifest)}
+    if len(raw) > MAX_MANIFEST or len(expected) + 1 > MAX_MEMBERS:
+        raise ValueError("Project manifest exceeds its size limit")
+    if len(files) > MAX_MEMBERS or sum(source.stat().st_size for _, source in files) > MAX_PAYLOAD:
+        raise ValueError("Project payload exceeds the supported size")
+    if {asset.sha256 for asset, _ in files} != expected:
+        raise ValueError("Project source list does not match the manifest")
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w+b") as handle:
+            with ZipFile(handle, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
+                archive.writestr(MANIFEST, raw)
+                written = set()
+                remaining = MAX_PAYLOAD
+                for asset, source in files:
+                    with source.open("rb") as origin:
+                        if asset.sha256 in written:
+                            if hashlib.file_digest(origin, "sha256").hexdigest() != asset.sha256:
+                                raise ValueError(f"Source bytes changed: {asset.name}")
+                            continue
+                        with archive.open(_member(asset.sha256), "w", force_zip64=True) as destination:
+                            try:
+                                remaining -= _copy_verified(origin, destination, asset.sha256, remaining)
+                            except ValueError as exc:
+                                raise ValueError(f"{asset.name}: {exc}") from exc
+                        written.add(asset.sha256)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if file_stamp(path) != expected_stamp:
+            raise ValueError("The project changed on disk. Use Save Project As to write a separate copy.")
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _read_manifest(archive):
+    entries = archive.infolist()
+    names = {info.filename for info in entries}
+    if len(entries) > MAX_MEMBERS or len(names) != len(entries) or MANIFEST not in names:
+        raise ValueError("Project ZIP has missing, duplicate or too many entries")
+    if archive.getinfo(MANIFEST).file_size > MAX_MANIFEST:
+        raise ValueError("Project manifest exceeds its size limit")
+    raw = archive.read(MANIFEST)
+    json.loads(raw, object_pairs_hook=_unique_keys)
+    manifest = Manifest.model_validate_json(raw)
+    expected = {_member(asset.sha256) for asset in _assets(manifest)}
+    if names != expected | {MANIFEST}:
+        raise ValueError("Project ZIP has unexpected or missing payload entries")
+    if sum(archive.getinfo(_member(asset.sha256)).file_size for asset in _assets(manifest)) > MAX_PAYLOAD:
+        raise ValueError("Project payload exceeds the supported size")
+    return manifest
+
+
+def load_archive(path: Path):
+    """Verify and materialize only known assets in private per-dataset directories."""
+    staging = tempfile.TemporaryDirectory(prefix="cyclara-project-")
+    try:
+        with ZipFile(path) as archive:
+            manifest = _read_manifest(archive)
+            records = []
+            for dataset in manifest.datasets:
+                directory = Path(staging.name) / str(dataset.dataset_id)
+                directory.mkdir()
+                for asset in (dataset.source, dataset.sidecar):
+                    if asset is not None:
+                        name = _member(asset.sha256)
+                        with archive.open(name) as source, (directory / asset.name).open("xb") as dest:
+                            _copy_verified(source, dest, asset.sha256, archive.getinfo(name).file_size)
+                source = directory / dataset.source.name
+                try:
+                    loaded = workflow.open_file(source, profile=dataset.mapping)
+                    if loaded.tab is None or loaded.tab.source_sha256 != dataset.source.sha256:
+                        raise ValueError("Could not reproduce the saved import")
+                    expected_sidecar = dataset.sidecar.name if dataset.sidecar is not None else None
+                    found_sidecar = loaded.header_source if loaded.header_source != source.name else None
+                    if found_sidecar != expected_sidecar:
+                        raise ValueError("Could not reproduce the saved header sidecar")
+                    rec = Record(source, loaded=loaded, dataset_id=str(dataset.dataset_id),
+                                 display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
+                                 answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
+                                 focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
+                                 profile=loaded.meta.get("profile"))
+                    rec._cycles_explicit = dataset.explicit_cycles
+                    rec.run_settings = rec.effective_settings()
+                    try:
+                        rec.run = workflow.analyse_file(loaded, rec.run_settings, dqde_mv=rec.differential.bin_mV)
+                        rec.run.selected = rec.selected_cycles()
+                    except (ValueError, RuntimeError) as exc:
+                        rec.analysis_error = str(exc)
+                    if (rec.run and dataset.potential_column is not None
+                            and rec.run.tab.labels.get("potential") != dataset.potential_column):
+                        raise ValueError("The resolved voltage or potential column changed")
+                    records.append(rec)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    raise ValueError(f"{dataset.source.name}: {exc}") from exc
+        return manifest, records, staging
+    except BaseException:
+        staging.cleanup()
+        raise
+
+
+def signature(rec):
+    """Fingerprint scientific inputs independently of presentation and machine paths."""
+    raw = json.dumps([workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
+                      rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(),
+                      Processing.model_validate(asdict(rec.differential)).model_dump()],
+                     sort_keys=True, allow_nan=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()

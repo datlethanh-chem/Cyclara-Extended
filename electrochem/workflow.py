@@ -14,6 +14,7 @@ Rules carried over from the P12 interface work (U01, section 3):
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,8 @@ class Loaded:
     proposal: object = None
     """A readers.Proposal when no profile recognises the file: tab is then None and the import review
     step has to map the columns and state the conventions before anything is computed."""
+
+    header_sha256: str | None = None
 
     @property
     def declared_mass_mg(self) -> float | None:
@@ -165,7 +168,11 @@ def open_file(path, *, native=False, encoding="cp1252", decimal=None, profile=No
         hdr, source = hdr
     meta = from_header(hdr) if hdr else {}
     meta["header_source"] = source if hdr else None
-    return Loaded(path, tab, meta, meta["header_source"])
+    header_sha256 = None
+    if hdr and source != path.name:
+        with path.with_name(source).open("rb") as handle:
+            header_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+    return Loaded(path, tab, meta, meta["header_source"], header_sha256=header_sha256)
 
 
 # --------------------------------------------------------------- analysing
@@ -384,6 +391,9 @@ class ExportOptions:
     origin: bool = True
     journal: str = "nature"
     evolution_cycles: str = "all"     # dQ/dE map and surface: "all" cycles or the "selected" ones
+    annotation: str = ""
+    figure_size_mm: tuple[float, float] | None = None
+    figure_size_plot: str | None = None
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
@@ -428,6 +438,16 @@ def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: f
         "capacity_fade": "negative slope of a linear fit of retention against cycle number from the reference cycle on",
         "specific_energy": "energy per gram of active material (Wh/kg of active material only; for a half-cell, vs. the reference electrode)",
     }
+
+
+def configure_figure(fig, annotation="", size_mm=None):
+    if size_mm is not None:
+        fig.set_size_inches(*(size / 25.4 for size in size_mm))
+    if annotation:
+        if fig.get_layout_engine() is None:
+            fig.set_layout_engine("constrained")
+        fig.suptitle(annotation, parse_math=False, wrap=True)
+    return fig
 
 
 def figure_builders(run: Run, o: ExportOptions) -> dict:
@@ -516,7 +536,8 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
     for name in ORDER:
         if name in o.plots and name in builders:
             say(f"Drawing {name.replace('_', ' ')}")
-            fig = builders[name]()
+            size = o.figure_size_mm if o.figure_size_plot == name else None
+            fig = configure_figure(builders[name](), o.annotation, size)
             checks[name] = [asdict(c) for c in plotting.check_figure(fig, o.journal)]
             figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats)
 
@@ -549,5 +570,10 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
             profile_name=meta.get("profile") if meta else None, mass_warnings=tuple(run.warnings))),
         "citation": {"reference": citation.plain(), "bibtex": citation.bibtex()},
     }
+    if o.annotation:
+        record["figure_style"]["annotation"] = o.annotation
+    if o.figure_size_mm is not None:
+        record["figure_style"]["size_mm"] = o.figure_size_mm
+        record["figure_style"]["size_plot"] = o.figure_size_plot
     (out / "settings.json").write_text(json.dumps(record, indent=2) + "\n")
     return record

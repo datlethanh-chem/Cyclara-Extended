@@ -97,6 +97,16 @@ class ComparisonView(QWidget):
         box.currentIndexChanged.connect(self._options_changed)
         return box
 
+    def set_settings(self, settings):
+        self.settings = settings
+        with QSignalBlocker(self.plot_picker), QSignalBlocker(self.basis), QSignalBlocker(self.history):
+            self.plot_picker.setCurrentIndex(self.plot_picker.findData(settings.plot))
+            self.basis.setCurrentIndex(self.basis.findData(settings.normalization))
+            self.history.setChecked(settings.complete_history)
+        self._rows = ()
+        self._options_changed()
+        self.refresh(True)
+
     def refresh(self, visible=False):
         records = self.records()
         live = {rec.dataset_id for rec in records}

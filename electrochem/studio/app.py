@@ -45,6 +45,7 @@ from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Rea
 from .inspector import Inspector
 from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, open_questions
 from .palette import Palette
+from .project_ui import ProjectUI
 from .strip import CycleStrip, compress
 from .tables import Results
 from .views import (CapacityView, DataView, DifferentialView, EvolutionView, OverviewView, ProfilesView, TimelineView,
@@ -510,6 +511,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings(store, "studio")
         self.records: list[Record] = []
         self._next_color = 0
+        self._analysis_sequence = 0
         self._exports = 0
         self.rec: Record | None = None
         self._ingesting: Record | None = None      # the file the reading screen is telling about
@@ -528,6 +530,8 @@ class MainWindow(QMainWindow):
         self._files_shown_for = 0                  # the file count the file list last appeared for
         worker.collect_on_gui_thread()
         self._build()
+        self.project = ProjectUI(self)
+        self.studio.configurationChanged.connect(self.project.figure_controls_changed)
         self._actions()
         self._menus()
         self.drop = DropOverlay(self)
@@ -559,6 +563,9 @@ class MainWindow(QMainWindow):
         return a.width() < self.DEFAULT_SIZE[0] + 48 or a.height() < self.DEFAULT_SIZE[1] + 72
 
     def closeEvent(self, e):
+        if not self.project.confirm_discard():
+            e.ignore()
+            return
         self.settings.setValue("geometry", self.saveGeometry())   # size, place and maximised state, for next time
         super().closeEvent(e)
 
@@ -837,6 +844,11 @@ class MainWindow(QMainWindow):
                 self.all_actions.append(a)
             return a
 
+        act("new_project", "New project", QKeySequence.New, self.project.new)
+        act("open_project", "Open project…", "Ctrl+Shift+P", lambda: self.project.open())
+        act("save_project", "Save project", QKeySequence.Save, lambda: self.project.save())
+        act("save_project_as", "Save Project As…", QKeySequence.SaveAs, lambda: self.project.save(save_as=True))
+        act("close_project", "Close project", "", self.project.close)
         act("open", "Open files…", QKeySequence.Open, lambda: self.open_files())
         act("folder", "Open a folder…", "Ctrl+Shift+O", lambda: self.open_folder())
         act("export", "Export figures and tables…", "Ctrl+E", lambda: self.export(None))
@@ -895,6 +907,7 @@ class MainWindow(QMainWindow):
     def _menus(self):
         A, mb = self.act, self.menubar
         f = styled_menu(mb.addMenu("&File"))
+        self.project.add_menus(f, styled_menu(mb.addMenu("&Project")), A)
         f.addActions([A["open"], A["folder"]])
         self.recent_menu = styled_menu(f.addMenu("Open recent"))
         self.recent_menu.aboutToShow.connect(self._fill_recent)
@@ -1122,7 +1135,7 @@ class MainWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Open cycling files", start,
             "Cycling files (*.mpr *.mpt *.cex *.csv *.txt *.tsv *.dat *.xlsx *.xlsm);;EC-Lab files (*.mpr *.mpt);;"
-            "LANHE files (*.cex);;Other cyclers' exports (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm);;All files (*)")
+            "LANHE files (*.cex);;Other cyclers' exports (*.csv *.txt *.tsv *.dat *.xlsx *.xlsm);;Cyclara project (*.cyclara);;All files (*)")
         if paths:
             self.open_paths([Path(p) for p in paths])
 
@@ -1191,6 +1204,14 @@ class MainWindow(QMainWindow):
         self._status(msg)
 
     def open_paths(self, paths):
+        paths = [Path(path) for path in paths]
+        projects = [path for path in paths if path.suffix.lower() == ".cyclara"]
+        if projects:
+            if len(paths) == 1:
+                self.project.open(projects[0])
+            else:
+                self._status("Open one project at a time. Add measurements after it opens.")
+            return
         raw = [Path(p) for p in paths]
         skipped = []
         paths = self.expand(raw, skipped)
@@ -1390,7 +1411,8 @@ class MainWindow(QMainWindow):
     def request_analysis(self, rec):
         if rec not in self.records or rec.loaded is None or rec.loaded.tab is None:
             return
-        rec._analysis_revision += 1
+        self._analysis_sequence += 1
+        rec._analysis_revision = self._analysis_sequence
         if not rec.analysing:
             self._start_analysis(rec)
 
@@ -1514,7 +1536,7 @@ class MainWindow(QMainWindow):
             setattr(rec.answers, k, v)
         txt = ", ".join(f"{k.replace('_', ' ')} = {v if v not in (None, '') else 'not given'}" for k, v in values.items())
         self.results.activity.log(f"{rec.path.name}: {'undo, ' if undo else ''}{txt}")
-        if rec.source_fingerprint:
+        if rec.source_fingerprint and not self.project.enabled:
             answers = json.dumps(rec.answers.to_dict())
             self.settings.setValue(self._source_answers_key(rec), answers)
             self.settings.setValue(f"answers/{rec.source_fingerprint}", answers)
@@ -1572,13 +1594,18 @@ class MainWindow(QMainWindow):
             self._file_selected(self.records.index(select))
         self._update_chrome()
         self.comparison.refresh(self.stack.currentWidget() is self.comparison or self.studio.comparison is not None)
+        self.project.refresh_figure()
+        self.project.changed()
 
     def _file_selected(self, row):
         if row < 0 or row >= len(self.records):
             return
         if self.records[row] is not self.rec:
+            if not self.project.opening_figure:
+                self.project.leave_figure()
             self.rec = self.records[row]
             self._show_record()
+            self.project.changed()
 
     FILES_WIDE = 1680        # from this width the file list stays in view even with one file open
 
@@ -1653,6 +1680,7 @@ class MainWindow(QMainWindow):
         self.inspector.show_record(rec, rec.focus_cycle)
         if rec.focus_cycle is not None:
             self.results.cycles.select_where("cycle", rec.focus_cycle)
+        self.project.refresh_figure()
 
     def _meta(self, rec):
         if rec.error:
@@ -1737,7 +1765,10 @@ class MainWindow(QMainWindow):
         else:
             self.btn_export.setEnabled(bool(rec and rec.run))
         self.stale.setVisible(bool(not comparing and rec and rec.run is not None and not rec.current))   # review finding r21
-        self.setWindowTitle(f"{rec.label} – {APP_NAME}" if rec else APP_NAME)
+        title = f"{rec.label} – {APP_NAME}" if rec else APP_NAME
+        if self.project.enabled:
+            title = f"{self.project.title()} · {title}"
+        self.setWindowTitle(title)
         # the lock-on: once, each time a file becomes ready to export
         if rec is not None:
             ready = state == "ready"
@@ -1809,6 +1840,7 @@ class MainWindow(QMainWindow):
             self.set_focus_cycle(nxt[0] if d > 0 else nxt[-1])
 
     def _selection_changed(self):
+        self.project.changed()
         rec = self.rec
         sel = rec.selected_cycles()
         for v in self.views:
@@ -1823,6 +1855,8 @@ class MainWindow(QMainWindow):
     def show_view(self, k, *, comparison_figure=False):
         if not 0 <= k < self.stack.count():
             return
+        if not self.project.opening_figure:
+            self.project.leave_figure()
         previous = self.stack.currentWidget()
         leaving_comparison = previous is self.comparison or self.studio.comparison is not None
         if self.studio.comparison is not None and not comparison_figure:
@@ -1841,6 +1875,7 @@ class MainWindow(QMainWindow):
             if self.stack.currentWidget() is self.studio and self.rec:
                 self.studio.show_record(self.rec)
         self._update_chrome()
+        self.project.changed()
 
     def _comparison_figure(self):
         data = self.comparison.data()
@@ -1849,13 +1884,18 @@ class MainWindow(QMainWindow):
             self.show_view(len(VIEWS), comparison_figure=True)
 
     def _comparison_updated(self, data):
-        if self.studio.comparison is not None:
+        if self.project.active_figure is not None:
+            self.project.refresh_figure()
+        elif self.studio.comparison is not None:
             self.studio.show_comparison(data, self.comparison.settings)
         self._update_chrome()
+        self.project.changed()
 
     def _comparison_appearance(self, journal, formats):
-        self.comparison.settings.journal = journal
-        self.comparison.settings.formats = formats or ("pdf",)
+        if self.project.active_figure is None:
+            self.comparison.settings.journal = journal
+            self.comparison.settings.formats = formats or ("pdf",)
+        self.project.changed()
 
     def fit_view(self):
         w = self.stack.currentWidget()
@@ -1897,7 +1937,7 @@ class MainWindow(QMainWindow):
         out = self._claim_folder(Path(parent), rec.path.stem)
         if out is None:
             return
-        run = replace(rec.run, selected=rec.selected_cycles())
+        run = replace(rec.run, selected=self.studio.selected_cycles(rec))
         self._exports += 1
         self._busy(True, f"Exporting to {out.name}…")
         self.results.activity.log(f"Export of {rec.path.name} to {out} started (cycles {compress(run.selected)})")
@@ -1910,10 +1950,14 @@ class MainWindow(QMainWindow):
             self._status(message)
 
     def _export_comparison(self, opts):
-        data = self.comparison.data()
+        data = self.studio.comparison if self.project.active_figure is not None else self.comparison.data()
+        if data is None:
+            return
         if not data.series:
             return
         settings = self.comparison.settings
+        if self.project.active_figure is not None:
+            opts = opts or self.studio.options()
         journal, formats = (opts.journal, opts.formats) if opts else (settings.journal, settings.formats)
         parent = QFileDialog.getExistingDirectory(self, "Choose where the comparison folder goes",
                                                   self.settings.value("export_dir", ""))
@@ -1925,18 +1969,19 @@ class MainWindow(QMainWindow):
             return
         self._exports += 1
         self._busy(True, "Exporting comparison…")
-        worker.start(worker.Job(out, self._comparison_export_job, data, out, journal, formats),
+        worker.start(worker.Job(out, self._comparison_export_job, data, out, journal, formats, self.studio.annotation,
+                                self.studio.size_override),
                      done=self._comparison_exported, failed=self._comparison_export_failed)
 
     @staticmethod
-    def _comparison_export_job(data, out, journal, formats):
+    def _comparison_export_job(data, out, journal, formats, annotation="", size_mm=None):
         from .comparison import build_figure, write_csv
         from .figures import RENDER_LOCK
         from .. import plotting
 
         write_csv(out / "comparison.csv", data)
         with RENDER_LOCK:
-            fig = build_figure(data, journal)
+            fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm)
             checks = plotting.check_figure(fig, journal)
             plotting.save(fig, out / "comparison", formats)
         notes = [*data.warnings, "", *(f"{check.status}: {check.name}. {check.detail}" for check in checks)]
@@ -2026,6 +2071,8 @@ class MainWindow(QMainWindow):
         closing = self.rec if rec is None else rec
         if closing not in self.records:
             return
+        if not self.project.remove_references({closing.dataset_id}):
+            return
         index = self.records.index(closing)
         self.records.remove(closing)
         self._forget_record(closing)
@@ -2035,7 +2082,9 @@ class MainWindow(QMainWindow):
         self._refresh_files()
         self._sync_busy()
 
-    def close_all_records(self):
+    def close_all_records(self, *, force=False):
+        if not force and not self.project.remove_references({rec.dataset_id for rec in self.records}):
+            return
         for rec in self.records:
             self._forget_record(rec)
         self.records.clear()

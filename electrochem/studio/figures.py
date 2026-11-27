@@ -83,6 +83,7 @@ def render(run, opts, name, dpi):
             if name not in builders:
                 raise ValueError(f"{NAMES.get(name, name)} is not available for this record")
             fig = builders[name]()
+        workflow.configure_figure(fig, opts.annotation, opts.figure_size_mm)
         checks = plotting.check_figure(fig, opts.journal)
         w, h = fig.get_size_inches() * 25.4
         buf = io.BytesIO()
@@ -96,10 +97,15 @@ class FigureStudio(QWidget):
     exportRequested = Signal(object)          # ExportOptions
     status = Signal(str)
     appearanceChanged = Signal(str, object)
+    configurationChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rec = None
+        self.annotation = ""
+        self.cycle_override = None
+        self.size_override = None
+        self.measured_size = None
         self.comparison = None
         self._single_appearance = None
         self._option_labels = {}
@@ -165,6 +171,7 @@ class FigureStudio(QWidget):
         self.origin.setToolTip("An Origin folder: the tables in Origin's import layout and a script that builds "
                                "the project")
         sl.addWidget(self.origin)
+        self.origin.toggled.connect(self.configurationChanged.emit)
         sl.addStretch(1)
         self.export_btn = QPushButton("Export figures and tables…")
         self.export_btn.setProperty("kind", "primary")
@@ -177,6 +184,11 @@ class FigureStudio(QWidget):
         # ---- preview
         mid = QVBoxLayout(); mid.setSpacing(6)
         bar = QHBoxLayout()
+        self.notice = QLabel("")
+        self.notice.setWordWrap(True)
+        self.notice.setProperty("role", "provisional")
+        self.notice.hide()
+        mid.addWidget(self.notice)
         self.size_label = QLabel(" "); self.size_label.setProperty("role", "secondary")
         self.size_label.setFont(theme.font(9, tabular=True))
         self.size_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)     # shrinks before the buttons
@@ -237,12 +249,65 @@ class FigureStudio(QWidget):
         return workflow.ExportOptions(plots=plots, formats=tuple(f for f, cb in self.fmt.items() if cb.isChecked()) or ("pdf",),
                                       palette=self.palette.currentData(), ce_range=self.ce.currentData(),
                                       dqde_units=self.dq.currentData(), origin=self.origin.isChecked(),
-                                      journal=self.journal.currentData(), evolution_cycles=self.evo.currentData())
+                                      journal=self.journal.currentData(), evolution_cycles=self.evo.currentData(),
+                                      annotation=self.annotation, figure_size_mm=self.size_override,
+                                      figure_size_plot=self.current if self.size_override is not None else None)
+
+    def selected_cycles(self, rec):
+        if self.cycle_override is None:
+            return rec.selected_cycles()
+        available = set(rec.available_cycles())
+        return [cycle for cycle in self.cycle_override if cycle in available]
+
+    def project_appearance(self, *, single=True):
+        from .project import Appearance
+        options = self.options()
+        journal, formats = (self._single_appearance if single and self.comparison is not None
+                            and self._single_appearance is not None else (options.journal, options.formats))
+        plots = options.plots if self.comparison is None else workflow.FIGURE_NAMES
+        return Appearance(journal=journal, formats=list(formats), palette=options.palette,
+                          ce_range=options.ce_range, dqde_units=options.dqde_units, origin=options.origin,
+                          evolution_cycles=options.evolution_cycles, plots=sorted(plots), picked=self.picked, zoom=self.zoom)
+
+    def set_project_appearance(self, appearance):
+        from PySide6.QtCore import QSignalBlocker
+        self._apply_appearance(appearance.journal, appearance.formats)
+        for widget, value in ((self.palette, appearance.palette), (self.ce, appearance.ce_range),
+                              (self.dq, appearance.dqde_units), (self.evo, appearance.evolution_cycles)):
+            with QSignalBlocker(widget):
+                widget.setCurrentIndex(widget.findData(value))
+        with QSignalBlocker(self.origin):
+            self.origin.setChecked(appearance.origin)
+        self.zoom = appearance.zoom
+        self.picked = appearance.picked
+        if self.comparison is None:
+            self.show_record(self.rec)
+        else:
+            self._timer.start()
+
+    def saved_size(self):
+        if self.size_override is not None:
+            return self.size_override
+        if self.measured_size is not None:
+            name, journal, size = self.measured_size
+            if (name, journal) == (self.current, self.journal.currentData()):
+                return size
+        return None
+
+    def figure_notice(self, message):
+        self.notice.setText(message)
+        self.notice.setVisible(bool(message))
+
+    def invalidate_scientific_preview(self):
+        self._token += 1
+        self._clear("Waiting for a current analysis.")
+        self.export_btn.setEnabled(False)
 
     def _ticked(self, it):
         if self.rec is not None:
             self.ticks.setdefault(self.rec.dataset_id, {})[it.data(Qt.UserRole)] = it.checkState() == Qt.Checked
         self._sync_export()
+        self.configurationChanged.emit()
 
     def _comparison_mode(self, enabled):
         for key in ("palette", "ce", "dq", "evo"):
@@ -264,6 +329,7 @@ class FigureStudio(QWidget):
         self._update_rules()
 
     def _appearance_changed(self, *_):
+        self.configurationChanged.emit()
         if self.comparison is not None:
             self.appearanceChanged.emit(*self._appearance())
 
@@ -302,7 +368,8 @@ class FigureStudio(QWidget):
         self.rec = rec
         self.list.blockSignals(True)
         self.list.clear()
-        avail = workflow.figure_builders(rec.run, self.options()) if rec and rec.run else {}
+        run = replace(rec.run, selected=self.selected_cycles(rec)) if rec and rec.run else None
+        avail = workflow.figure_builders(run, self.options()) if run else {}
         kept = self.ticks.get(rec.dataset_id, {}) if rec else {}
         for name in ORDER:
             it = QListWidgetItem(NAMES[name])
@@ -344,6 +411,7 @@ class FigureStudio(QWidget):
 
     def _clear(self, why):
         """Nothing can be drawn for this record: no figure of another file stays on the sheet (r20)."""
+        self.measured_size = None
         self.sheet.setPixmap(QPixmap())
         self.sheet.setText(why or "")
         self.sheet.setFixedSize(QSize(420, 120))
@@ -380,6 +448,7 @@ class FigureStudio(QWidget):
             return
         self.current = it.data(Qt.UserRole)
         self.picked = self.current
+        self.configurationChanged.emit()
         self._timer.start()
 
     def _changed(self, *_):
@@ -390,6 +459,7 @@ class FigureStudio(QWidget):
 
     def _set_zoom(self, key):
         self.zoom = key
+        self.configurationChanged.emit()
         self._timer.start()
 
     # ---------------------------------------------------------------- rendering
@@ -405,9 +475,9 @@ class FigureStudio(QWidget):
             return
         run = self.comparison
         if run is None:
-            if not self.rec or not self.rec.run:
+            if not self.rec or not self.rec.run or (self.cycle_override is not None and not self.rec.current):
                 return
-            run = replace(self.rec.run, selected=self.rec.selected_cycles())
+            run = replace(self.rec.run, selected=self.selected_cycles(self.rec))
         self._token += 1
         token = self._token
         ppm, calibrated = self._px_per_mm()
@@ -418,6 +488,8 @@ class FigureStudio(QWidget):
             role, ratio = ("double", 0.63) if self.comparison is not None else SHAPES.get(self.current, ("single", 0.86))
             wmm = j.widths_mm.get(role, j.widths_mm["single"])
             hmm = wmm * ratio
+            if self.size_override is not None:
+                wmm, hmm = self.size_override
             vp = self.scroll.viewport()
             zoom = max(0.3, min((vp.width() - 70) / (wmm * ppm), (vp.height() - 70) / (hmm * ppm)))
         dpi = ppm * 25.4 * zoom * dpr
@@ -431,6 +503,7 @@ class FigureStudio(QWidget):
         if token != self._token:
             return
         png, checks, (w, h) = out
+        self.measured_size = (self.current, self.journal.currentData(), (float(w), float(h)))
         pm = QPixmap()
         pm.loadFromData(png, "PNG")
         pm.setDevicePixelRatio(self.devicePixelRatioF())

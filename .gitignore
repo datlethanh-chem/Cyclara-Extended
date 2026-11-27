@@ -13,3 +13,7 @@ Thumbs.db
 Cyclara.app/
 installer/build/
 installer/dist/
+
+# Portable workspaces may contain private experimental files.
+*.cyclara
+*.cyclara.*.tmp
