@@ -101,3 +101,28 @@ def test_project_restores_origin_settings_and_exports_qv(win, app, tmp_path):
         win.project.enabled = False
         if win.project.staging:
             win.project.staging.cleanup()
+
+
+def test_identical_points_can_join_but_capacity_plateaus_and_step_changes_cannot():
+    from types import SimpleNamespace
+
+    from electrochem.differential import _ordered_curve
+
+    v = np.array([0., .25, .5, .5, .75, 1.])
+    tab = SimpleNamespace(mode=None, ns=None, excluded_voltage_rows=frozenset())
+    seg = SimpleNamespace(edges=SimpleNamespace(supported=np.ones(5, dtype=bool)))
+    branch = SimpleNamespace(rows=slice(None), start=0, end=5, index=1, direction="charge")
+
+    def process(q):
+        return _ordered_curve(tab, seg, branch, 1, 10, "mAh/V", v, q, OriginInterpolation(points=101))
+
+    identical = process(v)
+    np.testing.assert_allclose(identical.dqdv, 1)
+    assert not identical.diagnostics
+
+    plateau = process(v + np.array([0., 0., 0., .1, .1, .1]))
+    assert np.isnan(plateau.dqdv[50])
+    assert any("Repeated voltage" in explanation for explanation in plateau.diagnostics)
+
+    tab.ns = np.array([1, 1, 1, 2, 2, 2])
+    assert np.isnan(process(v).dqdv[50])

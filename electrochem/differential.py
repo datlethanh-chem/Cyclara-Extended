@@ -260,7 +260,8 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         supported &= (n_excluded == 0) | bridge
     else:
         supported &= n_excluded == 0
-    monotone = dv > 0 if ascending else dv < 0
+    same_point = (dv == 0) & (np.diff(q) == 0) if origin else np.zeros(len(dv), dtype=bool)
+    monotone = (dv > 0 if ascending else dv < 0) | same_point
     supported &= monotone
     if not np.isfinite(bin_mV) or bin_mV <= 0:
         raise ValueError("Voltage interval must be finite and positive")
@@ -295,7 +296,7 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
                 diagnostics.append(f"{reason} interrupts this voltage range.")
         if np.any(missing & in_range):
             diagnostics.append("A row missing usable voltage or capacity before cleaning interrupts this range.")
-        if np.any((dv == 0) & in_range):
+        if np.any((dv == 0) & ~same_point & in_range):
             diagnostics.append("Repeated voltage splits Q(V) at a plateau.")
         if np.any(~monotone & (dv != 0) & in_range):
             diagnostics.append("A voltage reversal makes part of Q(V) ambiguous.")
@@ -317,6 +318,10 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         if not ascending:
             indices = indices[::-1]
         potential = v[indices]
+        if origin:
+            # Within a compatible stretch these repeats have exactly the same Q.
+            unique = np.r_[True, np.diff(potential) != 0]
+            indices, potential = indices[unique], potential[unique]
         a = np.searchsorted(grid, potential[0])
         b = np.searchsorted(grid, potential[-1], side="right")
         domain = slice(a, b)
