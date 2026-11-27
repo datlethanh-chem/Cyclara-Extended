@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 from dataclasses import asdict, dataclass, field, replace
 from math import isfinite
 
@@ -13,6 +14,7 @@ from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_c
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
+from .plot_edit import PlotAppearance, curve_presentation, safe_spacing
 
 PLOTS = {
     "profiles": "Potential / voltage vs. capacity",
@@ -45,16 +47,20 @@ class ComparisonSettings:
     complete_history: bool = True
     journal: str = "nature"
     formats: tuple[str, ...] = ("pdf", "svg", "png")
+    appearance: dict[str, PlotAppearance] = field(default_factory=dict)
 
     def to_dict(self):
         data = asdict(self)
         data["formats"] = list(self.formats)
+        data["appearance"] = {key: value.model_dump(mode="json") for key, value in self.appearance.items()}
         return data
 
     @classmethod
     def from_dict(cls, data):
         fields = dict(data)
         fields["members"] = {key: Member(**member) for key, member in fields.get("members", {}).items()}
+        fields["appearance"] = {key: PlotAppearance.model_validate(value)
+                                for key, value in fields.get("appearance", {}).items()}
         if "formats" in fields:
             fields["formats"] = tuple(fields["formats"])
         return cls(**fields)
@@ -74,6 +80,22 @@ class Series:
     style: str = "-"
     reference_cycle: int | None = None
     bin_mV: float | None = None
+    plot: str = ""
+    point_scope: str = ""
+    point_numbers: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    excluded: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+
+    @property
+    def key(self):
+        return f"{self.dataset_id}/{self.plot}/{self.cycle or 0}/{self.branch}"
+
+    def point_id(self, index):
+        number = self.point_numbers[index]
+        return f"{self.point_scope}{number}" if number >= 0 else ""
+
+    @property
+    def plotted_y(self):
+        return np.where(self.excluded, np.nan, self.y) if self.excluded.any() else self.y
 
     @property
     def legend(self):
@@ -91,6 +113,7 @@ class ComparisonData:
     y_unit: str
     series: tuple[Series, ...] = ()
     warnings: tuple[str, ...] = ()
+    appearance: PlotAppearance = field(default_factory=PlotAppearance)
 
     @property
     def xlabel(self):
@@ -143,9 +166,11 @@ def _profile(run, branch, settings):
     x = plotting.capacity_basis(cumulative_charge(run.tab, run.seg, branch, run.settings.use_instrument_dq), settings)
     y = run.tab.e[branch.rows]
     gaps = np.flatnonzero(~run.seg.edges.supported[branch.start:branch.end]) + 1
+    numbers = np.arange(branch.start, branch.end + 1)
     if gaps.size:
         x, y = np.insert(x, gaps, np.nan), np.insert(y, gaps, np.nan)
-    return x, y
+        numbers = np.insert(numbers, gaps, -1)
+    return x, y, numbers
 
 
 def _describe(items):
@@ -237,17 +262,37 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         "retention": ("Cycle", "", "Capacity retention", "%"),
         "differential": (potential, "V", "dQ/dV" if configurations == {True} else "dQ/dE", DQU[basis]),
     }
-    return ComparisonData(plot, *quantities[plot], tuple(series), tuple(warnings))
+    appearance = options.appearance.get(plot, PlotAppearance()).model_copy(deep=True)
+    for field, axis in (("x", appearance.x), ("y", appearance.y)):
+        if axis.logarithmic and any(np.any(np.isfinite(getattr(trace, field)) & (getattr(trace, field) <= 0))
+                                    for trace in series):
+            warnings.append(f"Logarithmic {field.upper()} axis does not display nonpositive values.")
+    return ComparisonData(plot, *quantities[plot], tuple(series), tuple(warnings), appearance)
 
 
 def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles):
     branches = BRANCHES[member.branch]
     before = len(series)
+    masks = {}
+    for key in rec.plot_masks:
+        scope, _, number = key.partition(":")
+        masks.setdefault(scope + ":", []).append(int(number))
 
-    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None):
-        if np.any(np.isfinite(x) & np.isfinite(y)):
-            series.append(Series(rec.dataset_id, label, member.color or rec.display_color, rec.source_name,
-                                 rec.source_fingerprint, cycle, branch, np.array(x), np.array(y), style, ref, bin_width))
+    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None):
+        if not np.any(np.isfinite(x) & np.isfinite(y)):
+            return
+        if numbers is None:
+            numbers = np.arange(len(x)) if cycle is not None else x
+        if scope is None:
+            scope = hashlib.sha256(repr((plot, branch, cycle, run.settings.charge, run.settings.cycle_order, ref,
+                                         tuple((p.index, p.charge.start if p.charge else None,
+                                                p.discharge.end if p.discharge else None) for p in run.seg.pairs)
+                                         )).encode()).hexdigest() + ":"
+        masked = masks.get(scope)
+        excluded = np.isin(numbers, masked) if masked else np.zeros(len(x), dtype=bool)
+        series.append(Series(rec.dataset_id, label, member.color or rec.display_color, rec.source_name,
+                             rec.source_fingerprint, cycle, branch, np.array(x), np.array(y), style, ref, bin_width,
+                             plot, scope, numbers, excluded))
 
     if plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
@@ -265,10 +310,10 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                     continue
                 style = LINE_STYLES[(index * 2 + (side == "discharge") + index // 2) % len(LINE_STYLES)]
                 if plot == "profiles":
-                    x, y = _profile(run, branch, settings)
+                    x, y, numbers = _profile(run, branch, settings)
                     if not branch.complete or branch.unsupported_edges:
                         partial.append(f"{cycle} {side}")
-                    add(x, y, cycle=cycle, branch=side, style=style)
+                    add(x, y, cycle=cycle, branch=side, style=style, scope="row:", numbers=numbers)
                 elif (cycle, side) in withheld:
                     no_dqde.append(f"{cycle} {side}")
                 else:
@@ -277,7 +322,11 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                         no_dqde.append(f"{cycle} {side} (unexpected units)")
                         continue
                     factor = _denominator(run.settings) / _denominator(settings)
-                    add(cv.voltage_V, cv.dqdv * factor, cycle=cycle, branch=side, style=style, bin_width=cv.bin_mV)
+                    scope = hashlib.sha256(repr((side, branch.start, branch.end, cv.bin_mV,
+                                                 run.tab.labels.get("potential"), float(cv.voltage_V[0]))).encode()
+                                           ).hexdigest() + ":"
+                    add(cv.voltage_V, cv.dqdv * factor, cycle=cycle, branch=side, style=style,
+                        bin_width=cv.bin_mV, scope=scope)
         for entries, reason in ((unavailable, "branches unavailable"), (partial, "partial profiles or unsupported intervals"),
                                 (no_dqde, "dQ/dE withheld")):
             if entries:
@@ -303,18 +352,22 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         warnings.append(f"{label}: no plottable data for these cycles and branches.")
 
 
-def write_csv(path, data: ComparisonData):
+def write_csv(path, data: ComparisonData, *, original=False):
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
-                         "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV"))
+                         "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded"))
         for trace in data.series:
-            for x, y in zip(trace.x, trace.y):
+            style = data.appearance.curves.get(trace.key)
+            if not original and style is not None and not style.visible:
+                continue
+            for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
+                excluded = bool(trace.excluded[index])
                 cycle = trace.cycle if trace.cycle is not None else int(x)
                 writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
-                                 trace.reference_cycle, trace.bin_mV))
+                                 trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded))
 
 
 def build_figure(data: ComparisonData, journal):
@@ -325,21 +378,62 @@ def build_figure(data: ComparisonData, journal):
     plotting.apply_style(journal)
     width = plotting.col_width("double", journal)
     fig, ax = plt.subplots(figsize=(width, width * 0.63), layout="constrained")
+    from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
+
+    appearance = data.appearance
     for trace in data.series:
-        if data.plot in CURVES:
-            ax.plot(trace.x, trace.y, color=trace.color, linestyle=trace.style, label=trace.legend)
-        else:
-            charge = trace.branch == "charge"
-            ax.plot(trace.x, trace.y, linestyle="none", marker="o" if charge else "s",
-                    color=trace.color, markerfacecolor="none" if charge else trace.color,
-                    label=trace.legend)
-    plotting.box(ax, data.xlabel, data.ylabel)
+        options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
+        if not options.visible:
+            continue
+        ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
+                marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
+                markevery=options.every, alpha=options.opacity, label=label)
+        if appearance.show_excluded and trace.excluded.any():
+            ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
+    plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
-    if data.plot not in CURVES:
+    if data.plot not in CURVES and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    if data.series:
-        legend = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncols=min(3, len(data.series)))
+    for axis, settings, scale, limits, current in (
+        (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim),
+        (ax.yaxis, appearance.y, ax.set_yscale, ax.set_ylim, ax.get_ylim),
+    ):
+        if settings.logarithmic:
+            scale("log", nonpositive="mask")
+        if settings.low is not None:
+            limits(settings.low, settings.high)
+        if spacing := safe_spacing(settings, *sorted(current())):
+            axis.set_major_locator(MultipleLocator(spacing))
+        if settings.minor and not settings.logarithmic:
+            axis.set_minor_locator(AutoMinorLocator())
+        if settings.precision is not None and not settings.logarithmic:
+            axis.set_major_formatter(FormatStrFormatter(f"%.{settings.precision}f"))
+    if appearance.grid is not None:
+        ax.grid(appearance.grid)
+    if appearance.background:
+        ax.set_facecolor(appearance.background)
+    if appearance.title:
+        ax.set_title(appearance.title, parse_math=False)
+    for note in appearance.annotations:
+        if note.kind == "vertical":
+            ax.axvline(note.x, color="gray", linestyle="--")
+        elif note.kind == "horizontal":
+            ax.axhline(note.y, color="gray", linestyle="--")
+        elif note.kind == "x-range":
+            ax.axvspan(note.x, note.end, color="gray", alpha=0.2)
+        else:
+            ax.text(note.x, note.y, note.text, parse_math=False)
+    if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
+        legend = (ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncols=min(3, len(data.series)))
+                  if appearance.legend == "default" else ax.legend(loc=appearance.legend))
         for label in legend.get_texts():
             label.set_parse_math(False)
+    if appearance.font or appearance.font_size:
+        from matplotlib.text import Text
+        for label in fig.findobj(Text):
+            if appearance.font:
+                label.set_fontfamily(appearance.font)
+            if appearance.font_size:
+                label.set_fontsize(appearance.font_size)
     return fig

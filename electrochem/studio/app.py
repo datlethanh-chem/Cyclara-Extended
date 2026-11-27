@@ -707,10 +707,11 @@ class MainWindow(QMainWindow):
         self.studio.exportRequested.connect(self.export)
         self.studio.status.connect(self._status)
         self.stack.addWidget(self.studio)
-        self.comparison = ComparisonView(self.open_records)
+        self.comparison = ComparisonView(self.open_records, self.undo, lambda: self.rec)
         self.comparison.publicationRequested.connect(self._comparison_figure)
         self.comparison.dataChanged.connect(self._comparison_updated)
         self.comparison.status.connect(self._status)
+        self.comparison.differentialRequested.connect(self._comparison_bin)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.stack.addWidget(self.comparison)
         ul.addWidget(self.stack, 1)
@@ -1877,6 +1878,11 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self.project.changed()
 
+    def _comparison_bin(self, dataset_id, width):
+        rec = self.record_by_id(dataset_id)
+        if rec:
+            self.set_differential_settings(dataset_id, replace(rec.differential, bin_mV=width))
+
     def _comparison_figure(self):
         data = self.comparison.data()
         if data.series:
@@ -1980,6 +1986,12 @@ class MainWindow(QMainWindow):
         from .. import plotting
 
         write_csv(out / "comparison.csv", data)
+        if any(trace.excluded.any() for trace in data.series):
+            write_csv(out / "comparison_original.csv", data, original=True)
+        metadata = {"appearance": data.appearance.model_dump(mode="json"), "plot_only_exclusions": {
+            trace.key: [trace.point_id(i) for i, excluded in enumerate(trace.excluded) if excluded]
+            for trace in data.series if trace.excluded.any()}}
+        (out / "comparison_plot_settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         with RENDER_LOCK:
             fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm)
             checks = plotting.check_figure(fig, journal)

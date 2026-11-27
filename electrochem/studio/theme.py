@@ -340,6 +340,13 @@ def plain_axes(integer_bottom: bool = False) -> dict:
             super().__init__(orientation, **kw)
             self.autoSIPrefix = False
 
+        tick_precision = None
+
+        def tickStrings(self, values, scale, spacing):
+            if self.tick_precision is not None and not self.logMode:
+                return [f"{v * scale:.{self.tick_precision}f}" for v in values]
+            return super().tickStrings(values, scale, spacing)
+
         def updateAutoSIPrefix(self):
             self.autoSIPrefixScale = 1.0
             self.labelUnitPrefix = ""

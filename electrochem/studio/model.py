@@ -187,6 +187,7 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     """The readers.ImportProfile the file was read with, for a file from another instrument."""
 
     dataset_id: str = field(default_factory=lambda: str(uuid4()), kw_only=True)
+    plot_masks: set[str] = field(default_factory=set, kw_only=True)
     display_label: str = field(default="", kw_only=True)
     color: str | None = field(default=None, kw_only=True)
     default_color: str = field(default=DATASET_COLORS[0], kw_only=True)

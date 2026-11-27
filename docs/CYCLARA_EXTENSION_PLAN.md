@@ -38,6 +38,12 @@ The full rerun with `installer/requirements-bundle.txt` and `requirements-native
 - Version 1 uses a ZIP with a strict `project.json` manifest and content-addressed `data/<sha256>` entries. It embeds original sources, the BioLogic header sidecars actually used, and confirmed import mappings. Identical bytes share one ZIP entry. Opening verifies references and bytes, stages only validated names in a private temporary directory, and reruns the current analysis with the saved settings. Scientific arrays, absolute source paths, undo history and machine-specific folders are omitted.
 - Save writes and flushes a temporary archive beside the destination before replacing it. It rejects changes detected in the destination or sources. ZIP and manifest size limits bound staging. Projects needing unfinished import review must finish the review or close that file before saving. Save and open can take time for large datasets. This phase supports the existing journal/axis/legend recipes and plain-text annotations. It has no autosave or scientific result snapshots.
 
+## Phase 4.5 — interactive plot editing
+
+In **Comparison**, use **Plot tools → Show only the active cell** to edit one cell, or enable several cells. Click points or use an X range or movable rectangle, then exclude or restore selected points. Use **Show excluded points** to restore individual masked points. Undo and redo apply to mask edits. Plot-only masks are stored per dataset and leave gaps without changing its original file or analysis. Comparison figure exports include a filtered CSV, the unmasked plotted values when exclusions exist, and JSON plot settings.
+
+Axis, curve, legend, title, and annotation edits carry through to **Publication figure** and can be reused through named comparisons and saved comparison figures. The dQ/dE bin-width action uses the existing calculation; it is a scientific setting, separate from display editing. The original single-cell tabs and their publication recipes remain available.
+
 ## Phase 5 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

@@ -19,6 +19,7 @@ from ..plotting import JOURNALS
 from ..readers.profile import ImportProfile
 from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
+from .plot_edit import PlotAppearance
 
 SUFFIX = ".cyclara"
 MANIFEST = "project.json"
@@ -84,6 +85,7 @@ class Dataset(Model):
     explicit_cycles: bool = False
     focus_cycle: Cycle | None = None
     potential_column: str | None = None
+    plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
 
 class MemberSettings(Model):
@@ -101,6 +103,7 @@ class Study(Model):
     complete_history: bool = True
     journal: str = "nature"
     formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
+    appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
 
     @field_validator("journal")
     @classmethod
@@ -326,7 +329,7 @@ def load_archive(path: Path):
                     if found_sidecar != expected_sidecar:
                         raise ValueError("Could not reproduce the saved header sidecar")
                     rec = Record(source, loaded=loaded, dataset_id=str(dataset.dataset_id),
-                                 display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
+                                 plot_masks=set(dataset.plot_masks), display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
                                  answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"))

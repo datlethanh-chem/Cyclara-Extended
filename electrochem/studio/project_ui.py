@@ -107,7 +107,7 @@ class ProjectUI:
         # Dirty tracking compares authored settings, so a worker completing does not dirty a project.
         return (
             [(rec.dataset_id, rec.path, rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
-              rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle) for rec in self.win.records],
+              rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks)) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
             self.win.rec.dataset_id if self.win.rec else None, self._workspace(),
@@ -175,7 +175,7 @@ class ProjectUI:
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
-                explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle,
+                explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
                 potential_column=rec.valid_run().tab.labels.get("potential") if rec.valid_run() else None,
             ))
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None
@@ -414,7 +414,8 @@ class ProjectUI:
         figure = self.figures[self.active_figure]
         signatures = self._signatures(figure)
         old = self._figure_key
-        key = (self.active_figure, tuple((k, id(win.record_by_id(k).valid_run()), signatures.get(k))
+        key = (self.active_figure, tuple((k, id(win.record_by_id(k).valid_run()), signatures.get(k),
+                                          frozenset(win.record_by_id(k).plot_masks))
                                          for k in sorted(figure.dataset_ids()) if win.record_by_id(k) is not None))
         if figure.comparison is not None and key != old:
             self._figure_key = key

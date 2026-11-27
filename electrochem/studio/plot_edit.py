@@ -1,0 +1,99 @@
+"""Plot-only appearance and exclusion settings shared by the interactive and publication plots."""
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
+Number = Annotated[float, Field(allow_inf_nan=False)]
+Spacing = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+SYMBOLS = {"none": (None, "None"), "circle": ("o", "o"), "square": ("s", "s"), "triangle": ("t1", "^"),
+           "diamond": ("d", "D"), "cross": ("x", "x"), "plus": ("+", "+")}
+
+
+class Options(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class AxisOptions(Options):
+    label: str = ""
+    low: Number | None = None
+    high: Number | None = None
+    interval: Spacing | None = None
+    minor: bool = False
+    precision: int | None = Field(default=None, ge=0, le=12)
+    logarithmic: bool = False
+
+    @model_validator(mode="after")
+    def limits(self):
+        if (self.low is None) != (self.high is None) or (self.low is not None and self.low >= self.high):
+            raise ValueError("Enter two increasing limits, or leave both blank for automatic limits.")
+        if self.logarithmic and self.low is not None and self.low <= 0:
+            raise ValueError("Logarithmic limits must both be positive.")
+        if self.logarithmic and self.interval is not None:
+            raise ValueError("Fixed tick intervals are available on linear axes only.")
+        return self
+
+
+class CurveOptions(Options):
+    color: Color | Literal[""] = ""
+    width: float = Field(default=1.4, gt=0, le=20)
+    line: Literal["default", "-", "--", ":", "-.", "none"] = "default"
+    visible: bool = True
+    symbol: Literal["default", "none", "circle", "square", "triangle", "diamond", "cross", "plus"] = "default"
+    filled: bool | None = None
+    size: float = Field(default=6, gt=0, le=50)
+    every: int = Field(default=1, ge=1)
+    opacity: float = Field(default=1, ge=0, le=1)
+    label: str = ""
+
+
+class Annotation(Options):
+    kind: Literal["text", "vertical", "horizontal", "x-range"]
+    x: Number = 0.0
+    y: Number = 0.0
+    end: Number = 0.0
+    text: str = ""
+
+    @model_validator(mode="after")
+    def range_order(self):
+        if self.kind == "x-range" and self.x >= self.end:
+            raise ValueError("A shaded range needs an end greater than its start.")
+        return self
+
+
+class PlotAppearance(Options):
+    x: AxisOptions = Field(default_factory=AxisOptions)
+    y: AxisOptions = Field(default_factory=AxisOptions)
+    curves: dict[str, CurveOptions] = Field(default_factory=dict)
+    show_excluded: bool = False
+    title: str = ""
+    legend: Literal["default", "upper left", "upper right", "lower left", "lower right", "hidden"] = "default"
+    grid: bool | None = None
+    font: str = ""
+    font_size: int | None = Field(default=None, ge=6, le=36)
+    background: Color | Literal[""] = ""
+    annotations: list[Annotation] = Field(default_factory=list)
+
+
+def curve_presentation(data, trace):
+    """Resolve inherited line/marker styles once for both backends."""
+    options = data.appearance.curves.get(trace.key) or CurveOptions()
+    profile = data.plot in {"profiles", "differential"}
+    marker = options.symbol
+    if marker == "default":
+        marker = "none" if profile else ("circle" if trace.branch == "charge" else "square")
+    line = options.line
+    if line == "default":
+        line = trace.style if profile else "none"
+    filled = options.filled if options.filled is not None else (profile or trace.branch != "charge")
+    return options, options.color or trace.color, line, SYMBOLS[marker], filled, options.label or trace.legend
+
+
+def safe_spacing(settings, lo, hi):
+    """Bound explicit tick counts for unusually large ranges or tiny intervals."""
+    interval = settings.interval
+    if interval is not None and hi - lo <= 500 * interval:
+        return interval
+    return None

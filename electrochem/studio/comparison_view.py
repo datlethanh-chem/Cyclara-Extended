@@ -1,20 +1,23 @@
 """The interactive comparison tab."""
 
 from html import escape
+from math import isfinite
 
 import numpy as np
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 import pyqtgraph as pg
 
 from . import theme
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
 from .strip import compress
+from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, curve_presentation, safe_spacing
+from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, MaskCommand, edit_fields
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
 
@@ -23,10 +26,15 @@ class ComparisonView(QWidget):
     publicationRequested = Signal()
     dataChanged = Signal(object)
     status = Signal(str)
+    differentialRequested = Signal(str, float)
 
-    def __init__(self, records):
+    def __init__(self, records, undo, active_record):
         super().__init__()
         self.records = records
+        self.active_record = active_record
+        self.undo = undo
+        self.selection = set()
+        self.rectangle = None
         self.settings = ComparisonSettings()
         self._rows = ()
         self._data = None
@@ -76,6 +84,36 @@ class ComparisonView(QWidget):
         apply_all.clicked.connect(self._apply_all)
         shortcut.addWidget(self.shared_cycles, 1)
         shortcut.addWidget(apply_all)
+        tools = QToolButton()
+        tools.setText("Plot tools")
+        tools.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(tools)
+        for title, action in (
+            ("Show only the active cell", self._active_cell_only),
+            ("Start / use selection rectangle", self._rectangle_selection),
+            ("Select X range…", self._select_range),
+            ("Exclude selected points from plots", lambda: self.mask_selected(True)),
+            ("Restore selected points", lambda: self.mask_selected(False)),
+            ("Restore all points in enabled cells", self._restore_all),
+            ("Clear selection", self._clear_selection),
+            ("Copy selected values", self._copy_selection),
+            ("X axis…", lambda: self._edit_axis("x")),
+            ("Y axis…", lambda: self._edit_axis("y")),
+            ("Reset axis limits to automatic", self._reset_limits),
+            ("Curve properties…", self._choose_curve),
+            ("Plot appearance…", self._edit_general),
+            ("Add annotation…", self._annotate),
+            ("Clear annotations", lambda: self._change_appearance(annotations=[])),
+            ("Reset appearance", self._reset_appearance),
+            ("dQ/dE bin width…", self._change_bin),
+            ("Export original plotted values…", lambda: self._export_csv(original=True)),
+        ):
+            menu.addAction(title, action)
+        self.show_excluded = menu.addAction("Show excluded points")
+        self.show_excluded.setCheckable(True)
+        self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
+        tools.setMenu(menu)
+        shortcut.addWidget(tools)
         layout.addLayout(shortcut)
 
         self.note = QLabel()
@@ -88,6 +126,16 @@ class ComparisonView(QWidget):
         self.plot.setAccessibleName("Comparison overlay")
         self.legend = self.plot.addLegend(colCount=2)
         layout.addWidget(self.plot, 1)
+        self.cursor = QLabel("Click a point to select it. Use Plot tools to exclude or restore it.")
+        self.cursor.setTextFormat(Qt.PlainText)
+        self.cursor.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.cursor)
+        self.count = QLabel()
+        layout.addWidget(self.count)
+        self.plot.scene().sigMouseClicked.connect(self._plot_click)
+        self._hover_proxy = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=30, slot=self._hover)
+        self._selection_item = None
+        self._items = {}
         self._options_changed()
 
     def _combo(self, values):
@@ -99,6 +147,7 @@ class ComparisonView(QWidget):
 
     def set_settings(self, settings):
         self.settings = settings
+        self.selection.clear()
         with QSignalBlocker(self.plot_picker), QSignalBlocker(self.basis), QSignalBlocker(self.history):
             self.plot_picker.setCurrentIndex(self.plot_picker.findData(settings.plot))
             self.basis.setCurrentIndex(self.basis.findData(settings.normalization))
@@ -126,7 +175,7 @@ class ComparisonView(QWidget):
         options.pop("journal")
         options.pop("formats")
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
-                               rec.label, rec.display_color) for rec in records))
+                               rec.label, rec.display_color, frozenset(rec.plot_masks)) for rec in records))
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key
@@ -232,23 +281,68 @@ class ComparisonView(QWidget):
         self._drawn = data
         self.plot.clear()
         self.legend.clear()
-        theme.style_plot(self.plot, xlabel=data.xlabel, ylabel=data.ylabel)
+        self._items.clear()
+        self.rectangle = self._selection_item = None
+        appearance = data.appearance
+        with QSignalBlocker(self.show_excluded):
+            self.show_excluded.setChecked(appearance.show_excluded)
+        theme.style_plot(self.plot, xlabel=appearance.x.label or data.xlabel, ylabel=appearance.y.label or data.ylabel)
+        self.plot.setLogMode(x=appearance.x.logarithmic, y=appearance.y.logarithmic)
+        self.plot.setTitle(escape(appearance.title))
+        if appearance.background:
+            self.plot.setBackground(appearance.background)
+        if appearance.grid is not None:
+            self.plot.showGrid(x=appearance.grid, y=appearance.grid, alpha=0.15)
+        self.legend.setVisible(appearance.legend != "hidden")
+        right = appearance.legend.endswith("right")
+        lower = appearance.legend.startswith("lower")
+        corner = (int(right), int(lower))
+        self.legend.anchor(corner, corner, (-10 if right else 10, -10 if lower else 10))
         for trace in data.series:
-            color = QColor(trace.color)
-            if data.plot in CURVES:
-                item = self.plot.plot(trace.x, trace.y, pen=pg.mkPen(color, width=1.4, style=PENS[trace.style]),
-                                      connect="finite", name=escape(trace.legend))
-                if trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(trace.y).all():
-                    # Set clipping after attachment to its ViewBox. Keep interrupted curves undownsampled.
-                    item.setDownsampling(auto=True, method="peak")
-                    item.setClipToView(True)
-            else:
-                charge = trace.branch == "charge"
-                self.plot.plot(trace.x, trace.y, pen=None, symbol="o" if charge else "s",
-                               symbolPen=color, symbolBrush=None if charge else color, symbolSize=6,
-                               name=escape(trace.legend))
-        if previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel or previous.ylabel != data.ylabel:
+            options, color, line, (marker, _), filled, label = curve_presentation(data, trace)
+            if not options.visible:
+                continue
+            shade = QColor(color)
+            shade.setAlphaF(options.opacity)
+            pen = None if line == "none" else pg.mkPen(shade, width=options.width, style=PENS[line])
+            symbols = marker
+            if marker and options.every > 1:
+                symbols = [marker if i % options.every == 0 else None for i in range(len(trace.x))]
+            yy = trace.plotted_y
+            item = self.plot.plot(trace.x, yy, pen=pen, connect="finite", name=escape(label),
+                                  symbol=symbols, symbolPen=shade, symbolBrush=shade if filled else None,
+                                  symbolSize=options.size)
+            self._items[trace.key] = item
+            if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
+                item.setDownsampling(auto=True, method="peak")
+                item.setClipToView(True)
+            if appearance.show_excluded and trace.excluded.any():
+                self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
+                               symbolPen="#888888", symbolSize=6)
+        self._draw_annotations(appearance)
+        if (previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel
+                or previous.ylabel != data.ylabel or previous.appearance != appearance):
             self.fit()
+        ranges = self.plot.getViewBox().viewRange()
+        for index, (name, axis_settings) in enumerate((("bottom", appearance.x), ("left", appearance.y))):
+            axis = self.plot.getAxis(name)
+            axis.tick_precision = axis_settings.precision
+            interval = safe_spacing(axis_settings, *sorted(ranges[index]))
+            levels = [(interval, 0)] if interval is not None else None
+            if levels and axis_settings.minor:
+                levels.append((interval / 2, 0))
+            axis.setTickSpacing(levels=levels)
+            axis.setStyle(maxTickLevel=2 if axis_settings.minor else 0)
+            axis.picture = None
+            if appearance.font or appearance.font_size:
+                font = QFont(appearance.font or theme.FAMILY)
+                font.setPointSize(appearance.font_size or 9)
+                axis.setTickFont(font)
+                axis.setLabel(text=axis.labelText, **{"font-family": font.family(),
+                                                     "font-size": f"{font.pointSize()}pt"})
+        self.selection.intersection_update({(trace.dataset_id, trace.point_id(i))
+                                            for trace in data.series for i in self._selected_indices(trace)})
+        self._draw_selection()
         warnings = "\n".join(data.warnings)
         if warnings:
             self.note.setText("\n".join(data.warnings[:2]) + ("\nMore details in the tooltip." if len(data.warnings) > 2 else ""))
@@ -262,21 +356,271 @@ class ComparisonView(QWidget):
 
     def fit(self):
         self.plot.enableAutoRange()
+        appearance = self.data().appearance
+        for settings, apply in ((appearance.x, self.plot.setXRange), (appearance.y, self.plot.setYRange)):
+            if settings.low is not None:
+                lo, hi = (settings.low, settings.high)
+                if settings.logarithmic:
+                    lo, hi = np.log10([lo, hi])
+                apply(lo, hi, padding=0)
 
     def restyle(self):
         self._drawn = None
         if self.isVisible():
             self._timer.start(0)
 
-    def _export_csv(self):
+    def _export_csv(self, *, original=False):
         data = self.data()
         if not data.series:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save comparison CSV", "comparison.csv", "CSV (*.csv)")
         if path:
             try:
-                write_csv(path, data)
+                write_csv(path, data, original=original)
             except OSError as exc:
                 self.status.emit(f"Could not save comparison CSV: {exc}")
             else:
                 self.status.emit(f"Saved comparison CSV to {path}")
+
+    def _active_cell_only(self):
+        active = self.active_record()
+        if active is not None:
+            for dataset_id, member in self.settings.members.items():
+                member.enabled = dataset_id == active.dataset_id
+            self._rows = ()
+            self.refresh(True)
+
+    def _change_appearance(self, **fields):
+        key = self.settings.plot
+        self.settings.appearance[key] = self.data().appearance.model_copy(update=fields)
+        self.refresh(True)
+
+    def _reset_appearance(self):
+        self.settings.appearance.pop(self.settings.plot, None)
+        self.refresh(True)
+
+    def _edit_axis(self, axis):
+        options = getattr(self.data().appearance, axis)
+        value = edit_fields(self, f"{axis.upper()} axis properties", AXIS_FIELDS, options.model_dump(),
+                            AxisOptions.model_validate)
+        if value is not None:
+            self._change_appearance(**{axis: value})
+
+    def _reset_limits(self):
+        app = self.data().appearance
+        self._change_appearance(x=app.x.model_copy(update={"low": None, "high": None}),
+                                y=app.y.model_copy(update={"low": None, "high": None}))
+
+    def _edit_general(self):
+        app = self.data().appearance
+        value = edit_fields(self, "Plot appearance", GENERAL_FIELDS, app.model_dump(),
+                            lambda fields: PlotAppearance.model_validate(app.model_dump() | fields))
+        if value is not None:
+            self.settings.appearance[self.settings.plot] = value
+            self.refresh(True)
+
+    def _choose_curve(self):
+        traces = self.data().series
+        names = [f"{index + 1}. {trace.legend}" for index, trace in enumerate(traces)]
+        if names:
+            choice, ok = QInputDialog.getItem(self, "Curve properties", "Curve", names, editable=False)
+            if ok:
+                self._edit_curve(traces[names.index(choice)])
+
+    def _edit_curve(self, trace):
+        curves = self.data().appearance.curves
+        current = curves.get(trace.key, CurveOptions())
+        value = edit_fields(self, trace.legend, CURVE_FIELDS, current.model_dump(), CurveOptions.model_validate)
+        if value is not None:
+            self._change_appearance(curves=curves | {trace.key: value})
+
+    def _annotate(self):
+        value = edit_fields(self, "Add plot annotation", ANNOTATION_FIELDS, Annotation(kind="text").model_dump(),
+                            Annotation.model_validate)
+        if value is not None:
+            self._change_appearance(annotations=[*self.data().appearance.annotations, value])
+
+    @staticmethod
+    def _transform(values, axis):
+        if axis.logarithmic:
+            values = np.asarray(values, dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(values > 0, np.log10(values), np.nan)
+        return values
+
+    def _draw_annotations(self, app):
+        for note in app.annotations:
+            x = self._transform(note.x, app.x)
+            y = self._transform(note.y, app.y)
+            if note.kind == "vertical" and np.isfinite(x):
+                item = pg.InfiniteLine(x, angle=90, pen=pg.mkPen("gray", style=Qt.DashLine))
+            elif note.kind == "horizontal" and np.isfinite(y):
+                item = pg.InfiniteLine(y, angle=0, pen=pg.mkPen("gray", style=Qt.DashLine))
+            elif note.kind == "x-range" and np.isfinite(x):
+                end = self._transform(note.end, app.x)
+                item = pg.LinearRegionItem((x, end), movable=False, brush=(128, 128, 128, 45))
+            elif note.kind == "text" and np.isfinite(x) and np.isfinite(y):
+                item = pg.TextItem(note.text, color=theme.tokens().ink)
+                item.setPos(x, y)
+            else:
+                continue
+            self.plot.addItem(item, ignoreBounds=True)
+
+    def _visible_xy(self, data, trace):
+        options = data.appearance.curves.get(trace.key)
+        eligible = np.isfinite(trace.x) & np.isfinite(trace.y) & (trace.point_numbers >= 0)
+        item = self._items.get(trace.key)
+        if (options is not None and not options.visible) or (item is not None and not item.isVisible()):
+            eligible[:] = False
+        if not data.appearance.show_excluded:
+            eligible &= ~trace.excluded
+        x = self._transform(trace.x, data.appearance.x)
+        y = self._transform(trace.y, data.appearance.y)
+        return x, y, eligible & np.isfinite(x) & np.isfinite(y)
+
+    def _nearest(self, scene):
+        data = self.data()
+        view = self.plot.getViewBox()
+        if not view.sceneBoundingRect().contains(scene):
+            return None
+        point = view.mapSceneToView(scene)
+        dx, dy = map(abs, view.viewPixelSize())
+        distance, result = 100.0, None
+        if dx <= 0 or dy <= 0:
+            return None
+        for trace in data.series:
+            xx, yy, eligible = self._visible_xy(data, trace)
+            near = np.flatnonzero(eligible & (abs(xx - point.x()) <= 10 * dx) & (abs(yy - point.y()) <= 10 * dy))
+            if near.size:
+                metric = ((xx[near] - point.x()) / dx)**2 + ((yy[near] - point.y()) / dy)**2
+                pick = int(np.argmin(metric))
+                if metric[pick] <= distance:
+                    distance, result = metric[pick], (trace, int(near[pick]))
+        return result
+
+    def _plot_click(self, event):
+        if event.double():
+            for name, axis in (("bottom", "x"), ("left", "y")):
+                if self.plot.getAxis(name).sceneBoundingRect().contains(event.scenePos()):
+                    self._edit_axis(axis)
+                    return
+        if event.button() not in (Qt.LeftButton, Qt.RightButton) or self.rectangle is not None:
+            return
+        found = self._nearest(event.scenePos())
+        if found:
+            trace, index = found
+            if event.button() == Qt.RightButton:
+                self._edit_curve(trace)
+            else:
+                key = (trace.dataset_id, trace.point_id(index))
+                self.selection.symmetric_difference_update({key})
+                self._draw_selection()
+
+    def _point_text(self, trace, index):
+        data = self.data()
+        cycle = trace.cycle if trace.cycle is not None else int(trace.x[index])
+        return (f"{trace.label} · cycle {cycle} {trace.branch} · "
+                f"{trace.x[index]:.17g} {data.x_unit} · {trace.y[index]:.17g} {data.y_unit}")
+
+    def _hover(self, event):
+        point = self._nearest(event[0])
+        if point:
+            self.cursor.setText(self._point_text(*point))
+
+    def _select_where(self, predicate):
+        data = self.data()
+        for trace in data.series:
+            x, y, good = self._visible_xy(data, trace)
+            for index in np.flatnonzero(good & predicate(trace, x, y)):
+                self.selection.add((trace.dataset_id, trace.point_id(index)))
+        self._draw_selection()
+
+    def _select_range(self):
+        def validate(values):
+            lo, hi = values["low"], values["high"]
+            if lo is None or hi is None or not (isfinite(lo) and isfinite(hi) and lo <= hi):
+                raise ValueError("Enter an increasing, finite X range.")
+            return lo, hi
+
+        result = edit_fields(self, "Select an X range", (("low", "From", float), ("high", "To", float)), {}, validate)
+        if result is not None:
+            lo, hi = result
+            self._select_where(lambda trace, x, y: (trace.x >= lo) & (trace.x <= hi))
+
+    def _rectangle_selection(self):
+        if self.rectangle is None:
+            (x0, x1), (y0, y1) = self.plot.getViewBox().viewRange()
+            width, height = (x1 - x0) / 2, (y1 - y0) / 2
+            self.rectangle = pg.RectROI((x0 + width / 2, y0 + height / 2), (width, height), pen="#FF9800")
+            self.plot.addItem(self.rectangle, ignoreBounds=True)
+            self.status.emit("Drag or resize the rectangle, then choose Start / use selection rectangle again.")
+        else:
+            left, bottom = self.rectangle.pos()
+            width, height = self.rectangle.size()
+            self._select_where(lambda trace, x, y: (x >= left) & (x <= left + width) &
+                               (y >= bottom) & (y <= bottom + height))
+            self.plot.removeItem(self.rectangle)
+            self.rectangle = None
+
+    def _selected_indices(self, trace):
+        prefix = trace.point_scope
+        numbers = [int(key[len(prefix):]) for dataset, key in self.selection
+                   if dataset == trace.dataset_id and key.startswith(prefix)]
+        return np.flatnonzero(np.isin(trace.point_numbers, numbers)) if numbers else ()
+
+    def _draw_selection(self):
+        if self._selection_item is not None:
+            self.plot.removeItem(self._selection_item)
+        data = self.data()
+        xs, ys = [], []
+        for trace in data.series:
+            for i in self._selected_indices(trace):
+                xs.append(trace.x[i])
+                ys.append(trace.y[i])
+        self._selection_item = pg.PlotDataItem(xs, ys, pen=None, symbol="o", symbolPen="#FF9800",
+                                               symbolBrush=None, symbolSize=9)
+        self.plot.addItem(self._selection_item, ignoreBounds=True)
+        masked = {(trace.dataset_id, trace.point_id(i)) for trace in data.series for i in np.flatnonzero(trace.excluded)}
+        self.count.setText(f"{len(self.selection)} selected · {len(masked)} excluded on this plot (display only)")
+
+    def _clear_selection(self):
+        self.selection.clear()
+        self._draw_selection()
+
+    def mask_selected(self, exclude):
+        updates = {}
+        for rec in self.records():
+            points = {key for dataset, key in self.selection if dataset == rec.dataset_id}
+            old = rec.plot_masks
+            new = old | points if exclude else old - points
+            if old != new:
+                updates[rec.dataset_id] = old, new
+        if updates:
+            self.selection.clear()
+            self.undo.push(MaskCommand(self, updates, "Exclude plot points" if exclude else "Restore plot points"))
+
+    def _restore_all(self):
+        updates = {rec.dataset_id: (rec.plot_masks, set()) for rec in self.records() if rec.plot_masks
+                   and self.settings.members.get(rec.dataset_id) and self.settings.members[rec.dataset_id].enabled}
+        if updates and QMessageBox.question(self, "Restore plot points", "Restore all excluded points in enabled cells?",
+                                            QMessageBox.Yes | QMessageBox.Cancel) == QMessageBox.Yes:
+            self.selection.clear()
+            self.undo.push(MaskCommand(self, updates, "Restore all plot points"))
+
+    def _copy_selection(self):
+        selected = [self._point_text(trace, i) for trace in self.data().series for i in self._selected_indices(trace)]
+        if selected:
+            QApplication.clipboard().setText("\n".join(selected))
+
+    def _change_bin(self):
+        records = [rec for rec in self.records() if rec.valid_run() is not None]
+        if not records:
+            return
+        choices = [f"{i + 1}. {rec.label}" for i, rec in enumerate(records)]
+        label, ok = QInputDialog.getItem(self, "Differential capacity", "Dataset", choices, editable=False)
+        if ok:
+            rec = records[choices.index(label)]
+            width, ok = QInputDialog.getDouble(self, "Differential capacity", "Potential bin width (mV)",
+                                                rec.differential.bin_mV, 0.1, 1000.0, 3)
+            if ok and width != rec.differential.bin_mV:
+                self.differentialRequested.emit(rec.dataset_id, width)
