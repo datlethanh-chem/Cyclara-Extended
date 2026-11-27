@@ -2,14 +2,25 @@
 from PySide6.QtGui import QColor, QUndoCommand
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QWidget,
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 
 def edit_fields(parent, title, fields, values, validate):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
-    form = QFormLayout(dialog)
+    layout = QVBoxLayout(dialog)
+    body = QWidget()
+    form = QFormLayout(body)
+    if len(fields) > 10:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+        dialog.resize(min(600, parent.screen().availableGeometry().width() - 50),
+                      min(560, parent.screen().availableGeometry().height() - 70))
+    else:
+        layout.addWidget(body)
     readers = {}
     for name, label, kind in fields:
         value = values.get(name)
@@ -39,7 +50,7 @@ def edit_fields(parent, title, fields, values, validate):
                 row.addWidget(pick)
         form.addRow(label, widget)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-    form.addRow(buttons)
+    layout.addWidget(buttons)
     result = []
 
     def accept():
@@ -66,7 +77,8 @@ AXIS_FIELDS = (
     ("high", "Maximum (blank for auto)", float), ("interval", "Major tick interval", float),
     ("minor", "Minor ticks", bool), ("minor_interval", "Minor tick interval", float),
     ("direction", "Tick direction", {"in": "Inward", "out": "Outward"}),
-    ("length", "Tick length", int), ("width", "Axis thickness", float), ("precision", "Decimal places", int), ("logarithmic", "Logarithmic scale", bool),
+    ("length", "Tick length", int), ("width", "Axis thickness", float), ("precision", "Decimal places", int),
+    ("logarithmic", "Logarithmic scale", bool),
 )
 CURVE_FIELDS = (
     ("label", "Legend label", str), ("color", "Color", "color"), ("width", "Line width", float),

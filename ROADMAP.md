@@ -12,10 +12,13 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 4.6 | Scientific voltage cleaning | Stable measurement rows, synchronized plot and table, explicit application, gap-aware dQ/dE, and portable dataset masks. |
 | 5 | Advanced comparison | Replicate means, sample standard deviations and contributor counts, editable rate stages, per-cell retention references and gap-aware quantitative extraction. Reuse the Comparison, Figures and project workflows. |
 | 5.5 | Differential capacity processing | Optional time-ordered Q(V) interpolation with a custom voltage grid, short-gap limits, and reconstruction provenance. |
-| 5.6 | Origin-style Q(V) resampling | Fixed point count or voltage interval, optional limits, clickable comparison preview, and Q(V) grid export. |
-| 5.7 | Apparent stoichiometric composition | Coulometric composition profiles, compatible dual axes, dataset-specific anchors, and publication/CSV export. |
-| 5.8 | Plot workspaces | Focus controls, persistent panels, live and independent desktop plot windows, direct curve editing and Origin-ready XY clipboard. |
-| 6 | Advanced Figures and export | Curve and axis editing, style presets, multi-panel figures, peak tracking, multi-cell Origin export and batch export. |
-| 7 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |
+| 5.6 | Origin-style Q(V) resampling | Implemented in `3458584`, with duplicate-sample handling in `ff505f1`. Fixed point count or voltage interval, optional limits, clickable comparison preview, and Q(V) grid export. |
+| 5.7 | Apparent stoichiometric composition | Implemented in `5665f29`. Coulometric composition profiles, compatible dual axes, dataset-specific anchors, and publication/CSV export. |
+| 5.8 | GUI ergonomics and detachable plots | Implemented in `9254651`. Focus controls, persistent panels, linked and independent plot windows, curve editing and Origin-ready XY clipboard. |
+| 6.1 | Advanced Figures | Curve and axis editing, plot appearance transfer, project style presets, regular multi-panel layouts and matching numerical exports. |
+| 6.2 | Origin integration and batch export | Editable multi-cell Origin graphs and worksheets, templates, batch publication exports and assessment of updating linked Origin data. |
+| 7 | Advanced electrochemical analysis | Peak tracking, capacity contributions, voltage hysteresis and scientific summary tables. |
+| 8 | Research workflow automation | Analysis templates, batch processing, metadata editing and project recovery. |
+| 9 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |
 
 Native Windows verification is pending.

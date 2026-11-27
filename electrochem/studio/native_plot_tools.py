@@ -333,6 +333,9 @@ class NativePlotTools:
         menu.addAction("Rectangle zoom", lambda: plot.getViewBox().setMouseMode(pg.ViewBox.RectMode))
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
+        if source in {"profiles", "differential", "capacity", "efficiency", "average_voltage",
+                      "hysteresis", "voltage_time", "current_time"}:
+            menu.addAction("Open in Figures", lambda: self.owner.publicationRequested.emit(source))
         menu.addAction("Open in Separate Window", lambda: self.owner.detachRequested.emit(source or ""))
         menu.exec(screen.toPoint() if hasattr(screen, "toPoint") else screen)
 

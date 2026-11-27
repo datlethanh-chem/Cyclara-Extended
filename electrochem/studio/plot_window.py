@@ -51,6 +51,7 @@ class PlotWindow(QMainWindow):
         full.toggled.connect(lambda on: self.showFullScreen() if on else self.showNormal())
         toolbar.addAction(full)
         toolbar.addAction("Save as comparison…", self._save_study)
+        toolbar.addAction("Open in Figures", lambda: self.studio.open_detached_publication(self.view))
         self._pending = QTimer(self, singleShot=True, interval=20)
         self._pending.timeout.connect(self.refresh)
         self.refresh()

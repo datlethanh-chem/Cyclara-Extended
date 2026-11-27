@@ -466,6 +466,9 @@ class ExportOptions:
     profile_axes: ProfileAxes | None = None
     composition: Composition | None = None
     studio_plot_record: object = None
+    page_options: object = None
+    publication_page: object = None
+    publication_name: str | None = None
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
@@ -518,13 +521,22 @@ def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: f
     }
 
 
-def configure_figure(fig, annotation="", size_mm=None):
+def configure_figure(fig, annotation="", size_mm=None, *, page_options=None):
     if size_mm is not None:
         fig.set_size_inches(*(size / 25.4 for size in size_mm))
     if annotation:
         if fig.get_layout_engine() is None:
             fig.set_layout_engine("constrained")
         fig.suptitle(annotation, parse_math=False, wrap=True)
+    if page_options is not None:
+        if fig.get_layout_engine() is None:
+            fig.set_layout_engine("constrained")
+        settings = dict(wspace=page_options.spacing, hspace=page_options.spacing)
+        if page_options.margin_mm is not None:
+            w, h = fig.get_size_inches() * 25.4
+            x, y = min(.35, page_options.margin_mm / w), min(.35, page_options.margin_mm / h)
+            settings["rect"] = (x, y, 1 - 2*x, 1 - 2*y)
+        fig.get_layout_engine().set(**settings)
     return fig
 
 
@@ -631,9 +643,18 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
         if name in o.plots and name in builders:
             say(f"Drawing {name.replace('_', ' ')}")
             size = o.figure_size_mm if o.figure_size_plot == name else None
-            fig = configure_figure(builders[name](), o.annotation, size)
+            if name == o.publication_name and o.publication_page is not None:
+                from .studio.comparison import write_csv as write_panel_csv
+                from .studio.publication import build_page
+
+                figure = build_page(o.publication_page, o.journal)
+                for index, panel in enumerate(o.publication_page.panels, 1):
+                    write_panel_csv(out / f"{FILE_STEMS[name]}_panel_{index}.csv", panel)
+            else:
+                figure = builders[name]()
+            fig = configure_figure(figure, o.annotation, size, page_options=o.page_options)
             checks[name] = [asdict(c) for c in plotting.check_figure(fig, o.journal)]
-            figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats)
+            figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats, dpi=o.page_options.dpi if o.page_options else None)
 
     record = {
         "software": CREDIT,

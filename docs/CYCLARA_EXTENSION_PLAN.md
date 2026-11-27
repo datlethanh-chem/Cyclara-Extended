@@ -127,3 +127,9 @@ For a reproducible Windows self-test environment, use the versions in the releas
 ## Suggested Phase 2 request
 
 > Implement Phase 2 only from the `cyclara-phase1` branch. Build on the existing multi-file record list. Add stable dataset IDs, optional labels and cell colors, and preserve independent scientific answers, import mapping, cycle selection and focus. Make background jobs and undo safe when changing or closing records. Preserve the single-cell UI and calculations. Add tests for dataset switching, matching source bytes, and stale jobs. Run the suite with the v0.9.1 release dependency pins. Leave comparison and project persistence for Phases 3 and 4.
+
+### Phase 6.1 Figures
+
+Use **Publication figure…** in Comparison or **Open in Figures** from a scientific plot or detached window. In Figures, right-click the preview for curve properties, double-click near an axis, or use **Customize**. Changes affect the figure. Saved figures and style presets live in the project. Use **Save figure…** to name the current configuration, or **Compose…** to arrange saved analyses in a regular grid. A grid keeps its own selections and regenerates panels from current results.
+
+Link axes only when the displayed quantities, scales and explicit limits agree. A panel CSV contains the same scientific series as the publication plot, including visibility and exclusion metadata. The single-cell results export still includes the existing Origin folder when selected.

@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
@@ -18,6 +18,7 @@ from ..composition import Composition, ProfileAxes
 from .. import workflow
 from ..plotting import JOURNALS
 from ..readers.profile import ImportProfile
+from .publication import GridOptions, PageOptions, StylePreset
 from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
 from .plot_edit import PlotAppearance
@@ -154,6 +155,9 @@ class Appearance(Model):
     zoom: Literal["fit", "true", "x2"] = "fit"
     profile_axes: ProfileAxes | None = None
     plot_appearance: dict[str, PlotAppearance] | None = None
+    publication_styles: dict[str, PlotAppearance] = Field(default_factory=dict)
+    publication_axes: dict[str, ProfileAxes] = Field(default_factory=dict)
+    page: PageOptions = Field(default_factory=PageOptions)
 
     _journal = field_validator("journal")(Study.known_journal.__func__)
 
@@ -164,10 +168,31 @@ class Appearance(Model):
         return self
 
 
+class FigurePanel(Model):
+    panel_id: str = Field(default_factory=lambda: uuid4().hex, pattern=r"^[0-9a-f]{32}$")
+    study: Study
+    label: str = Field(default="", max_length=80)
+    native_dq_units: Literal["real", "au"] | None = None
+
+
+class FigureGrid(Model):
+    options: GridOptions = Field(default_factory=GridOptions)
+    panels: list[FigurePanel] = Field(min_length=1, max_length=9)
+
+    @model_validator(mode="after")
+    def check_slots(self):
+        if len({panel.panel_id for panel in self.panels}) != len(self.panels):
+            raise ValueError("Each panel must have a unique identifier.")
+        if len(self.panels) > self.options.rows * self.options.columns:
+            raise ValueError("Choose a grid with enough slots for the selected panels.")
+        return self
+
+
 class Figure(Model):
     dataset_id: UUID | None = None
     comparison: Study | None = None
     comparison_name: str | None = None
+    layout: FigureGrid | None = None
     cycles: list[Cycle] = Field(default_factory=list)
     appearance: Appearance = Field(default_factory=Appearance)
     annotation: str = Field(default="", max_length=1000)
@@ -176,8 +201,8 @@ class Figure(Model):
 
     @model_validator(mode="after")
     def one_source(self):
-        if (self.dataset_id is None) == (self.comparison is None):
-            raise ValueError("A figure must link to one dataset or comparison")
+        if sum(source is not None for source in (self.dataset_id, self.comparison, self.layout)) != 1:
+            raise ValueError("A figure must specify one dataset, comparison or layout.")
         if self.comparison_name and self.comparison is None:
             raise ValueError("Only a comparison figure can link to a named comparison")
         return self
@@ -185,6 +210,8 @@ class Figure(Model):
     def dataset_ids(self):
         if self.dataset_id is not None:
             return {str(self.dataset_id)}
+        if self.layout is not None:
+            return {key for panel in self.layout.panels for key in panel.study.members}
         return set(self.comparison.members)
 
 
@@ -195,6 +222,7 @@ class Manifest(Model):
     comparison: Study = Field(default_factory=Study)
     comparisons: dict[str, Study] = Field(default_factory=dict)
     figures: dict[str, Figure] = Field(default_factory=dict)
+    publication_presets: dict[str, StylePreset] = Field(default_factory=dict)
     appearance: Appearance = Field(default_factory=Appearance)
     figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
     active_dataset: UUID | None = None

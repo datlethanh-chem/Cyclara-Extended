@@ -541,6 +541,9 @@ class MainWindow(QMainWindow):
         worker.collect_on_gui_thread()
         self._build()
         self.project = ProjectUI(self)
+        self.studio.editor.presets = self.project
+        self.studio.composeRequested.connect(self.project.compose_figure_dialog)
+        self.studio.saveFigureRequested.connect(self.project.save_figure_dialog)
         self.studio.configurationChanged.connect(self.project.figure_controls_changed)
         self._actions()
         self._menus()
@@ -725,6 +728,7 @@ class MainWindow(QMainWindow):
             w = cls()
             w.focusRequested.connect(self.set_focus_cycle)
             w.detachRequested.connect(lambda kind: self.open_plot_window(kind or None))
+            w.publicationRequested.connect(self.open_native_publication)
             w.plotAppearanceChanged.connect(self.update_plot_appearance)
             if hasattr(w, "compositionRequested"):
                 w.compositionRequested.connect(lambda: self._edit_composition())
@@ -738,7 +742,6 @@ class MainWindow(QMainWindow):
         self.studio.status.connect(self._status)
         self.studio.processingRequested.connect(self._edit_differential)
         self.studio.compositionRequested.connect(lambda: self._edit_composition())
-        self.studio.profileAxesRequested.connect(self._edit_profile_axes)
         self.stack.addWidget(self.studio)
         self.comparison = ComparisonView(self.open_records, self.undo, lambda: self.rec)
         self.comparison.publicationRequested.connect(self._comparison_figure)
@@ -1684,6 +1687,11 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self.comparison.refresh(self.stack.currentWidget() is self.comparison or self.studio.comparison is not None)
         self._refresh_plot_windows()
+        if (self.studio.comparison is not None and not self.studio.follow_comparison
+                and self.project.active_figure is None):
+            from .comparison import collect
+            settings = self.studio.comparison_settings
+            self.studio.show_comparison(collect(self.records, settings), settings, follow=False)
         self.project.refresh_figure()
         self.project.changed()
 
@@ -1745,7 +1753,7 @@ class MainWindow(QMainWindow):
             for view in self.views:
                 if view.rec is self.rec:
                     view.plot_tools.refresh()
-            if self.studio.isVisible() and self.studio.comparison is None:
+            if self.studio.isVisible() and self.studio.comparison is None and self.studio.grid_page is None:
                 self.studio.show_record(self.rec)
         self.project.changed()
         self._refresh_plot_windows()
@@ -1863,7 +1871,7 @@ class MainWindow(QMainWindow):
         self._feed_strip(rec)
         for v in self.views:
             v.show_record(rec, sel, rec.focus_cycle)
-        if self.studio.comparison is None:
+        if self.studio.comparison is None and self.studio.grid_page is None:
             self.studio.show_record(rec)
         self.results.show_record(rec)
         self.inspector.show_record(rec, rec.focus_cycle)
@@ -1949,7 +1957,9 @@ class MainWindow(QMainWindow):
         from PySide6.QtGui import QFontMetrics
         self.pill.setMinimumWidth(QFontMetrics(f).horizontalAdvance(self.pill.text()) + 34)
         comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
-        if comparing:
+        if self.stack.currentWidget() is self.studio:
+            self.btn_export.setEnabled(self.studio.export_btn.isEnabled())
+        elif comparing:
             self.btn_export.setEnabled(self.comparison.has_series)
         else:
             self.btn_export.setEnabled(bool(rec and rec.run))
@@ -2077,7 +2087,7 @@ class MainWindow(QMainWindow):
         if rec.run:
             rec.run.selected = sel
         self.inspector.show_record(rec, rec.focus_cycle)
-        if self.stack.currentWidget() is self.studio and self.studio.comparison is None:
+        if self.stack.currentWidget() is self.studio and self.studio.comparison is None and self.studio.grid_page is None:
             self.studio.show_record(rec)
 
     # ---------------------------------------------------------------- views
@@ -2132,23 +2142,52 @@ class MainWindow(QMainWindow):
             if settings is not None:
                 self.set_differential_settings(self.rec.dataset_id, settings)
 
+    def open_native_publication(self, kind):
+        from .native_publication import GROUPS
+        figure = next((name for name, kinds in GROUPS.items() if kind in kinds), None)
+        if figure is not None and self.rec is not None:
+            self.project.leave_figure()
+            self.studio.show_record(self.rec)
+            prefix = f"{figure}:"
+            self.studio.publication_styles = {k: v for k, v in self.studio.publication_styles.items() if not k.startswith(prefix)}
+            self.studio.publication_axes = {k: v for k, v in self.studio.publication_axes.items() if not k.startswith(prefix)}
+            self.studio.cycle_override = None
+            self.studio.profile_snapshot = None
+            self.studio.plot_style_snapshot = None
+            self.studio.picked = figure
+            self.show_view(self.stack.indexOf(self.studio))
+
     def _comparison_figure(self):
         data = self.comparison.data()
         if data.series:
+            self.project.leave_figure()
+            self.studio.publication_styles.pop("comparison:0", None)
+            self.studio.publication_axes.pop("comparison:0", None)
             self.studio.show_comparison(data, self.comparison.settings)
             self.show_view(len(VIEWS), comparison_figure=True)
+
+    def open_detached_publication(self, view):
+        from .comparison import ComparisonSettings
+        settings = ComparisonSettings.from_dict(view.settings.to_dict())
+        data = view.data()
+        if data.series:
+            self.project.leave_figure()
+            self.studio.publication_styles.pop("comparison:0", None)
+            self.studio.publication_axes.pop("comparison:0", None)
+            self.studio.show_comparison(data, settings, follow=False)
+            self.show_view(self.stack.indexOf(self.studio), comparison_figure=True)
 
     def _comparison_updated(self, data):
         self._refresh_plot_windows()
         if self.project.active_figure is not None:
             self.project.refresh_figure()
-        elif self.studio.comparison is not None:
+        elif self.studio.comparison is not None and self.studio.follow_comparison:
             self.studio.show_comparison(data, self.comparison.settings)
         self._update_chrome()
         self.project.changed()
 
     def _comparison_appearance(self, journal, formats):
-        if self.project.active_figure is None:
+        if self.project.active_figure is None and self.studio.follow_comparison:
             self.comparison.settings.journal = journal
             self.comparison.settings.formats = formats or ("pdf",)
         self.project.changed()
@@ -2167,6 +2206,9 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- export
     def export(self, opts=None):
+        page = self.studio.publication_page() if self.stack.currentWidget() is self.studio else None
+        if page is not None and (self.studio.grid_page is not None or self.studio.comparison is not None):
+            return self._export_publication_page(page, opts or self.studio.options())
         if self.stack.currentWidget() is self.comparison or self.studio.comparison is not None:
             return self._export_comparison(opts)
         rec = self.rec
@@ -2176,7 +2218,8 @@ class MainWindow(QMainWindow):
             self._status("The analysis is catching up with your last answer; export again in a moment")
             return
         opts = opts or self.studio.options()
-        opts = replace(opts, plots=set(opts.plots))
+        opts = replace(opts, plots=set(opts.plots), publication_page=page,
+                       publication_name=self.studio.current if page is not None else None)
         open_q = open_questions(rec.answers, rec.loaded, rec.run)
         if open_q:
             names = "; ".join(q.title for q in open_q)
@@ -2201,18 +2244,36 @@ class MainWindow(QMainWindow):
         worker.start(worker.Job(token, self._export_job, run, out, opts, progress=True),
                      done=self._exported, failed=self._export_failed, progress=self._export_progress)
 
+    def _export_publication_page(self, page, opts):
+        from .publication import PageOptions, export_page
+
+        parent = QFileDialog.getExistingDirectory(self, "Choose where the figure export goes",
+                                                  self.settings.value("export_dir", ""))
+        if not parent:
+            return
+        self.settings.setValue("export_dir", parent)
+        out = self._claim_folder(Path(parent), "publication")
+        if out is None:
+            return
+        self._exports += 1
+        self._busy(True, "Exporting publication figure…")
+        worker.start(worker.Job(out, export_page, page, out, opts.journal, opts.formats, opts.annotation,
+                                opts.figure_size_mm, opts.page_options or PageOptions()),
+                     done=self._comparison_exported, failed=self._comparison_export_failed)
+
     def _export_progress(self, token, message):
         if self.rec is not None and self.rec.dataset_id == token[0]:
             self._status(message)
 
     def _export_comparison(self, opts):
-        data = self.studio.comparison if self.project.active_figure is not None else self.comparison.data()
+        in_figures = self.stack.currentWidget() is self.studio
+        data = self.studio.comparison if in_figures and self.studio.comparison is not None else self.comparison.data()
         if data is None:
             return
         if not data.series:
             return
         settings = self.comparison.settings
-        if self.project.active_figure is not None:
+        if in_figures or self.project.active_figure is not None:
             opts = opts or self.studio.options()
         journal, formats = (opts.journal, opts.formats) if opts else (settings.journal, settings.formats)
         parent = QFileDialog.getExistingDirectory(self, "Choose where the comparison folder goes",
@@ -2226,50 +2287,34 @@ class MainWindow(QMainWindow):
         self._exports += 1
         self._busy(True, "Exporting comparison…")
         worker.start(worker.Job(out, self._comparison_export_job, data, out, journal, formats, self.studio.annotation,
-                                self.studio.size_override),
+                                self.studio.size_override, opts.page_options if opts else None),
                      done=self._comparison_exported, failed=self._comparison_export_failed)
 
     @staticmethod
-    def _comparison_export_job(data, out, journal, formats, annotation="", size_mm=None):
-        from .comparison import build_figure, write_csv
+    def _comparison_export_job(data, out, journal, formats, annotation="", size_mm=None, page_options=None):
+        from .comparison import build_figure, write_tables
         from .figures import RENDER_LOCK
-        from .quantitative import write_rows
         from .. import plotting
 
-        write_csv(out / "comparison.csv", data)
-        if any(trace.sd is not None for trace in data.series):
-            write_csv(out / "comparison_replicates.csv", data, original=True)
-        write_rows(out / "comparison_rate_stages.csv", data.stage_summary)
-        write_rows(out / "comparison_measurements.csv", data.extraction)
-        if any(trace.excluded.any() for trace in data.series):
-            write_csv(out / "comparison_original.csv", data, original=True)
-        metadata = {"appearance": data.appearance.model_dump(mode="json"),
-                    "profile_axes": data.profile_axes.model_dump(mode="json"),
-                    "rate_stages": [dict(stage.model_dump(mode="json"), display_label=label)
-                                    for stage, label in data.stages],
-                    "measurement": data.extraction_marker,
-                    "scientific_voltage_exclusions": data.scientific_voltage_exclusions, "plot_only_exclusions": {
-            trace.key: [trace.point_id(i) for i, excluded in enumerate(trace.excluded) if excluded]
-            for trace in data.series if trace.excluded.any()}}
-        (out / "comparison_plot_settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        write_tables(out, data, "comparison")
         with RENDER_LOCK:
-            fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm)
+            fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm, page_options=page_options)
             checks = plotting.check_figure(fig, journal)
-            plotting.save(fig, out / "comparison", formats)
+            plotting.save(fig, out / "comparison", formats, dpi=page_options.dpi if page_options else None)
         notes = [*data.warnings, "", *(f"{check.status}: {check.name}. {check.detail}" for check in checks)]
         (out / "comparison_notes.txt").write_text("\n".join(notes) + "\n", encoding="utf-8")
 
     def _comparison_exported(self, out, _result):
         self._exports -= 1
         self._sync_busy()
-        self.toast.show_message(f"Exported comparison to {out}.",
+        self.toast.show_message(f"Exported to {out}.",
                                 [("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(out))))])
 
     def _comparison_export_failed(self, out, message, traceback):
         self._exports -= 1
         self._sync_busy()
         self._log_error(traceback)
-        self.toast.show_message(f"Comparison export failed: {message}")
+        self.toast.show_message(f"Export failed: {message}")
 
     def _claim_folder(self, parent: Path, stem: str):
         """Create the results folder now, on this thread, under a name nothing else has: a folder or a
@@ -2387,7 +2432,7 @@ class MainWindow(QMainWindow):
         if label is not None:
             rec.display_label = label.strip()
         self._refresh_files()
-        if rec is self.rec and self.stack.currentWidget() is not self.comparison and self.studio.comparison is None:
+        if rec is self.rec and self.stack.currentWidget() is not self.comparison and self.studio.comparison is None and self.studio.grid_page is None:
             self.title.setText(rec.label)
 
     def _rename_dataset(self, rec):

@@ -143,6 +143,7 @@ class View(QWidget):
     """A view with a note line above and a readout line below its plots."""
     focusRequested = Signal(int)
     detachRequested = Signal(str)
+    publicationRequested = Signal(str)
     plotAppearanceChanged = Signal()
     title = ""
 

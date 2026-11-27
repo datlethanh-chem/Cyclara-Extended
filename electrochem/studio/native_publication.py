@@ -12,12 +12,66 @@ def comparison_appearance(appearance, kind):
     if kind != "differential":
         return appearance.model_copy(deep=True)
     annotations = [
-        annotation.model_copy(update={"kind": {"vertical": "horizontal", "horizontal": "vertical"}.get(
-            annotation.kind, annotation.kind), "x": annotation.y if annotation.kind == "text" else annotation.x,
-            "y": annotation.x if annotation.kind == "text" else annotation.y})
-        for annotation in appearance.annotations if annotation.kind != "x-range"
+        note.model_copy(update={"kind": {"vertical": "horizontal", "horizontal": "vertical"}.get(note.kind, note.kind),
+                                "x": note.y, "y": note.x})
+        for note in appearance.annotations if note.kind != "x-range"
     ]
     return appearance.model_copy(update={"x": appearance.y, "y": appearance.x, "annotations": annotations}, deep=True)
+
+
+GROUPS = {
+    "potential_capacity": ("profiles",),
+    "dqde": ("differential",),
+    "capacity_efficiency": ("capacity", "efficiency"),
+    "average_voltage": ("average_voltage", "hysteresis"),
+    "overview_time": ("voltage_time", "current_time"),
+    "summary": ("profiles", "capacity", "differential", "average_voltage"),
+}
+
+
+def native_differential(data, units):
+    import numpy as np
+
+    magnitude = max((float(np.nanmax(np.abs(trace.y))) for trace in data.series), default=1.) or 1.
+    divisor = magnitude if units == "au" else 1.
+    series = tuple(replace(trace, x=trace.y / divisor, y=trace.x) for trace in data.series)
+    return replace(data, series=series, x_quantity=data.y_quantity, y_quantity=data.x_quantity,
+                   x_unit="a.u." if units == "au" else data.y_unit, y_unit=data.x_unit,
+                   appearance=comparison_appearance(data.appearance, "differential"))
+
+
+def single_settings(rec, cycles, kind, axes):
+    run = rec.valid_run()
+    settings = ComparisonSettings({rec.dataset_id: Member(cycles=compress(cycles) or "1")},
+                                  plot=kind, normalization=capacity_basis(run.settings) if run else "absolute",
+                                  profile_axes=axes if kind == "profiles" else ProfileAxes())
+    app = rec.plot_appearance.get(settings.appearance_key)
+    if app is not None:
+        settings.appearance[settings.appearance_key] = comparison_appearance(app, kind)
+    return settings
+
+
+def single_panels(run, options, name):
+    from .publication import GridOptions, Page
+
+    rec = options.studio_plot_record
+    borrowed = replace(rec, run=run)
+    panels = []
+    for kind in GROUPS[name]:
+        settings = single_settings(borrowed, run.selected, kind, options.profile_axes or ProfileAxes())
+        data = collect([borrowed], settings)
+        if kind == "differential":
+            initial = rec.plot_appearance.get("differential")
+            data = native_differential(data, options.dqde_units)
+            if initial is not None:
+                data = replace(data, appearance=initial)
+        if kind == "efficiency" and options.ce_range == "full":
+            app = data.appearance
+            if app.y.low is None:
+                data = replace(data, appearance=app.model_copy(update={"y": app.y.model_copy(update={"low": 0., "high": 100.})}))
+        panels.append(data)
+    return Page(tuple(panels), grid=GridOptions(rows=2, columns=2) if name == "summary" else None,
+                dual_ce=name == "capacity_efficiency")
 
 
 def figure_builders(run, options, native):

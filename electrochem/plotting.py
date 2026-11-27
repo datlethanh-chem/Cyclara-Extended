@@ -360,7 +360,7 @@ def finalize(fig, letters: dict | None = None):
     return fig
 
 
-def save(fig, stem, formats=("pdf", "svg", "png")) -> list[Path]:
+def save(fig, stem, formats=("pdf", "svg", "png"), *, dpi=None) -> list[Path]:
     """Save at the figure's exact size (no tight bounding box)."""
     from . import CREDIT, __author__
     stem = Path(stem)
@@ -373,7 +373,7 @@ def save(fig, stem, formats=("pdf", "svg", "png")) -> list[Path]:
         meta = {"Creator": CREDIT}
         if f == "pdf":
             meta["Author"] = __author__
-        fig.savefig(p, format=f, metadata=meta)
+        fig.savefig(p, format=f, metadata=meta, **({"dpi": dpi} if f == "png" and dpi is not None else {}))
         out.append(p)
     plt.close(fig)
     return out

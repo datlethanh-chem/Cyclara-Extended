@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import hashlib
 from dataclasses import asdict, dataclass, field, replace
 from math import isfinite
@@ -587,7 +588,29 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.transform.anchor_cycle if trace.transform else ""))
 
 
-def build_figure(data: ComparisonData, journal, *, ax=None):
+def write_tables(out, data, stem):
+    """Export plotted points and the scientific provenance used by the comparison."""
+    from .quantitative import write_rows
+
+    write_csv(out / f"{stem}.csv", data)
+    if any(trace.sd is not None for trace in data.series):
+        write_csv(out / f"{stem}_replicates.csv", data, original=True)
+    write_rows(out / f"{stem}_rate_stages.csv", data.stage_summary)
+    write_rows(out / f"{stem}_measurements.csv", data.extraction)
+    if any(trace.excluded.any() for trace in data.series):
+        write_csv(out / f"{stem}_original.csv", data, original=True)
+    metadata = {"appearance": data.appearance.model_dump(mode="json"),
+                "profile_axes": data.profile_axes.model_dump(mode="json"),
+                "rate_stages": [dict(stage.model_dump(mode="json"), display_label=label)
+                                for stage, label in data.stages],
+                "measurement": data.extraction_marker,
+                "scientific_voltage_exclusions": data.scientific_voltage_exclusions, "plot_only_exclusions": {
+        trace.key: [trace.point_id(i) for i, excluded in enumerate(trace.excluded) if excluded]
+        for trace in data.series if trace.excluded.any()}}
+    (out / f"{stem}_plot_settings.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+
+def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     """Use Cyclara's publication style and the same numeric arrays as PyQtGraph and CSV."""
     from matplotlib import pyplot as plt
     from matplotlib.ticker import MaxNLocator
@@ -610,7 +633,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None):
         ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                 markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
-                markevery=options.every, alpha=options.opacity, label=labels.get(trace.key))
+                markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)
         if trace.reconstructed is not None:
             idx = trace.reconstructed & np.isfinite(trace.plotted_y)
             if idx.any():
@@ -649,6 +672,11 @@ def build_figure(data: ComparisonData, journal, *, ax=None):
                                    else AutoMinorLocator())
         if settings.precision is not None and not settings.logarithmic:
             axis.set_major_formatter(FormatStrFormatter(f"%.{settings.precision}f"))
+        if settings.scientific and not settings.logarithmic:
+            from matplotlib.ticker import ScalarFormatter
+            formatter = ScalarFormatter(useMathText=True)
+            formatter.set_powerlimits((0, 0))
+            axis.set_major_formatter(formatter)
     if appearance.grid is not None:
         ax.grid(appearance.grid)
     if appearance.background:
@@ -691,14 +719,14 @@ def build_figure(data: ComparisonData, journal, *, ax=None):
             ax.plot([], [], linestyle="none", marker="o", markeredgecolor="black",
                     markerfacecolor=fill, label=label)
     if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
-        legend = (ax.legend(loc="best" if data.secondary else "lower left",
-                            bbox_to_anchor=None if data.secondary else (0, 1.01), ncols=min(3, len(data.series)))
+        legend = (ax.legend(loc="best" if panel or data.secondary else "lower left",
+                            bbox_to_anchor=None if panel or data.secondary else (0, 1.01), ncols=min(3, len(data.series)))
                   if appearance.legend == "default" else ax.legend(loc=appearance.legend))
         for label in legend.get_texts():
             label.set_parse_math(False)
     if appearance.font or appearance.font_size:
         from matplotlib.text import Text
-        for label in fig.findobj(Text):
+        for label in ax.findobj(Text):
             if appearance.font:
                 label.set_fontfamily(appearance.font)
             if appearance.font_size:
@@ -706,6 +734,13 @@ def build_figure(data: ComparisonData, journal, *, ax=None):
     if ax.get_legend() is not None and appearance.legend_font_size is not None:
         for label in ax.get_legend().get_texts():
             label.set_fontsize(appearance.legend_font_size)
+    for axis, style in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
+        if style.font or style.font_size is not None:
+            for label in (axis.label, axis.get_offset_text(), *axis.get_ticklabels(which="both")):
+                if style.font:
+                    label.set_fontfamily(style.font)
+                if style.font_size is not None:
+                    label.set_fontsize(style.font_size)
     if data.profile_axes.mode != "capacity":
         plotting.composition_axes(ax, data.profile_axes, data.secondary, data.appearance.x.label or data.xlabel)
     return fig

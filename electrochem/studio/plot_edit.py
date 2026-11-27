@@ -28,6 +28,9 @@ class AxisOptions(Options):
     width: float = Field(default=1.0, gt=0, le=5)
     precision: int | None = Field(default=None, ge=0, le=12)
     logarithmic: bool = False
+    scientific: bool = False
+    font: str = ""
+    font_size: int | None = Field(default=None, ge=6, le=36)
 
     @model_validator(mode="after")
     def limits(self):

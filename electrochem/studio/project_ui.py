@@ -23,6 +23,7 @@ class ProjectUI:
         self.saved_key = None
         self.comparisons = {}
         self.figures = {}
+        self.publication_presets = {}
         self.notes = ""
         self.active_comparison = None
         self.active_figure = None
@@ -45,6 +46,7 @@ class ProjectUI:
         self.named_menu(comparisons, self.comparisons_for_menu, self.open_comparison, "comparison")
         figures = project_menu.addMenu("Figures")
         figures.addAction("Save current figure…", self.save_figure_dialog)
+        figures.addAction("Compose multi-panel figure…", self.compose_figure_dialog)
         self.named_menu(figures, self.figures_for_menu, self.open_figure, "figure")
         project_menu.addAction("Project notes…", self.edit_notes)
 
@@ -110,7 +112,7 @@ class ProjectUI:
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
               rec.composition, rec.profile_axes, dict(rec.plot_appearance)) for rec in self.win.records],
-            self._live_study(), self.comparisons.copy(), self.figures.copy(), self.notes,
+            self._live_study(), self.comparisons.copy(), self.figures.copy(), self.publication_presets.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
             self.win.rec.dataset_id if self.win.rec else None, self._workspace(),
             self.active_comparison, self.active_figure, self.win.studio.comparison is not None,
@@ -124,12 +126,15 @@ class ProjectUI:
         if self.active_figure is not None and not self.opening_figure:
             figure = self.figures[self.active_figure]
             appearance = self.win.studio.project_appearance(single=False)
-            changes = {"appearance": appearance}
+            changes = {"appearance": appearance, "size_mm": self.win.studio.size_override}
             if figure.dataset_id is not None and appearance.picked != figure.appearance.picked:
                 self.win.studio.size_override = None
                 changes["size_mm"] = None
+            if figure.dataset_id is not None and self.win.studio.cycle_override is not None:
+                changes["cycles"] = list(self.win.studio.cycle_override)
             if figure.comparison is not None:
-                changes["comparison"] = figure.comparison.model_copy(
+                study = project.Study.model_validate(self.win.studio.comparison_settings.to_dict())
+                changes["comparison"] = study.model_copy(
                     update={"journal": appearance.journal, "formats": appearance.formats})
             self.figures[self.active_figure] = figure.model_copy(update=changes)
         self.changed()
@@ -186,10 +191,11 @@ class ProjectUI:
             ))
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None
         return project.Manifest(datasets=datasets, comparison=self._live_study(), comparisons=self.comparisons,
-                                figures=self.figures, appearance=self._single_appearance(), figure_ticks=self._saved_ticks(),
+                                figures=self.figures, publication_presets=self.publication_presets,
+                                appearance=self._single_appearance(), figure_ticks=self._saved_ticks(),
                                 active_dataset=active, active_workspace=self._workspace(), notes=self.notes,
                                 active_comparison=self.active_comparison, active_figure=self.active_figure,
-                                comparison_publication=self.win.studio.comparison is not None), files
+                                comparison_publication=self.win.studio.comparison is not None and self.win.studio.follow_comparison), files
 
     def save(self, path=None, *, save_as=False):
         if path is None:
@@ -266,15 +272,16 @@ class ProjectUI:
         win.close_all_records(force=True)
         self.path, self.stamp, self.staging, self.enabled = path, stamp, staging, enabled
         self.comparisons, self.figures = manifest.comparisons, manifest.figures
+        self.publication_presets = manifest.publication_presets
         self.notes, self.active_comparison = manifest.notes, manifest.active_comparison
         win.records[:] = records
         win._next_color = len(records)
         win.rec = win.record_by_id(str(manifest.active_dataset)) if manifest.active_dataset else next(iter(records), None)
         win.comparison.set_settings(manifest.comparison.settings())
         win.studio.ticks = manifest.figure_ticks
-        win.studio.set_project_appearance(manifest.appearance)
         win._refresh_files()
         win._show_record()
+        win.studio.set_project_appearance(manifest.appearance)
         if manifest.active_figure is not None:
             self.open_figure(manifest.active_figure)
         else:
@@ -284,6 +291,7 @@ class ProjectUI:
                     break
             if manifest.comparison_publication and win.rec is not None:
                 win._comparison_figure()
+                win.studio.set_project_appearance(manifest.appearance)
         self.saved_key = self._key()
         self.update_modified()
         if previous:
@@ -341,12 +349,17 @@ class ProjectUI:
 
     def save_figure(self, name, annotation=""):
         win = self.win
-        if win.studio.comparison is not None:
-            active = self.figures.get(self.active_figure)
-            study = active.comparison if active else self._live_study()
+        active = self.figures.get(self.active_figure)
+        if win.studio.grid_page is not None and active is not None and active.layout is not None:
+            figure = active.model_copy(update={"appearance": win.studio.project_appearance(single=False),
+                                               "annotation": annotation, "size_mm": win.studio.saved_size(),
+                                               "scientific_inputs": {}})
+        elif win.studio.comparison is not None:
+            study = project.Study.model_validate(win.studio.comparison_settings.to_dict())
             controls = win.studio.project_appearance(single=False)
             study = study.model_copy(update={"journal": controls.journal, "formats": controls.formats})
-            figure = project.Figure(comparison=study, comparison_name=active.comparison_name if active else self.active_comparison,
+            figure = project.Figure(comparison=study, comparison_name=(active.comparison_name if active else
+                                                                       self.active_comparison if win.studio.follow_comparison else None),
                                     appearance=controls, annotation=annotation, size_mm=win.studio.saved_size())
         elif win.rec is not None and win.rec.valid_run() is not None:
             figure = project.Figure(dataset_id=UUID(win.rec.dataset_id), cycles=win.studio.selected_cycles(win.rec),
@@ -363,6 +376,165 @@ class ProjectUI:
         self.open_figure(name)
         self.win._update_chrome()
 
+    def edit_figure_cycles(self, index):
+        from .comparison import TIME_PLOTS, ComparisonSettings
+        from .strip import compress
+
+        win, studio = self.win, self.win.studio
+        figure = self.figures.get(self.active_figure)
+        panel = figure.layout.panels[index] if figure is not None and figure.layout is not None else None
+        settings = panel.study.settings() if panel else studio.comparison_settings
+        if settings is None:
+            rec = studio.rec
+            if rec is None or studio.current not in {"summary", "potential_capacity", "dqde", "dqde_map", "dqde_surface"}:
+                studio.status.emit("Choose a figure with cycle-resolved curves.")
+                return
+            initial = compress(studio.selected_cycles(rec))
+        else:
+            if settings.plot in TIME_PLOTS:
+                studio.status.emit("Time plots use the complete recording.")
+                return
+            members = [rec for rec in win.records if rec.dataset_id in settings.members
+                       and settings.members[rec.dataset_id].enabled]
+            if not members:
+                return
+            if len(members) == 1:
+                rec = members[0]
+            else:
+                labels = [f"{i}. {item.label}" for i, item in enumerate(members, 1)]
+                label, ok = QInputDialog.getItem(win, "Figure dataset", "Dataset", labels, editable=False)
+                if not ok:
+                    return
+                rec = members[labels.index(label)]
+            initial = settings.members[rec.dataset_id].cycles
+        text, ok = QInputDialog.getText(win, "Figure cycles", f"Cycles for {rec.label}", text=initial)
+        if not ok:
+            return
+        missing = []
+        cycles = project.workflow.parse_cycles(text, rec.available_cycles(), missing, report_ranges=True)
+        if missing or not cycles:
+            self._fail("Check the figure cycles", "Missing or invalid selections: " + ", ".join(missing or [text]))
+            return
+        if settings is None:
+            studio.cycle_override = tuple(cycles)
+        else:
+            settings = ComparisonSettings.from_dict(settings.to_dict())
+            settings.members[rec.dataset_id].cycles = text
+            settings.complete_history = False
+            if panel is not None:
+                panels = list(figure.layout.panels)
+                panels[index] = panel.model_copy(update={"study": project.Study.model_validate(settings.to_dict())})
+                self.figures[self.active_figure] = figure.model_copy(
+                    update={"layout": figure.layout.model_copy(update={"panels": panels})})
+                self._figure_key = None
+                self.refresh_figure()
+            else:
+                studio.show_comparison(collect(win.records, settings), settings, follow=False)
+        studio.publication_changed()
+        win._update_chrome()
+
+    def _figure_panels(self, fig):
+        """Yield panel settings and original plot styles for saved figure operations."""
+        from .native_publication import GROUPS, comparison_appearance, single_settings
+
+        if fig.layout is not None:
+            sources = [(f"layout:{panel.panel_id}", panel.study.settings(), panel.native_dq_units)
+                       for panel in fig.layout.panels]
+        elif fig.comparison is not None:
+            sources = [("comparison:0", fig.comparison.settings(), None)]
+        else:
+            from dataclasses import replace
+
+            rec = self.win.record_by_id(str(fig.dataset_id))
+            if rec is None or rec.valid_run() is None:
+                return
+            if fig.appearance.plot_appearance is not None:
+                rec = replace(rec, plot_appearance=fig.appearance.plot_appearance)
+            chosen = fig.appearance.picked or "potential_capacity"
+            axes = fig.appearance.profile_axes or rec.profile_axes
+            sources = [(f"{chosen}:{index}", single_settings(rec, fig.cycles, kind, axes),
+                        fig.appearance.dqde_units if kind == "differential" else None)
+                       for index, kind in enumerate(GROUPS.get(chosen, ()))]
+        for key, settings, dq_units in sources:
+            settings.profile_axes = fig.appearance.publication_axes.get(key, settings.profile_axes)
+            override = fig.appearance.publication_styles.get(key)
+            if override is not None:
+                settings.appearance[settings.appearance_key] = (
+                    comparison_appearance(override, "differential") if dq_units else override)
+            yield key, settings, dq_units
+
+    def figure_sources(self):
+        from .comparison import PLOTS
+
+        sources = {f"Comparison · {name}": project.FigurePanel(study=study)
+                   for name, study in self.comparisons.items()}
+        for name, fig in self.figures.items():
+            if fig.layout is not None:
+                continue
+            for _, settings, dq_units in self._figure_panels(fig):
+                label = f"Figure · {name}"
+                if fig.dataset_id is not None:
+                    label += f" · {PLOTS[settings.plot]}"
+                sources[label] = project.FigurePanel(study=project.Study.model_validate(settings.to_dict()),
+                                                     native_dq_units=dq_units)
+        return sources
+
+    def apply_publication_preset(self, preset):
+        from .native_publication import native_differential
+
+        count = 0
+        for name, fig in self.figures.items():
+            updates = {}
+            for key, settings, dq_units in self._figure_panels(fig):
+                if settings.plot == preset.plot:
+                    data = collect(self.win.records, settings)
+                    if dq_units:
+                        data = native_differential(data, dq_units)
+                    if data.series:
+                        updates[key] = preset.for_plot(data)
+            if not updates:
+                continue
+            styles = fig.appearance.publication_styles | updates
+            appearance = fig.appearance.model_copy(update={"publication_styles": styles})
+            self.figures[name] = fig.model_copy(update={"appearance": appearance})
+            if name == self.active_figure:
+                self.win.studio.publication_styles = styles.copy()
+                self.win.studio.publication_changed()
+            count += 1
+        self.changed()
+        return count
+
+    def compose_figure_dialog(self):
+        from .figure_grid_dialog import edit_grid
+
+        existing = self.figures.get(self.active_figure)
+        editing = existing is not None and existing.layout is not None
+        sources = self.figure_sources()
+        if not sources and not editing:
+            self._fail("No saved analyses", "Save a comparison or a figure first, then choose its panels.")
+            return
+        layout = edit_grid(self.win, sources, existing.layout if editing else None)
+        if layout is None:
+            return
+        name = self.active_figure if editing else self._name("Name the multi-panel figure", self.figures)
+        if name:
+            if editing:
+                styles = existing.appearance.publication_styles
+                keys = {f"layout:{panel.panel_id}" for panel in layout.panels}
+                appearance = existing.appearance.model_copy(update={
+                    "publication_styles": {k: v for k, v in styles.items() if k in keys},
+                    "publication_axes": {k: v for k, v in existing.appearance.publication_axes.items() if k in keys},
+                })
+                figure = existing.model_copy(update={"layout": layout, "appearance": appearance, "scientific_inputs": {}})
+            else:
+                appearance = self.win.studio.project_appearance(single=False).model_copy(
+                    update={"picked": None, "publication_styles": {}, "publication_axes": {}, "plot_appearance": None})
+                figure = project.Figure(layout=layout, appearance=appearance)
+            figure.scientific_inputs.update(self._signatures(figure))
+            self.figures[name] = figure
+            self.enabled = True
+            self.open_figure(name)
+
     def _signatures(self, figure):
         return {key: project.signature(rec) for key in figure.dataset_ids()
                 if (rec := self.win.record_by_id(key)) is not None}
@@ -377,16 +549,17 @@ class ProjectUI:
         self.opening_figure = True
         try:
             win.studio.annotation = figure.annotation
-            win.studio.size_override = figure.size_mm
-            win.studio.cycle_override = tuple(figure.cycles) if figure.dataset_id else None
             if figure.dataset_id:
                 rec = win.record_by_id(str(figure.dataset_id))
                 win._refresh_files(select=rec)
+                win.studio.size_override = figure.size_mm
+                win.studio.cycle_override = tuple(figure.cycles)
                 win.studio.ticks[rec.dataset_id] = {key: key in figure.appearance.plots for key in project.workflow.FIGURE_NAMES}
                 win.studio.set_project_appearance(figure.appearance)
             else:
                 self.refresh_figure()
-            win.show_view(win.stack.indexOf(win.studio), comparison_figure=figure.comparison is not None)
+                win.studio.size_override = figure.size_mm
+            win.show_view(win.stack.indexOf(win.studio), comparison_figure=figure.comparison is not None or figure.layout is not None)
             win.studio.set_project_appearance(figure.appearance)
             self.refresh_figure()
         finally:
@@ -402,7 +575,9 @@ class ProjectUI:
             studio.cycle_override = None
             studio.size_override = None
             studio.figure_notice("")
-            if studio.comparison is not None:
+            was_grid = studio.grid_page is not None
+            studio.clear_grid()
+            if studio.comparison is not None or was_grid:
                 studio.show_record(self.win.rec)
             if self.base_appearance is not None:
                 studio.set_project_appearance(self.base_appearance)
@@ -427,7 +602,18 @@ class ProjectUI:
         if figure.comparison is not None and key != old:
             self._figure_key = key
             settings = figure.comparison.settings()
-            win.studio.show_comparison(collect(win.records, settings), settings)
+            win.studio.show_comparison(collect(win.records, settings), settings, follow=False)
+        elif figure.layout is not None and key != old:
+            from .native_publication import native_differential
+            from .publication import Page
+
+            self._figure_key = key
+            panels = []
+            for panel in figure.layout.panels:
+                data = collect(win.records, panel.study.settings())
+                panels.append(native_differential(data, panel.native_dq_units) if panel.native_dq_units else data)
+            win.studio.show_grid(Page(tuple(panels), tuple(p.label for p in figure.layout.panels),
+                                      figure.layout.options, panel_ids=tuple(p.panel_id for p in figure.layout.panels)))
         changed = signatures != figure.scientific_inputs
         win.studio.figure_notice("Scientific inputs changed. Preview regenerates from current results. Save the figure again to acknowledge the change."
                                  if changed else "")
