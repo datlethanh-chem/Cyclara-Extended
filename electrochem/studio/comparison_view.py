@@ -1,6 +1,8 @@
 """The interactive comparison tab."""
 
+import csv
 from html import escape
+from pathlib import Path
 from math import isfinite
 
 import numpy as np
@@ -9,12 +11,13 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QDialog, QDialogButtonBox, QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 import pyqtgraph as pg
 
 from . import theme
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
+from .quantitative import RateStage, validate_stages, write_rows
 from .strip import compress
 from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, curve_presentation, legend_series, safe_spacing
 from .plot_controls import ANNOTATION_FIELDS, AXIS_FIELDS, CURVE_FIELDS, GENERAL_FIELDS, MaskCommand, edit_fields
@@ -119,6 +122,27 @@ class ComparisonView(QWidget):
         self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
         tools.setMenu(menu)
         shortcut.addWidget(tools)
+        analysis = QToolButton()
+        analysis.setText("Analysis")
+        analysis.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(analysis)
+        self.group_means = menu.addAction("Show replicate mean and SD")
+        self.group_means.setCheckable(True)
+        self.group_means.toggled.connect(self._set_group_means)
+        for title, action in (
+            ("Assign cell to replicate group…", self._edit_group),
+            ("Cell retention reference…", self._edit_reference),
+            ("Common retention reference…", self._common_reference),
+            ("Rate stages…", self._edit_stages),
+            ("Rate-stage summary…", lambda: self._results("Rate-stage summary", self.data().stage_summary)),
+            ("Measure voltage or capacity…", self._edit_measurement),
+            ("Measurement results…", lambda: self._results("Measurement results", self.data().extraction)),
+            ("Clear measurement", lambda: self._set_measurement(None)),
+            ("Export individual and group values…", lambda: self._export_csv(original=True)),
+        ):
+            menu.addAction(title, action)
+        analysis.setMenu(menu)
+        shortcut.addWidget(analysis)
         layout.addLayout(shortcut)
 
         self.note = QLabel()
@@ -138,6 +162,8 @@ class ComparisonView(QWidget):
         layout.addWidget(self.cursor)
         self.count = QLabel()
         layout.addWidget(self.count)
+        self._stage_labels = []
+        self.plot.getViewBox().sigRangeChanged.connect(self._position_stage_labels)
         self.plot.scene().sigMouseClicked.connect(self._plot_click)
         self._hover_proxy = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=30, slot=self._hover)
         self._selection_item = None
@@ -206,7 +232,8 @@ class ComparisonView(QWidget):
             available = compress(cycles)
             if len(available) > 26:
                 available = f"{available[:18]}… ({len(cycles)})"
-            rows.append((rec.dataset_id, rec.label, rec.display_color, available))
+            member = self.settings.members[rec.dataset_id]
+            rows.append((rec.dataset_id, rec.label, rec.display_color, available, member.group, member.retention))
         rows = tuple(rows)
         if rows == self._rows:
             return
@@ -214,13 +241,15 @@ class ComparisonView(QWidget):
         with QSignalBlocker(self.table):
             self.table.clearContents()
             self.table.setRowCount(len(rows))
-            for row, (key, label, color, available) in enumerate(rows):
+            for row, (key, label, color, available, group, reference) in enumerate(rows):
                 member = self.settings.members[key]
                 checked = QTableWidgetItem()
                 checked.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
                 checked.setCheckState(Qt.Checked if member.enabled else Qt.Unchecked)
                 self.table.setItem(row, 0, checked)
-                self.table.setItem(row, 1, QTableWidgetItem(member.label or label))
+                name = QTableWidgetItem(member.label or label)
+                name.setToolTip(f"Replicate group: {group or 'None'}\nDischarge retention reference: {reference}")
+                self.table.setItem(row, 1, name)
                 button = QPushButton()
                 button.setAccessibleName(f"Comparison color for {label}")
                 self._color(button, member.color or color)
@@ -288,6 +317,7 @@ class ComparisonView(QWidget):
         if previous is data:
             return
         self._drawn = data
+        self._stage_labels.clear()
         self.plot.clear()
         self.legend.clear()
         self._items.clear()
@@ -295,6 +325,8 @@ class ComparisonView(QWidget):
         appearance = data.appearance
         with QSignalBlocker(self.show_excluded):
             self.show_excluded.setChecked(appearance.show_excluded)
+        with QSignalBlocker(self.group_means):
+            self.group_means.setChecked(self.settings.replicate_statistics)
         theme.style_plot(self.plot, xlabel=appearance.x.label or data.xlabel, ylabel=appearance.y.label or data.ylabel)
         self.plot.setLogMode(x=appearance.x.logarithmic, y=appearance.y.logarithmic)
         self.plot.setTitle(escape(appearance.title))
@@ -337,13 +369,24 @@ class ComparisonView(QWidget):
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
+            if options.visible and trace.sd is not None:
+                x = self._transform(trace.x, appearance.x)
+                y = self._transform(yy, appearance.y)
+                lo = self._transform(yy - trace.sd, appearance.y)
+                hi = self._transform(yy + trace.sd, appearance.y)
+                good = np.isfinite(x) & np.isfinite(y) & np.isfinite(lo) & np.isfinite(hi)
+                if good.any():
+                    self.plot.addItem(pg.ErrorBarItem(x=x[good], y=y[good], bottom=y[good] - lo[good],
+                                                      top=hi[good] - y[good], pen=pg.mkPen(shade)))
             if options.visible and appearance.show_excluded and trace.excluded.any():
                 self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
                                symbolPen="#888888", symbolSize=6)
         self._draw_annotations(appearance)
+        self._draw_analysis(data)
         if (previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel
                 or previous.ylabel != data.ylabel or previous.appearance != appearance):
             self.fit()
+        self._position_stage_labels()
         ranges = self.plot.getViewBox().viewRange()
         for index, (name, axis_settings) in enumerate((("bottom", appearance.x), ("left", appearance.y))):
             axis = self.plot.getAxis(name)
@@ -382,6 +425,188 @@ class ComparisonView(QWidget):
         self.csv.setEnabled(bool(data.series))
         self.figure.setEnabled(bool(data.series))
         self.dataChanged.emit(data)
+
+    def _set_group_means(self, enabled):
+        self.settings.replicate_statistics = enabled
+        self.redraw()
+
+    def _choose_members(self, *, shared=False):
+        records = list(self.records())
+        if not records:
+            self.status.emit("Open a dataset first.")
+            return []
+        choices = [f"{index}. {rec.label}" for index, rec in enumerate(records, 1)]
+        if shared:
+            choices.insert(0, "All enabled datasets")
+        choice, ok = QInputDialog.getItem(self, "Analysis settings", "Dataset", choices, editable=False)
+        if not ok:
+            return []
+        if shared and choice == choices[0]:
+            return [self.settings.members[rec.dataset_id] for rec in records
+                    if self.settings.members[rec.dataset_id].enabled]
+        return [self.settings.members[records[choices.index(choice) - int(shared)].dataset_id]]
+
+    def _retention_choice(self, initial):
+        text, ok = QInputDialog.getText(self, "Retention reference",
+                                        "Discharge reference (default, first, or cycle number)", text=initial)
+        if not ok:
+            return None
+        text = text.lower().strip()
+        if text in {"default", "first"}:
+            return text
+        if text.isascii() and text.isdecimal() and len(text) <= 9 and int(text) > 0:
+            return str(int(text))
+        QMessageBox.warning(self, "Retention reference", "Enter default, first, or a positive cycle number.")
+        return None
+
+    def _edit_group(self):
+        members = self._choose_members()
+        if members:
+            group, ok = QInputDialog.getText(self, "Replicate group", "Group name (empty for none)", text=members[0].group)
+            if ok:
+                members[0].group = group.strip()[:120]
+                self.redraw()
+
+    def _edit_reference(self):
+        members = self._choose_members()
+        if members and (reference := self._retention_choice(members[0].retention)) is not None:
+            members[0].retention = reference
+            self.redraw()
+
+    def _common_reference(self):
+        members = [member for member in self.settings.members.values() if member.enabled]
+        if members and (reference := self._retention_choice(members[0].retention)) is not None:
+            for member in members:
+                member.retention = reference
+            self.redraw()
+
+    def _edit_stages(self):
+        members = self._choose_members(shared=True)
+        if not members:
+            return
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Rate stages",
+            "One CSV row per stage: start,end,label[,shade,boundaries,position,color]. "
+            "Use 0 or 1, top or bottom, and an optional #RRGGBB color. Clear all rows to remove stages.",
+            "\n".join(f"{stage.start},{stage.end},{self._csv_label(stage.label)},"
+                      f"{int(stage.shade)},{int(stage.boundaries)},{stage.position},{stage.color}" for stage in members[0].stages))
+        if not ok:
+            return
+        try:
+            stages = []
+            for row in csv.reader(text.splitlines(), skipinitialspace=True, strict=True):
+                if not row:
+                    continue
+                if not 3 <= len(row) <= 7 or any(flag not in {"0", "1"} for flag in row[3:5]):
+                    raise ValueError("Each row needs start cycle, end cycle, label and valid optional settings.")
+                start, end, label, shade, boundaries, position, color = row + ["1", "1", "top", ""][len(row) - 3:]
+                stages.append(RateStage(start=int(start), end=int(end), label=label, shade=shade == "1",
+                                        boundaries=boundaries == "1", position=position, color=color))
+            validate_stages(stages)
+        except (ValueError, csv.Error) as exc:
+            QMessageBox.warning(self, "Invalid rate stage", str(exc))
+            return
+        for member in members:
+            member.stages = list(stages)
+        self.redraw()
+
+    @staticmethod
+    def _csv_label(label):
+        return '"' + label.replace('"', '""') + '"'
+
+    def _edit_measurement(self):
+        self.plot_picker.setCurrentIndex(self.plot_picker.findData("profiles"))
+        data = self.data()
+        labels = {"voltage_at_capacity": f"{data.y_quantity} at capacity", "capacity_at_voltage": f"Capacity at {data.y_quantity.lower()}"}
+        label, ok = QInputDialog.getItem(self, "Measurement", "Extract", list(labels.values()),
+                                        list(labels).index(self.settings.extraction_mode), editable=False)
+        if not ok:
+            return
+        mode = next(key for key, value in labels.items() if value == label)
+        unit = data.x_unit if mode == "voltage_at_capacity" else data.y_unit
+        initial = self.settings.extraction_value if mode == self.settings.extraction_mode else None
+        value, ok = QInputDialog.getDouble(self, "Measurement", f"Coordinate ({unit})",
+                                           initial or 0, -1e12, 1e12, 9)
+        if ok:
+            self.settings.extraction_mode = mode
+            self._set_measurement(value)
+            self._results("Measurement results", self.data().extraction)
+
+    def _set_measurement(self, value):
+        self.settings.extraction_value = value
+        self.redraw()
+
+    def _results(self, title, rows):
+        if not rows:
+            self.status.emit(f"{title}: no eligible results for the current comparison.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        keys = [key for key in rows[0] if key not in {"dataset_id", "source_sha256"}]
+        table = QTableWidget(len(rows), len(keys))
+        table.setHorizontalHeaderLabels([key.replace("_", " ").capitalize() for key in keys])
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i, row in enumerate(rows):
+            for j, key in enumerate(keys):
+                value = row[key]
+                table.setItem(i, j, QTableWidgetItem("" if value is None else
+                                                      f"{value:.9g}" if isinstance(value, float) else str(value)))
+        table.resizeColumnsToContents()
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        export = buttons.addButton("Export CSV…", QDialogButtonBox.ActionRole)
+
+        def save():
+            name = "rate_stages.csv" if "stage" in rows[0] else "measurements.csv"
+            path, _ = QFileDialog.getSaveFileName(dialog, "Save results", name, "CSV (*.csv)")
+            if path:
+                try:
+                    write_rows(Path(path), rows)
+                except OSError as exc:
+                    QMessageBox.warning(dialog, "CSV export failed", str(exc))
+
+        export.clicked.connect(save)
+        layout.addWidget(buttons)
+        dialog.resize(860, 360)
+        dialog.exec()
+
+    def _draw_analysis(self, data):
+        axes = data.appearance
+        boundaries = set()
+        for stage, label in data.stages:
+            left, right = self._transform(np.array([stage.start - .5, stage.end + .5]), axes.x)
+            if stage.shade:
+                area = pg.LinearRegionItem((left, right), movable=False, brush=(128, 128, 128, 28), pen=None)
+                area.setZValue(-10)
+                self.plot.addItem(area, ignoreBounds=True)
+            if stage.boundaries:
+                boundaries.update((left, right))
+            x = float(self._transform((stage.start + stage.end) / 2, axes.x))
+            item = pg.TextItem(label, color=stage.color or theme.tokens().ink, anchor=(.5, int(stage.position == "bottom")))
+            item.setFont(QFont(axes.font or theme.FAMILY, axes.font_size or 9))
+            self._stage_labels.append((item, x, stage.position))
+            self.plot.addItem(item, ignoreBounds=True)
+        for x in boundaries:
+            self.plot.addItem(pg.InfiniteLine(x, pen=pg.mkPen("gray", style=Qt.DotLine)), ignoreBounds=True)
+        if data.extraction_marker and data.series:
+            mode, value = data.extraction_marker
+            vertical = mode == "voltage_at_capacity"
+            axis = axes.x if vertical else axes.y
+            coordinate = self._transform(value, axis)
+            if np.isfinite(coordinate):
+                line = pg.InfiniteLine(coordinate, angle=90 if vertical else 0, movable=True,
+                                       pen=pg.mkPen("#CC6677", width=2, style=Qt.DashLine))
+                line.setToolTip("Drag to change the measurement coordinate")
+                line.sigPositionChangeFinished.connect(
+                    lambda item: self._set_measurement(10.0 ** item.value() if axis.logarithmic else item.value()))
+                self.plot.addItem(line, ignoreBounds=True)
+
+    def _position_stage_labels(self, *_):
+        lo, hi = self.plot.getViewBox().viewRange()[1]
+        for item, x, position in self._stage_labels:
+            item.setPos(x, .96 * hi + .04 * lo if position == "top" else .96 * lo + .04 * hi)
 
     def fit(self):
         self.plot.enableAutoRange()
@@ -549,9 +774,11 @@ class ComparisonView(QWidget):
                 continue
             self.plot.addItem(item, ignoreBounds=True)
 
-    def _visible_xy(self, data, trace):
+    def _visible_xy(self, data, trace, *, include_means=False):
         options = data.appearance.curves.get(trace.key)
-        eligible = np.isfinite(trace.x) & np.isfinite(trace.y) & (trace.point_numbers >= 0)
+        eligible = np.isfinite(trace.x) & np.isfinite(trace.y)
+        if not include_means or trace.sd is None:
+            eligible &= trace.point_numbers >= 0
         item = self._items.get(trace.key)
         if (options is not None and not options.visible) or (item is not None and not item.isVisible()):
             eligible[:] = False
@@ -561,7 +788,7 @@ class ComparisonView(QWidget):
         y = self._transform(trace.y, data.appearance.y)
         return x, y, eligible & np.isfinite(x) & np.isfinite(y)
 
-    def _nearest(self, scene):
+    def _nearest(self, scene, *, include_means=False):
         data = self.data()
         view = self.plot.getViewBox()
         if not view.sceneBoundingRect().contains(scene):
@@ -572,7 +799,7 @@ class ComparisonView(QWidget):
         if dx <= 0 or dy <= 0:
             return None
         for trace in data.series:
-            xx, yy, eligible = self._visible_xy(data, trace)
+            xx, yy, eligible = self._visible_xy(data, trace, include_means=include_means)
             near = np.flatnonzero(eligible & (abs(xx - point.x()) <= 10 * dx) & (abs(yy - point.y()) <= 10 * dy))
             if near.size:
                 metric = ((xx[near] - point.x()) / dx)**2 + ((yy[near] - point.y()) / dy)**2
@@ -602,11 +829,15 @@ class ComparisonView(QWidget):
     def _point_text(self, trace, index):
         data = self.data()
         cycle = trace.cycle if trace.cycle is not None else int(trace.x[index])
-        return (f"{trace.label} · cycle {cycle} {trace.branch} · "
+        text = (f"{trace.label} · cycle {cycle} {trace.branch} · "
                 f"{trace.x[index]:.17g} {data.x_unit} · {trace.y[index]:.17g} {data.y_unit}")
+        if trace.sd is not None:
+            sd = f"{trace.sd[index]:.6g} {data.y_unit}" if np.isfinite(trace.sd[index]) else "unavailable"
+            text += f" · n = {trace.contributors[index]} · sample SD {sd}"
+        return text
 
     def _hover(self, event):
-        point = self._nearest(event[0])
+        point = self._nearest(event[0], include_means=True)
         if point:
             self.cursor.setText(self._point_text(*point))
 

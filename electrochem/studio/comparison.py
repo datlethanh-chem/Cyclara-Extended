@@ -14,6 +14,8 @@ from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_c
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
+from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
+                           stage_rows)
 from .plot_edit import PlotAppearance, curve_presentation, legend_series, safe_spacing
 
 PLOTS = {
@@ -37,6 +39,9 @@ class Member:
     branch: str = "both"
     label: str = ""
     color: str = ""
+    group: str = ""
+    retention: str = "default"
+    stages: list[RateStage] = field(default_factory=list)
 
 
 @dataclass
@@ -49,16 +54,25 @@ class ComparisonSettings:
     formats: tuple[str, ...] = ("pdf", "svg", "png")
     appearance: dict[str, PlotAppearance] = field(default_factory=dict)
 
+    replicate_statistics: bool = False
+    extraction_mode: str = "voltage_at_capacity"
+    extraction_value: float | None = None
+
     def to_dict(self):
         data = asdict(self)
         data["formats"] = list(self.formats)
+        for key, member in self.members.items():
+            data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
         data["appearance"] = {key: value.model_dump(mode="json") for key, value in self.appearance.items()}
         return data
 
     @classmethod
     def from_dict(cls, data):
         fields = dict(data)
-        fields["members"] = {key: Member(**member) for key, member in fields.get("members", {}).items()}
+        fields["members"] = {
+            key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
+            for key, member in fields.get("members", {}).items()
+        }
         fields["appearance"] = {key: PlotAppearance.model_validate(value)
                                 for key, value in fields.get("appearance", {}).items()}
         if "formats" in fields:
@@ -84,6 +98,11 @@ class Series:
     point_scope: str = ""
     point_numbers: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     excluded: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+
+    reference_capacity_mAh: float | None = None
+    group: str = ""
+    sd: np.ndarray | None = None
+    contributors: tuple[int, ...] = ()
 
     @property
     def key(self):
@@ -115,6 +134,10 @@ class ComparisonData:
     warnings: tuple[str, ...] = ()
     appearance: PlotAppearance = field(default_factory=PlotAppearance)
     scientific_voltage_exclusions: dict[str, list[int]] = field(default_factory=dict)
+    stages: tuple[tuple[RateStage, str], ...] = ()
+    stage_summary: tuple[dict, ...] = ()
+    extraction: tuple[dict, ...] = ()
+    extraction_marker: tuple[str, float] | None = None
 
     @property
     def xlabel(self):
@@ -235,7 +258,8 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     if len(references) > 1:
         warnings.append("Different potential reference scales: " + ", ".join(sorted(references)) + ".")
         blocked |= curves
-    if plot == "retention" and len(references_cycles) > 1:
+    if (plot == "retention" and len(references_cycles) > 1 and not options.replicate_statistics
+            and all(member.retention == "default" for _, member, *_ in inputs)):
         detail = ", ".join(f"{label}: {run.settings.reference_cycle}" for _, _, label, run, _, _ in inputs)
         warnings.append(f"Incompatible retention baselines ({detail}). Select cells with the same reference cycle.")
         blocked = True
@@ -248,12 +272,26 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         if len(bins) > 1:
             warnings.append("Different dQ/dE bin widths (mV): " + ", ".join(f"{v:g}" for v in bins) + ".")
 
+    stage_summary = []
+    stage_markers = {}
     if not blocked:
         for rec, member, label, run, settings, cycles in inputs:
             _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles)
+            if not curves and member.stages:
+                for stage in member.stages:
+                    stage_markers.setdefault(stage, []).append(label)
+                normalized = _capacity_settings(run.settings, basis)
+                if normalized is not None:
+                    stage_summary.extend(stage_rows(run, normalized, label, rec.dataset_id, member.group.strip(),
+                                                     member.stages, BRANCHES[member.branch], CAPACITY_UNITS[basis]))
+                else:
+                    warnings.append(f"{label}: normalization metadata required for the stage summary.")
+        if options.replicate_statistics and not curves:
+            series.extend(_group_curves(series, options, warnings))
         if plot == "retention" and series:
-            warnings.append(f"Retention uses each cell’s own discharge capacity at reference cycle "
-                            f"{next(iter(references_cycles))}.")
+            warnings.append("Retention uses each cell’s own discharge reference. See the comparison warnings and CSV.")
+        if options.replicate_statistics:
+            stage_summary.extend(tuple(stage_group_rows(stage_summary)))
 
     cap = CAPACITY_UNITS[basis]
     quantities = {
@@ -272,7 +310,34 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
                 for rec, _, _, run, _, _ in inputs if run.tab.excluded_voltage_rows}
     if cleaning:
         warnings.append("Scientific voltage exclusions are applied before the plotted results are calculated.")
-    return ComparisonData(plot, *quantities[plot], tuple(series), tuple(warnings), appearance, cleaning)
+    qty = quantities[plot]
+    marker = None
+    extracted = ()
+    if plot == "profiles" and options.extraction_value is not None:
+        marker = options.extraction_mode, options.extraction_value
+        extracted = extract(series, *marker, qty[1], qty[3])
+    stages = tuple((stage, stage.label if len(names) == len(inputs) else f"{stage.label} ({', '.join(names)})")
+                   for stage, names in stage_markers.items())
+    if any(len(names) != len(inputs) for names in stage_markers.values()):
+        warnings.append("Rate stage definitions vary by cell. The stage table lists each dataset’s definitions.")
+    return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
+                          stages, tuple(stage_summary), extracted, marker)
+
+
+def _group_curves(series, options, warnings):
+    groups = {key: member.group.strip() for key, member in options.members.items()}
+    results = replicate_points(series, groups, warnings)
+    colors = ("#117733", "#AA4499", "#332288", "#DDCC77", "#44AA99")
+    assigned = {name: colors[i % len(colors)] for i, name in enumerate(sorted(set(groups.values()) - {""}))}
+    for (group, branch), cycles in results.items():
+        xs = np.arange(min(cycles), max(cycles) + 1)
+        means, sd, counts = zip(*(cycles.get(int(cycle), (None, None, 0)) for cycle in xs))
+        y = np.asarray(means, dtype=float)
+        if np.isfinite(y).any():
+            yield Series(f"group:{group}", f"{group} mean", assigned[group], "", "", None, branch, xs, y,
+                         style="--" if branch == "discharge" else "-", plot=options.plot,
+                         point_numbers=np.full(len(xs), -1), excluded=np.zeros(len(xs), dtype=bool),
+                         group=group, sd=np.asarray(sd, dtype=float), contributors=counts)
 
 
 def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles):
@@ -283,7 +348,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         scope, _, number = key.partition(":")
         masks.setdefault(scope + ":", []).append(int(number))
 
-    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None):
+    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None, reference_capacity=None):
         if not np.any(np.isfinite(x) & np.isfinite(y)):
             return
         if numbers is None:
@@ -297,7 +362,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         excluded = np.isin(numbers, masked) if masked else np.zeros(len(x), dtype=bool)
         series.append(Series(rec.dataset_id, label, member.color or rec.display_color, rec.source_name,
                              rec.source_fingerprint, cycle, branch, np.array(x), np.array(y), style, ref, bin_width,
-                             plot, scope, numbers, excluded))
+                             plot, scope, numbers, excluded, reference_capacity, member.group.strip()))
 
     if plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
@@ -347,9 +412,20 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                 if missing:
                     warnings.append(f"{label}: {side} capacity unavailable at cycles {_describe(missing)}.")
         else:
-            name = "coulombic_efficiency_pct" if plot == "efficiency" else "capacity_retention_pct"
-            values = [getattr(rows[c], name, None) if c in rows else None for c in xs]
-            add(xs, np.array(values, dtype=float), ref=settings.reference_cycle if plot == "retention" else None)
+            ref = capacity = None
+            if plot == "retention":
+                ref, capacity, available = retention_reference(run, member.retention)
+                if capacity is None:
+                    warnings.append(f"{label}: invalid or unavailable discharge reference cycle {ref}.")
+                else:
+                    warnings.append(f"{label}: discharge reference cycle {ref}, {capacity:.6g} mAh.")
+                if member.retention == "default":
+                    values = [rows[c].capacity_retention_pct if c in rows else None for c in xs]
+                else:
+                    values = [100 * available[c] / capacity if capacity and c in available else None for c in xs]
+            else:
+                values = [rows[c].coulombic_efficiency_pct if c in rows else None for c in xs]
+            add(xs, np.array(values, dtype=float), ref=ref, reference_capacity=capacity)
             missing = [c for c, value in zip(xs, values) if value is None]
             if missing:
                 warnings.append(f"{label}: {PLOTS[plot].split(' vs.')[0]} unavailable at cycles {_describe(missing)}.")
@@ -361,7 +437,8 @@ def write_csv(path, data: ComparisonData, *, original=False):
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
-                         "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded"))
+                         "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded",
+                         "group", "sample_sd", "n_cells", "reference_discharge_mAh"))
         for trace in data.series:
             style = data.appearance.curves.get(trace.key)
             if not original and style is not None and not style.visible:
@@ -372,7 +449,9 @@ def write_csv(path, data: ComparisonData, *, original=False):
                 writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
-                                 trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded))
+                                 trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded, trace.group,
+                                 trace.sd[index] if trace.sd is not None and np.isfinite(trace.sd[index]) else "",
+                                 trace.contributors[index] if trace.contributors else "", trace.reference_capacity_mAh))
 
 
 def build_figure(data: ComparisonData, journal):
@@ -394,6 +473,8 @@ def build_figure(data: ComparisonData, journal):
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                 markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                 markevery=options.every, alpha=options.opacity, label=label)
+        if trace.sd is not None:
+            ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=color, alpha=options.opacity)
         if appearance.show_excluded and trace.excluded.any():
             ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
@@ -440,6 +521,28 @@ def build_figure(data: ComparisonData, journal):
             ax.axvspan(note.x, note.end, color="gray", alpha=0.2)
         else:
             ax.text(note.x, note.y, note.text, parse_math=False)
+    boundaries = set()
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    for stage, label in data.stages:
+        lo, hi = stage.start - .5, stage.end + .5
+        if stage.shade:
+            ax.axvspan(lo, hi, color="gray", alpha=.12, zorder=0)
+        if stage.boundaries:
+            boundaries.update((lo, hi))
+        top = stage.position == "top"
+        ax.text((stage.start + stage.end) / 2, .96 if top else .04, label, ha="center",
+                va="top" if top else "bottom", color=stage.color or None,
+                transform=ax.get_xaxis_transform(), clip_on=True, parse_math=False)
+    for value in sorted(boundaries):
+        ax.axvline(value, color="gray", linestyle=":", linewidth=.7)
+    if data.extraction_marker and data.series:
+        mode, value = data.extraction_marker
+        vertical = mode == "voltage_at_capacity"
+        if not (appearance.x if vertical else appearance.y).logarithmic or value > 0:
+            (ax.axvline if vertical else ax.axhline)(value, color="#CC6677", linestyle="--")
+    if boundaries or data.stages or data.extraction_marker:
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
     if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
         legend = (ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncols=min(3, len(data.series)))
                   if appearance.legend == "default" else ax.legend(loc=appearance.legend))

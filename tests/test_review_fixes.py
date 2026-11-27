@@ -718,7 +718,7 @@ def test_the_reading_screen_states_only_what_happened(app, win):
 
 def test_menus_and_motion_setting(app, win):
     titles = [a.text().replace("&", "") for a in win.menubar.actions()]
-    assert titles == ["File", "Edit", "View", "Help"]
+    assert titles == ["File", "Project", "Edit", "View", "Help"]
     from electrochem.studio.motion import Motion
     win.set_motion("reduced")
     assert Motion.mode == "reduced" and win.settings.value("motion") == "reduced"

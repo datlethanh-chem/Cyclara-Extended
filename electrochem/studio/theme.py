@@ -431,11 +431,12 @@ def title_width(text: str) -> float:
 
 
 def pick_title(variants, room: float) -> str:
-    """The fullest variant that fits in `room` points; the shortest if none does."""
+    """Use the fullest title that fits, or fall back to its leading symbol."""
     for v in variants:
         if title_width(v) + TITLE_PAD <= room:
             return v
-    return variants[-1]
+    symbol = variants[-1].split(maxsplit=1)[0] if variants[-1].strip() else ""
+    return symbol if title_width(symbol) + TITLE_PAD <= room else ""
 
 
 def fit_titles(pi):
@@ -452,6 +453,7 @@ def fit_titles(pi):
         if ax.__dict__.get("_cyclara_title") != text:
             ax.__dict__["_cyclara_title"] = text
             pi.setLabel(side, text, **ax.__dict__.get("_cyclara_style", {}))
+            ax.setToolTip(variants[0])
             ax.resizeEvent()                # pyqtgraph centres the title only on a resize: centre the new text now
 
 

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QMessageBox
 import plateau_cell
 from electrochem.studio import project
 from electrochem.studio.model import DifferentialSettings
+from electrochem.studio.quantitative import RateStage
 
 
 @pytest.fixture
@@ -46,6 +47,12 @@ def test_moved_project_restores_two_cells_comparisons_and_figures(workspace, win
 
     win.comparison.settings.members[a.dataset_id].cycles = "1"
     win.comparison.settings.members[b.dataset_id].cycles = "2"
+    options = win.comparison.settings
+    options.members[a.dataset_id].group = "Material A"
+    options.members[a.dataset_id].retention = "2"
+    options.members[a.dataset_id].stages = [RateStage(start=1, end=3, label="C/10", position="bottom")]
+    options.replicate_statistics = True
+    options.extraction_value = 0.25
     control.save_comparison("First cycles")
     win.comparison.settings.members[a.dataset_id].cycles = "3"
     win.comparison.settings.plot = "retention"
@@ -87,10 +94,28 @@ def test_moved_project_restores_two_cells_comparisons_and_figures(workspace, win
     assert control.active_figure == "Cell B profiles"
     assert control.comparisons["Cycle profiles"].members[a.dataset_id].cycles == "1"
     assert control.comparisons["Retention"].members[a.dataset_id].cycles == "3"
+    study = control.comparisons["Cycle profiles"]
+    assert study.replicate_statistics and study.extraction_value == 0.25
+    member = study.members[a.dataset_id]
+    assert (member.group, member.retention, member.stages[0].position) == ("Material A", "2", "bottom")
     control.open_comparison("Retention")
     assert win.comparison.settings.plot == "retention"
     control.open_figure("Overlay")
     assert win.studio.comparison.plot == "profiles" and win.comparison.settings.plot == "retention"
+    assert win.studio.comparison.extraction_marker == ("voltage_at_capacity", 0.25)
+    assert win.studio.comparison.extraction
+    win.show_view(win.stack.indexOf(win.comparison))
+    pump(app)
+    assert win.comparison._stage_labels
+    control.open_comparison("Cycle profiles")
+    pump(app)
+    from pyqtgraph import InfiniteLine
+    line, = [item for item in win.comparison.plot.items() if isinstance(item, InfiniteLine) and item.movable]
+    line.setValue(0.35)
+    line.sigPositionChangeFinished.emit(line)
+    assert win.comparison.data().extraction_marker == ("voltage_at_capacity", 0.35)
+    assert control.comparisons["Cycle profiles"].extraction_value == 0.25
+    control.open_figure("Overlay")
     assert not win.studio.notice.text()
     assert win.studio.size_override == control.figures["Overlay"].size_mm
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.Cancel)

@@ -29,7 +29,7 @@ The full rerun with `installer/requirements-bundle.txt` and `requirements-native
 ## Phase 3 — Comparison
 
 - Open **Comparison** with two or more analysed files. Enable the cells to overlay, set each cycle expression and branch, and choose a metric and capacity basis. The complete-history checkbox applies to cycle performance; leave it clear to use the expressions. Click a legend sample to toggle a trace in the interactive plot. Disable a dataset in the table to exclude it from exports.
-- Comparison requires a declared cell configuration. It blocks mixed half/full configurations and incompatible voltage references for potential curves. Gravimetric and areal traces require positive mass and area respectively. Retention overlays require a common reference-cycle number and use each cell's own reference capacity. Warnings report missing cycles, withheld curves and differing dQ/dE bin widths.
+- Comparison requires a declared cell configuration. It blocks mixed half/full configurations and incompatible voltage references for potential curves. Gravimetric and areal traces require positive mass and area respectively. Default retention overlays require a common reference-cycle number. Phase 5 adds explicit per-cell references. Warnings report missing cycles, withheld curves and differing dQ/dE bin widths.
 - **Publication figure** opens Cyclara's existing Figures workspace with the same series and journal/format controls. Export writes PDF, SVG and/or PNG, CSV with units and source provenance, and diagnostics. Comparison Origin automation is deferred. Dataset selections and presentation are serializable by UUID for Phase 4.
 
 ## Phase 4 — portable projects
@@ -50,7 +50,13 @@ Open **Data Cleaning** after configuring a dataset. Uncheck rows or select them 
 
 Cleaning masks the resolved potential column and keeps source rows, time, current and charge intact. It leaves gaps without interpolating across them. Ambiguous overlapping derivative ranges and voltage-dependent metrics that require missing endpoints are withheld. Current-only and whole-record exclusions are unavailable. Projects save both draft and applied masks. The Cleaning export includes original and applied-cleaning measurement CSVs and a source-linked exclusion report.
 
-## Phase 5 — scientific and Windows validation
+## Phase 5 — advanced comparison
+
+Use **Comparison → Analysis** to assign replicate groups, set discharge retention references, edit rate stages, and measure on voltage–capacity curves. Group statistics use one value per source and cycle, with sample SD available from two independent cells. Hover on the mean for the contributor count. The legend controls visibility independently of group membership. Rate-stage means use available complete cycles in the declared interval, and the final-cycle column requires the exact end cycle. Stage labels are user-entered, including repeated labels for separate recovery stages.
+
+Measurements use adjacent valid profile points and report multiple crossings, plateaus and unsupported coordinates. Scientific cleaning gaps remain gaps, and display-only masks leave extraction and statistics intact. Figures use the same series, error bars and annotations. Publication export adds CSV files for configured group statistics, rate-stage summaries and measurements. Phase 5 can open earlier projects. Use Phase 5 or later to reopen projects saved with the new analysis settings.
+
+## Phase 7 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.
 

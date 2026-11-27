@@ -20,6 +20,7 @@ from ..readers.profile import ImportProfile
 from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
 from .plot_edit import PlotAppearance
+from .quantitative import RateStage, validate_stages
 
 SUFFIX = ".cyclara"
 MANIFEST = "project.json"
@@ -97,6 +98,11 @@ class MemberSettings(Model):
     label: str = ""
     color: Color | Literal[""] = ""
 
+    group: str = ""
+    retention: Literal["default", "first"] | Annotated[str, Field(pattern=r"^[1-9][0-9]{0,8}$")] = "default"
+    stages: list[RateStage] = Field(default_factory=list)
+    _stages = field_validator("stages")(validate_stages)
+
 
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
@@ -106,6 +112,10 @@ class Study(Model):
     journal: str = "nature"
     formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
+
+    replicate_statistics: bool = False
+    extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
+    extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None
 
     @field_validator("journal")
     @classmethod

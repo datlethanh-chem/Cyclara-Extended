@@ -192,3 +192,89 @@ def test_qt_comparison_is_independent_and_exports_matching_series(win, app, tmp_
     app.processEvents()
     assert {member.cycles for member in view.settings.members.values()} == {"4:5"}
     assert incoming == [(r.run, r.cycles_spec, r.focus_cycle) for r in (a, b)]
+
+
+def test_replicates_and_rate_stages_share_publication_and_export_values(records, tmp_path):
+    from electrochem.studio.app import MainWindow
+    from electrochem.studio.plot_edit import CurveOptions, PlotAppearance
+    from electrochem.studio.quantitative import RateStage
+
+    a, b = records
+    # Give the second synthetic cell distinct source bytes while retaining its
+    # known cycle capacities and different gravimetric normalization.
+    b.path.write_bytes(b.path.read_bytes().replace(b"Comments : ", b"Comments : Replicate B: ", 1))
+    b.loaded = workflow.open_file(b.path)
+    b.run = workflow.analyse_file(b.loaded, b.run_settings)
+    assert a.source_fingerprint != b.source_fingerprint
+    stages = [RateStage(start=1, end=2, label="C/10"), RateStage(start=3, end=5, label="C/10")]
+    settings = ComparisonSettings({
+        a.dataset_id: Member(cycles="1,3,5", branch="discharge", group="Material", stages=stages),
+        b.dataset_id: Member(cycles="1,3", branch="discharge", group="Material", stages=stages),
+    }, plot="capacity", normalization="specific", complete_history=False, replicate_statistics=True)
+    original = collect(records, settings)
+    cell_a, cell_b, mean = original.series
+    assert mean.contributors == (2, 0, 2, 0, 1)
+    np.testing.assert_allclose(mean.y[[0, 2]], (cell_a.y[:2] + cell_b.y) / 2)
+    np.testing.assert_allclose(mean.sd[[0, 2]], np.abs(cell_a.y[:2] - cell_b.y) / np.sqrt(2))
+    assert np.isnan(mean.y[1]) and np.isnan(mean.sd[4])
+    group_stages = [row for row in original.stage_summary if row["dataset"] == "Group"]
+    assert [(row["stage"], row["n_cells"], row["n_final_cells"]) for row in group_stages] == [(1, 2, 2), (2, 2, 2)]
+    assert group_stages[1]["mean_capacity_sd"] > 0
+
+    settings.appearance["capacity"] = PlotAppearance(curves={cell_a.key: CurveOptions(visible=False)})
+    data = collect(records, settings)
+    np.testing.assert_array_equal(data.series[-1].y, mean.y)
+    fig = build_figure(data, "nature")
+    try:
+        ax = fig.axes[0]
+        artist = next(line for line in ax.lines if line.get_label() == mean.legend)
+        np.testing.assert_array_equal(artist.get_ydata(), mean.y)
+        assert len(ax.containers) == 1 and len(ax.patches) == 2
+        assert [label.get_text() for label in ax.texts] == ["C/10", "C/10"]
+    finally:
+        plotting.plt.close(fig)
+    MainWindow._comparison_export_job(data, tmp_path, "nature", ["png"])
+    with (tmp_path / "comparison_replicates.csv").open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert any(row["dataset_id"] == a.dataset_id for row in rows)
+    group_row = next(row for row in rows if row["dataset_label"] == mean.label and row["cycle"] == "1")
+    assert float(group_row["sample_sd"]) == mean.sd[0] and group_row["n_cells"] == "2"
+    assert (tmp_path / "comparison_rate_stages.csv").is_file()
+    assert (tmp_path / "comparison.png").is_file()
+
+
+def test_retention_reference_is_per_cell_and_invalid_choice_is_reported(records):
+    a, b = records
+    settings = ComparisonSettings({a.dataset_id: Member(retention="first"),
+                                   b.dataset_id: Member(retention="3")}, plot="retention")
+    traces = collect(records, settings).series
+    assert [trace.reference_cycle for trace in traces] == [1, 3]
+    for rec, trace in zip(records, traces):
+        branch = rec.run.an.cycles[trace.reference_cycle - 1].discharge_capacity_mAh
+        assert trace.reference_capacity_mAh == branch
+        index = list(trace.x).index(trace.reference_cycle)
+        assert trace.y[index] == 100
+        assert rec.run.settings.reference_cycle == 1
+    settings.members[b.dataset_id].retention = "99"
+    missing = collect(records, settings)
+    assert len(missing.series) == 1
+    assert any("unavailable discharge reference cycle 99" in warning for warning in missing.warnings)
+
+
+def test_measurements_report_crossings_and_do_not_bridge_scientific_gaps(records):
+    from electrochem.studio.quantitative import crossings
+
+    assert crossings(np.array([1., 3., 1.]), np.array([0., 1., 2.]), 2) == ([.5, 1.5], False)
+    assert crossings(np.array([2., 2.]), np.array([0., 1.]), 2) == ([0., 1.], True)
+    rec = records[0]
+    settings = ComparisonSettings({rec.dataset_id: Member(branch="charge")})
+    profile, = collect([rec], settings).series
+    middle = len(profile.x) // 2
+    settings.extraction_value = float(profile.x[middle])
+    assert collect([rec], settings).extraction[0]["value"] == profile.y[middle]
+    row = int(profile.point_numbers[middle])
+    rec.voltage_exclusions = frozenset({row})
+    rec.run = workflow.analyse_file(rec.loaded, rec.run_settings, excluded_voltage_rows=rec.voltage_exclusions)
+    values = collect([rec], settings).extraction
+    assert len(values) == 1 and values[0]["value"] is None
+    assert "gap" in values[0]["warning"]

@@ -2019,12 +2019,20 @@ class MainWindow(QMainWindow):
     def _comparison_export_job(data, out, journal, formats, annotation="", size_mm=None):
         from .comparison import build_figure, write_csv
         from .figures import RENDER_LOCK
+        from .quantitative import write_rows
         from .. import plotting
 
         write_csv(out / "comparison.csv", data)
+        if any(trace.sd is not None for trace in data.series):
+            write_csv(out / "comparison_replicates.csv", data, original=True)
+        write_rows(out / "comparison_rate_stages.csv", data.stage_summary)
+        write_rows(out / "comparison_measurements.csv", data.extraction)
         if any(trace.excluded.any() for trace in data.series):
             write_csv(out / "comparison_original.csv", data, original=True)
         metadata = {"appearance": data.appearance.model_dump(mode="json"),
+                    "rate_stages": [dict(stage.model_dump(mode="json"), display_label=label)
+                                    for stage, label in data.stages],
+                    "measurement": data.extraction_marker,
                     "scientific_voltage_exclusions": data.scientific_voltage_exclusions, "plot_only_exclusions": {
             trace.key: [trace.point_id(i) for i, excluded in enumerate(trace.excluded) if excluded]
             for trace in data.series if trace.excluded.any()}}
@@ -2297,7 +2305,8 @@ class MainWindow(QMainWindow):
         w, h = self.width(), self.height()
         self.name.setVisible(w >= 1280)               # the mark stays; the word goes first on a narrow window
         self.search_key.setVisible(w >= 1220)
-        self.search.setMinimumWidth(220 if w >= 1180 else 160)
+        self.search.setText("  Search actions" if w >= 1100 else "  Search")
+        self.search.setMinimumWidth(220 if w >= 1180 else 160 if w >= 1100 else 116)
         self.btn_folder.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if w >= 1180 else Qt.ToolButtonIconOnly)
         self._compact_switcher(w < 1360, w < 1160)
         self._panels()
