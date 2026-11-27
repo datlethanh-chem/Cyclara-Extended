@@ -94,6 +94,7 @@ def render(run, opts, name, dpi):
 
 
 class FigureStudio(QWidget):
+    processingRequested = Signal()
     exportRequested = Signal(object)          # ExportOptions
     status = Signal(str)
     appearanceChanged = Signal(str, object)
@@ -178,6 +179,9 @@ class FigureStudio(QWidget):
         self.export_btn.setIcon(theme.icon("export", theme.tokens().primary_text))
         self.export_btn.clicked.connect(lambda: self.exportRequested.emit(self.options()))
         brow = QHBoxLayout(); brow.setContentsMargins(12, 4, 12, 12); brow.addWidget(self.export_btn)
+        self.processing_btn = QPushButton("dQ/dV processing…")
+        self.processing_btn.clicked.connect(self.processingRequested)
+        brow.addWidget(self.processing_btn)
         spl.addLayout(brow)
         root.addWidget(side_panel)
 
@@ -442,6 +446,8 @@ class FigureStudio(QWidget):
         ok = (bool(self.comparison.series) if self.comparison is not None else
               self.rec is not None and self.rec.run is not None and bool(self.options().plots))
         self.export_btn.setEnabled(ok)
+        self.processing_btn.setVisible(self.comparison is None)
+        self.processing_btn.setEnabled(ok)
 
     def _pick(self, row):
         if row < 0 or self.comparison is not None:

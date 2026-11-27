@@ -11,6 +11,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 4.5 | Interactive plot customization | Curve and axis properties, clickable legends and display-only masks. |
 | 4.6 | Scientific voltage cleaning | Stable measurement rows, synchronized plot and table, explicit application, gap-aware dQ/dE, and portable dataset masks. |
 | 5 | Advanced comparison | Replicate means, sample standard deviations and contributor counts, editable rate stages, per-cell retention references and gap-aware quantitative extraction. Reuse the Comparison, Figures and project workflows. |
+| 5.5 | Differential capacity processing | Optional time-ordered Q(V) interpolation with a custom voltage grid, short-gap limits, and reconstruction provenance. |
 | 6 | Advanced Figures and export | Curve and axis editing, style presets, multi-panel figures, peak tracking, multi-cell Origin export and batch export. |
 | 7 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |
 

@@ -449,7 +449,7 @@ def capacity_efficiency(cycles, s, ax=None, width=None, ce_range="auto", show_ch
 
 
 def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues", orientation="vertical", units="au",
-         journal="nature", legend=True):
+         journal="nature", legend=True, *, processed=None):
     """Differential capacity. Vertical: potential on the y axis, dQ/dE on x, discharge left, charge right.
 
     units="au" normalises all plotted curves by their common maximum |dQ/dE| (axis label a.u.);
@@ -462,11 +462,12 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     colors = cycle_colors(len(sel), palette)
     sym = potential_symbol(s)
     curves = []
+    supplied = {(c, cv.branch): cv for c, cv in processed([c for c, _ in sel])} if processed else None
     for color, (c, p) in zip(colors, sel):
         for br in (p.charge, p.discharge):
             if br is None:
                 continue
-            cv = curve(tab, seg, s, br, c, bin_mV)
+            cv = curve(tab, seg, s, br, c, bin_mV) if supplied is None else supplied.get((c, br.index))
             if cv is not None:
                 curves.append((color, c, br, cv))
     scale = max((float(np.nanmax(np.abs(cv.dqdv))) for _, _, _, cv in curves), default=1.0) or 1.0
@@ -475,6 +476,13 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     for color, c, br, cv in curves:
         lab = f"Cycle {c}" if c not in seen else None
         seen.add(c)
+        if cv.reconstructed is not None and cv.reconstructed.any():
+            x, y = cv.voltage_V, cv.dqdv / norm
+            if orientation == "vertical":
+                x, y = y, x
+            ax.scatter(x[cv.reconstructed], y[cv.reconstructed], facecolors="none", edgecolors=color,
+                       linewidths=.6, s=12, zorder=4,
+                       label="Reconstructed" if not any(line.get_label() == "Reconstructed" for line in ax.collections) else None)
         if orientation == "vertical":
             ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab)
         else:
@@ -502,7 +510,13 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         band = 0.15
         ax.set_ylim(lo, hi + (hi - lo) * band / (1 - band))
         y_arrow = 1 - band * 0.42
-        for x0, x1, text, xt in ((0.45, 0.06, "Discharge", 0.255), (0.55, 0.94, "Charge", 0.745)):
+        left, right = "Discharge", "Charge"
+        if any(cv.reconstructed is not None for _, _, _, cv in curves):
+            signs = {side: sorted({cv.direction.capitalize() for _, _, _, cv in curves
+                                    if side * np.nanmedian(cv.dqdv) > 0}) for side in (-1, 1)}
+            left = " / ".join(signs[-1]) or "Falling potential"
+            right = " / ".join(signs[1]) or "Rising potential"
+        for x0, x1, text, xt in ((0.45, 0.06, left, 0.255), (0.55, 0.94, right, 0.745)):
             ax.annotate("", xy=(x1, y_arrow), xytext=(x0, y_arrow), xycoords="axes fraction",
                         arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18", lw=0.6, color=BLACK,
                                         shrinkA=0, shrinkB=0))
@@ -519,7 +533,9 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
             place_legend(ax, h, l_, ("lower left", "lower right"), ncol=ncol, title=f"{bin_mV:g} mV bins",
                          alignment="left")
         elif n:
-            _corner_note(ax, f"{bin_mV:g} mV bins")
+            provenance = " · open circles: reconstructed" if any(
+                cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, cv in curves) else ""
+            _corner_note(ax, f"{bin_mV:g} mV bins{provenance}")
     else:
         box(ax, potential_label(tab, s), lab)
         ax.axhline(0, color=GREY, linewidth=0.5, zorder=1)
@@ -593,7 +609,7 @@ def overview_time(tab, s, width=None, journal="nature"):
 
 
 def summary_figure(tab, seg, analysis, s, cycles, bin_mV=10.0, palette="blues", ce_range="auto", dqde_units="au",
-                   journal="nature"):
+                   journal="nature", *, processed=None):
     """Double-column, four-panel figure: a potential-capacity, b capacity and efficiency, c dQ/dE, d average voltages."""
     apply_style(journal)
     w = col_width("double", journal)
@@ -603,7 +619,7 @@ def summary_figure(tab, seg, analysis, s, cycles, bin_mV=10.0, palette="blues", 
     voltage_capacity(tab, seg, s, cycles, ax=a, palette=palette, journal=journal)
     capacity_efficiency(analysis.cycles, s, ax=b, ce_range=ce_range, journal=journal)
     # colours are those of panel a, so c carries no second cycle legend
-    dqde(tab, seg, s, cycles, ax=c, bin_mV=bin_mV, palette=palette, units=dqde_units, journal=journal, legend=False)
+    dqde(tab, seg, s, cycles, ax=c, bin_mV=bin_mV, palette=palette, units=dqde_units, journal=journal, legend=False, processed=processed)
     average_voltage(analysis.cycles, s, ax=d, journal=journal)
     return finalize(fig, {a: "a", b: "b", c: "c", d: "d"})
 

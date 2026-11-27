@@ -771,6 +771,14 @@ def paragraph(ctx: Context) -> str:
                  + f" and charge and discharge peaks of a cycle were paired within "
                  f"{getattr(s, 'peak_pair_window_mV', PEAK_PAIR_WINDOW_MV):g} mV"
                  + ". Peak potentials are descriptors of the measured curves at the applied rate.")
+    interpolation = getattr(run, "interpolation", None)
+    if interpolation is not None:
+        parts.append("Capacity was interpolated within monotone measurement-order segments. "
+                     "Ambiguous voltage ranges and unsupported segments were withheld.")
+        if interpolation.max_gap_mV > 0:
+            parts.append(f"Cleaning gaps were eligible for reconstruction within {interpolation.max_gap_mV:g} mV "
+                         f"and {interpolation.max_excluded} consecutive excluded measurements. "
+                         "Estimated derivative bins are flagged in dqde_curves.csv.")
     seg = getattr(run, "seg", None)
     branches = getattr(seg, "branches", None) or []
     parts.extend(_interruption_sentences(seg, branches))

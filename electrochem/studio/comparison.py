@@ -103,6 +103,8 @@ class Series:
     group: str = ""
     sd: np.ndarray | None = None
     contributors: tuple[int, ...] = ()
+    reconstructed: np.ndarray | None = None
+    interpolation: dict | None = None
 
     @property
     def key(self):
@@ -269,6 +271,8 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         potential = f"Potential vs. {next(iter(references))}"
     if plot == "differential":
         bins = sorted({run.dqde_mv for _, _, _, run, _, _ in inputs})
+        if any(run.interpolation is not None for _, _, _, run, _, _ in inputs):
+            warnings.append("Open circles mark reconstructed dQ/dV bins. Gaps indicate insufficient support.")
         if len(bins) > 1:
             warnings.append("Different dQ/dE bin widths (mV): " + ", ".join(f"{v:g}" for v in bins) + ".")
 
@@ -348,7 +352,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         scope, _, number = key.partition(":")
         masks.setdefault(scope + ":", []).append(int(number))
 
-    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None, reference_capacity=None):
+    def add(x, y, *, cycle=None, branch="", style="-", ref=None, bin_width=None, scope=None, numbers=None, reference_capacity=None, reconstructed=None, interpolation=None):
         if not np.any(np.isfinite(x) & np.isfinite(y)):
             return
         if numbers is None:
@@ -362,7 +366,8 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
         excluded = np.isin(numbers, masked) if masked else np.zeros(len(x), dtype=bool)
         series.append(Series(rec.dataset_id, label, member.color or rec.display_color, rec.source_name,
                              rec.source_fingerprint, cycle, branch, np.array(x), np.array(y), style, ref, bin_width,
-                             plot, scope, numbers, excluded, reference_capacity, member.group.strip()))
+                             plot, scope, numbers, excluded, reference_capacity, member.group.strip(),
+                             reconstructed=reconstructed, interpolation=interpolation))
 
     if plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
@@ -392,11 +397,14 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                         no_dqde.append(f"{cycle} {side} (unexpected units)")
                         continue
                     factor = _denominator(run.settings) / _denominator(settings)
-                    scope = hashlib.sha256(repr((side, branch.start, branch.end, cv.bin_mV,
-                                                 run.tab.labels.get("potential"), float(cv.voltage_V[0]))).encode()
-                                           ).hexdigest() + ":"
+                    source = (side, branch.start, branch.end, cv.bin_mV,
+                              run.tab.labels.get("potential"), float(cv.voltage_V[0]))
+                    if run.interpolation is not None:
+                        source += (run.interpolation, tuple(sorted(run.tab.excluded_voltage_rows)))
+                    scope = hashlib.sha256(repr(source).encode()).hexdigest() + ":"
                     add(cv.voltage_V, cv.dqdv * factor, cycle=cycle, branch=side, style=style,
-                        bin_width=cv.bin_mV, scope=scope)
+                        bin_width=cv.bin_mV, scope=scope, reconstructed=cv.reconstructed,
+                        interpolation=asdict(run.interpolation) if run.interpolation is not None else None)
         for entries, reason in ((unavailable, "branches unavailable"), (partial, "partial profiles or unsupported intervals"),
                                 (no_dqde, "dQ/dE withheld")):
             if entries:
@@ -438,7 +446,8 @@ def write_csv(path, data: ComparisonData, *, original=False):
         writer = csv.writer(handle)
         writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
                          "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded",
-                         "group", "sample_sd", "n_cells", "reference_discharge_mAh"))
+                         "group", "sample_sd", "n_cells", "reference_discharge_mAh",
+                         "linear_QV", "max_gap_mV", "max_excluded_rows", "interpolated_gap"))
         for trace in data.series:
             style = data.appearance.curves.get(trace.key)
             if not original and style is not None and not style.visible:
@@ -451,7 +460,11 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
                                  trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded, trace.group,
                                  trace.sd[index] if trace.sd is not None and np.isfinite(trace.sd[index]) else "",
-                                 trace.contributors[index] if trace.contributors else "", trace.reference_capacity_mAh))
+                                 trace.contributors[index] if trace.contributors else "", trace.reference_capacity_mAh,
+                                 trace.interpolation is not None if trace.plot == "differential" else "",
+                                 trace.interpolation["max_gap_mV"] if trace.interpolation else "",
+                                 trace.interpolation["max_excluded"] if trace.interpolation else "",
+                                 bool(trace.reconstructed[index]) if trace.reconstructed is not None else ""))
 
 
 def build_figure(data: ComparisonData, journal):
@@ -473,6 +486,11 @@ def build_figure(data: ComparisonData, journal):
                 marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                 markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                 markevery=options.every, alpha=options.opacity, label=label)
+        if trace.reconstructed is not None:
+            idx = trace.reconstructed & np.isfinite(trace.plotted_y)
+            if idx.any():
+                label = "Reconstructed" if "Reconstructed" not in ax.get_legend_handles_labels()[1] else None
+                ax.scatter(trace.x[idx], trace.plotted_y[idx], facecolors="none", edgecolors=color, s=12, label=label)
         if trace.sd is not None:
             ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=color, alpha=options.opacity)
         if appearance.show_excluded and trace.excluded.any():

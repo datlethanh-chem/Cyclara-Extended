@@ -16,7 +16,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
-                               QCheckBox)
+                               QCheckBox, QPushButton)
 
 from ..cycling import CAPACITY_UNITS, capacity_basis as basis_of, cumulative_charge, cycle_capacity
 from ..plotting import capacity_basis
@@ -437,12 +437,17 @@ class CapacityView(View):
 # ------------------------------------------------------------------ differential capacity
 
 class DifferentialView(View):
+    processingRequested = Signal()
     title = "Differential capacity"
 
     def __init__(self, parent=None, compact=False):
         super().__init__(parent)
         self.compact = compact
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0)
+        if not compact:
+            processing = QPushButton("dQ/dV processing…")
+            processing.clicked.connect(self.processingRequested)
+            lay.addWidget(processing, alignment=Qt.AlignLeft)
         self.plot = self.new_plot()
         lay.addWidget(self.plot)
 
@@ -475,15 +480,21 @@ class DifferentialView(View):
         for c, cv in curves:
             focus = c == self.focus
             item = pg.PlotDataItem(cv.dqdv, cv.voltage_V, pen=_pen(cols.get(c, t.muted), 2.4 if focus else 1.2,
-                                                                   Qt.DashLine if self.preview(c) else Qt.SolidLine))
+                                                                   Qt.DashLine if self.preview(c) else Qt.SolidLine), connect="finite")
             item.setZValue(10 if focus else 1)
+            if cv.reconstructed is not None and cv.reconstructed.any():
+                idx = cv.reconstructed
+                pi.plot(cv.dqdv[idx], cv.voltage_V[idx], pen=None, symbol="o", symbolSize=6,
+                        symbolBrush=None, symbolPen=cols.get(c, t.muted))
             pi.addItem(self.keep(item, cv.dqdv, cv.voltage_V))
             self._points.append((self.plot, cv.dqdv, cv.voltage_V,
                                  lambda k, c=c, cv=cv: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} {unit} "
                                                        f"at {cv.voltage_V[k]:.4f} V ({cv.bin_mV:g} mV bins)"))
         self.set_note([] if self.compact else
                       [f"Capacity interpolated on a {run.dqde_mv:g} mV grid; constant-voltage stages excluded; "
-                       "discharge left, charge right.", withheld_note(run, withheld, sym)])
+                       + ("open circles mark reconstructed bins. Gaps indicate insufficient support."
+                          if run.interpolation is not None else "discharge left, charge right."),
+                       withheld_note(run, withheld, sym)])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
 
@@ -1031,8 +1042,9 @@ class EvolutionView(View):
             return f"Cycle {c}: no {g.direction} dQ/d{sym} curve"
         if not np.isfinite(d):
             return f"Cycle {c}, {g.direction}: not measured at {v:.4f} V"
+        flag = ", includes reconstructed values" if g.reconstructed is not None and g.reconstructed[k, j] else ""
         return (f"Cycle {c}, {g.direction}: dQ/d{sym} {d:.4g} {capacity_unit(s)} V{SUP_M1} at {v:.4f} V "
-                f"(grid node, {g.bin_mV:g} mV bins)")
+                f"(grid node, {g.bin_mV:g} mV bins{flag})")
 
     def _hover(self, w, pos):
         if self.mode.currentData() != "map" or self.grid is None:

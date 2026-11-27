@@ -14,6 +14,7 @@ Rules carried over from the P12 interface work (U01, section 3):
 from __future__ import annotations
 
 import csv
+from bisect import bisect_left
 import hashlib
 import json
 import os
@@ -254,6 +255,10 @@ class Run:
     warnings: list[str] = field(default_factory=list)
     table: object = None              # the table as analysed: the potential column the answers call for
 
+    interpolation: differential.Interpolation | None = None
+    _curve_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    _cached_grid_points: int = field(default=0, repr=False, compare=False)
+
     @property
     def tab(self):
         return self.table if self.table is not None else self.loaded.tab
@@ -305,7 +310,19 @@ class Run:
             for br in (p.charge, p.discharge):
                 if br is None:
                     continue
-                cv = differential.curve(self.tab, self.seg, self.settings, br, c, self.dqde_mv)
+                if self.interpolation is None:
+                    cv = differential.curve(self.tab, self.seg, self.settings, br, c, self.dqde_mv)
+                else:
+                    key = (c, br.index, self.dqde_mv, self.interpolation)
+                    if key in self._curve_cache:
+                        cv = self._curve_cache[key]
+                    else:
+                        cv = differential.curve(self.tab, self.seg, self.settings, br, c, self.dqde_mv,
+                                                interpolation=self.interpolation)
+                        size = len(cv.voltage_V) if cv is not None else 0
+                        if len(self._curve_cache) < 1024 and self._cached_grid_points + size <= 2_000_000:
+                            self._curve_cache.setdefault(key, cv)
+                            self._cached_grid_points += size
                 if cv is not None:
                     out.append((c, cv))
                 else:
@@ -335,28 +352,47 @@ EC_LAB_DEFAULT_MASS_MG = 0.001          # what EC-Lab writes when the mass field
 
 def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde_mv: float = 10.0,
                  peak_pair_window_mV: float | None = None, *,
-                 excluded_voltage_rows: frozenset[int] = frozenset()) -> Run:
+                 excluded_voltage_rows: frozenset[int] = frozenset(),
+                 interpolation: differential.Interpolation | None = None,
+                 previous_run: Run | None = None) -> Run:
     """peak_pair_window_mV, when given, replaces s.peak_pair_window_mV in the run's copy of the settings."""
     if peak_pair_window_mV is not None:
         s = replace(s, peak_pair_window_mV=float(peak_pair_window_mV))
     w = getattr(s, "peak_pair_window_mV", differential.PEAK_PAIR_WINDOW_MV)
     if not (isinstance(w, (int, float)) and w == w and 0 < w < float("inf")):
         raise ValueError("the peak-pairing window must be a positive number of mV")
-    tab = with_potential(loaded.tab, s.potential_role)
-    seg = segment(tab, charge=s.charge, order=s.cycle_order, rest_current_a=s.rest_current_a)
-    tab = exclude_voltage(tab, excluded_voltage_rows)
-    an = analyse(tab, seg, s)
+    same_source = previous_run is not None and previous_run.loaded is loaded and previous_run.settings == s
+    same_mask = same_source and previous_run.tab.excluded_voltage_rows == excluded_voltage_rows
+    if same_mask:
+        tab, seg, an = previous_run.tab, previous_run.seg, previous_run.an
+    else:
+        original = with_potential(loaded.tab, s.potential_role)
+        seg = previous_run.seg if same_source else segment(
+            original, charge=s.charge, order=s.cycle_order, rest_current_a=s.rest_current_a)
+        tab = exclude_voltage(original, excluded_voltage_rows)
+        an = analyse(tab, seg, s)
     warnings = mass_warnings(loaded, s)
     if excluded_voltage_rows:
         warnings.append(f"Scientific voltage-only cleaning: {len(excluded_voltage_rows)} original rows excluded. "
                         "Charge and cycle boundaries use the original current and time. "
-                        "dQ/dE leaves gaps where voltage support is missing. Energy and voltage metrics "
-                        "requiring the missing measurements are withheld.")
+                        "Energy and voltage metrics requiring the missing measurements are withheld.")
     wanted = [int(x) for x in cycles.split(",") if x.strip()] if re.fullmatch(r"[\d,\s]*", cycles) \
         else parse_cycles(cycles, [p.index for p in seg.pairs])
     available = [p.index for p in seg.pairs]
     selected = [c for c in wanted if c in available] or available[:5]
-    return Run(loaded, replace(s), seg, an, selected, dqde_mv, warnings, tab)
+    run = Run(loaded, replace(s), seg, an, selected, dqde_mv, warnings, tab, interpolation)
+    if same_source and interpolation is not None and previous_run.interpolation == interpolation and previous_run.dqde_mv == dqde_mv:
+        changed = sorted(previous_run.tab.excluded_voltage_rows ^ excluded_voltage_rows)
+        untouched = set()
+        for branch in seg.branches:
+            index = bisect_left(changed, branch.start)
+            if index == len(changed) or changed[index] > branch.end:
+                untouched.add(branch.index)
+        run._curve_cache = {key: cv for key, cv in previous_run._curve_cache.copy().items() if key[1] in untouched}
+        run._cached_grid_points = sum(len(cv.voltage_V) for cv in run._curve_cache.values() if cv is not None)
+    if interpolation is not None:
+        run.plateaus()
+    return run
 
 
 # ---------------------------------------------------------------- exporting
@@ -406,7 +442,7 @@ class ExportOptions:
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
-            evolution_cycles: str = "all") -> dict:
+            evolution_cycles: str = "all", *, interpolation=None) -> dict:
     w = f"{peak_pair_window_mV:g}"
     return {
         "charge": "sum of instrument dq increments over supported edges when available, else trapezoid of sampled current (M01 point-linear)",
@@ -421,11 +457,15 @@ def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: f
                            "capacity-weighted mean of the plateau potentials",
         "mid_capacity_voltage": "potential interpolated at half of the branch capacity",
         "voltage_hysteresis": "average charge voltage minus average discharge voltage of the same cycle",
-        "dqde": f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid; constant-voltage stages excluded; charge positive, discharge negative; "
+        "dqde": (f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid in monotone "
+                 f"measurement-order sections. Cleaning-gap limits: {interpolation.max_gap_mV:g} mV "
+                 f"and {interpolation.max_excluded} consecutive excluded rows. Sign follows the potential direction."
+                 if interpolation is not None else
+                 f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid; constant-voltage stages excluded; charge positive, discharge negative; "
                 "none for a branch with a curve break (an interval where the time goes back or is invalid, a current is missing or "
                 "an error flag is set; a zero-duration interval is not one) or with a pause the instrument marked inside it, "
                 "counted between the branch's first and last row outside constant-voltage stages; "
-                + ("figure normalised by the common maximum (a.u.), CSV in real units" if dqde_units == "au" else "real units"),
+                + ("figure normalised by the common maximum (a.u.), CSV in real units" if dqde_units == "au" else "real units")),
         "dqde_peaks": "scipy find_peaks on |dQ/dE| with prominence >= 5 % of the branch maximum, the 6 most prominent per branch (a capped branch is marked); "
                       "descriptors of the measured curve at the applied rate, not equilibrium potentials; dqde_peaks.csv and dqde_pairs.csv cover every cycle, dqde_curves.csv the plotted ones",
         "dqde_peak_charge": "capacity under a peak = |Q(E_hi) - Q(E_lo)| of the capacity interpolated on the dQ/dE grid, on the branch's capacity basis; "
@@ -470,7 +510,7 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
     b = {}
     if tab.e is not None and seg.pairs:
         b["potential_capacity"] = lambda: plotting.voltage_capacity(tab, seg, s, sel, palette=o.palette, journal=j)
-        b["dqde"] = lambda: plotting.dqde(tab, seg, s, sel, bin_mV=run.dqde_mv, palette=o.palette, units=o.dqde_units, journal=j)
+        b["dqde"] = lambda: plotting.dqde(tab, seg, s, sel, bin_mV=run.dqde_mv, palette=o.palette, units=o.dqde_units, journal=j, processed=run.dqde_curves)
         # the evolution figures: availability from the pairs alone (no curve is computed until a figure is drawn)
         evo = run.all_cycles if getattr(o, "evolution_cycles", "all") == "all" else sel
         pairs = [p for p in seg.pairs if p.index in set(evo)]
@@ -485,7 +525,7 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
         b["capacity_efficiency"] = lambda: plotting.capacity_efficiency(an.cycles, s, ce_range=o.ce_range, journal=j)
         if s.energy_allowed and tab.e is not None:
             b["average_voltage"] = lambda: plotting.average_voltage(an.cycles, s, journal=j)
-            b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j)
+            b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j, processed=run.dqde_curves)
     return b
 
 
@@ -531,13 +571,19 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
         dq_objs = run.dqde_curves()
         for c, cv in dq_objs:
             crv.extend({"cycle": c, "branch": cv.branch, "direction": cv.direction, "potential_V": float(v),
-                        "dqde": float(d), "basis": cv.basis, "bin_mV": cv.bin_mV} for v, d in zip(cv.voltage_V, cv.dqdv))
+                        "dqde": float(d), "basis": cv.basis, "bin_mV": cv.bin_mV,
+                        "interpolated_gap": bool(cv.reconstructed[i]) if cv.reconstructed is not None else False}
+                       for i, (v, d) in enumerate(zip(cv.voltage_V, cv.dqdv)))
         write_csv(out / "dqde_curves.csv", crv)
         write_csv(out / "dqde_peaks.csv", plateaus.peak_rows())        # every cycle: presence needs them all
         write_csv(out / "dqde_pairs.csv", plateaus.pair_rows())
         evo = run.all_cycles if o.evolution_cycles == "all" else selected
+        grids = run.evolution_grids(evo)
         with open(out / "dqde_map.csv", "w", newline="") as fh:
-            csv.writer(fh).writerows(differential.grid_rows(run.evolution_grids(evo)))
+            csv.writer(fh).writerows(differential.grid_rows(grids))
+        if run.interpolation is not None:
+            with open(out / "dqde_map_interpolated.csv", "w", newline="") as fh:
+                csv.writer(fh).writerows(differential.grid_rows(grids, reconstruction=True))
         if o.origin:
             say("Writing the Origin folder")
             origin_export.write(out, tab, seg, an, s, selected, dq_objs, o.dqde_units, run.dqde_mv, o.ce_range)
@@ -570,10 +616,12 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
         "figure_style": {"journal": o.journal, "palette": o.palette, "ce_range": o.ce_range, "dqde_units": o.dqde_units,
                          "evolution_cycles": o.evolution_cycles},
         "differential": {"bin_mV": run.dqde_mv, "peak_pair_window_mV": run.peak_pair_window_mV,
+                         "interpolation": asdict(run.interpolation) if run.interpolation is not None else None,
                          "min_prominence_fraction": differential.MIN_PROMINENCE_FRACTION, "max_peaks": differential.MAX_PEAKS,
                          "peak_notes": plateaus.notes if plateaus is not None else []},
         "figure_checks": checks,
-        "methods": methods(s, run.dqde_mv, o.dqde_units, run.peak_pair_window_mV, o.evolution_cycles),
+        "methods": methods(s, run.dqde_mv, o.dqde_units, run.peak_pair_window_mV, o.evolution_cycles,
+                           interpolation=run.interpolation),
         "methods_paragraph": methods_text.paragraph(methods_text.Context(
             settings=s, run=run, dqde_mv=run.dqde_mv, dqde_units=o.dqde_units, file_name=run.loaded.path.name,
             profile_name=meta.get("profile") if meta else None, mass_warnings=tuple(run.warnings))),

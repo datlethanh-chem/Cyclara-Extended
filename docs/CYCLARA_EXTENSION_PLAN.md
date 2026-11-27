@@ -56,6 +56,12 @@ Use **Comparison → Analysis** to assign replicate groups, set discharge retent
 
 Measurements use adjacent valid profile points and report multiple crossings, plateaus and unsupported coordinates. Scientific cleaning gaps remain gaps, and display-only masks leave extraction and statistics intact. Figures use the same series, error bars and annotations. Publication export adds CSV files for configured group statistics, rate-stage summaries and measurements. Phase 5 can open earlier projects. Use Phase 5 or later to reopen projects saved with the new analysis settings.
 
+## Phase 5.5 — differential capacity processing
+
+Open **dQ/dV processing…** on the differential capacity view, in Figures, in Data Cleaning's **Compare dQ/dV** dialog, or under **Comparison → Plot tools**. The bin width is the voltage-grid spacing. The existing method is the default. **Linear Q(V) in measurement order** uses retained points within monotone, compatible parts of each branch. Turning on a maximum cleaning gap also requires a limit on consecutive excluded rows.
+
+Open circles mark derivative bins influenced by reconstruction, including nearby finite-difference stencils. CSV exports flag those bins. The selected mode also feeds the evolution plots and peak analysis, so reconstructed bins can affect peak descriptors. Neither mode changes transferred charge, the scientific mask or withheld non-differential metrics. Smaller grid spacing changes resolution and can increase visual noise. The implementation adds no smoothing algorithm. See [Dubarry and Anseán, Best practices for incremental capacity analysis](https://doi.org/10.3389/fenrg.2022.1023555).
+
 ## Phase 7 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

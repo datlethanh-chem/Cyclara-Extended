@@ -44,6 +44,7 @@ from .mapping import MappingPage
 from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Reactor, Ripple, Sweep, ThemeReveal,
                      animate)
 from .inspector import Inspector
+from .differential_controls import edit_differential
 from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, open_questions
 from .palette import Palette
 from .project_ui import ProjectUI
@@ -704,21 +705,25 @@ class MainWindow(QMainWindow):
         for n, cls in VIEWS:
             w = cls()
             w.focusRequested.connect(self.set_focus_cycle)
+            if hasattr(w, "processingRequested"):
+                w.processingRequested.connect(self._edit_differential)
             self.views.append(w)
             self.stack.addWidget(w)
         self.studio = FigureStudio()
         self.studio.exportRequested.connect(self.export)
         self.studio.status.connect(self._status)
+        self.studio.processingRequested.connect(self._edit_differential)
         self.stack.addWidget(self.studio)
         self.comparison = ComparisonView(self.open_records, self.undo, lambda: self.rec)
         self.comparison.publicationRequested.connect(self._comparison_figure)
         self.comparison.dataChanged.connect(self._comparison_updated)
         self.comparison.status.connect(self._status)
-        self.comparison.differentialRequested.connect(self._comparison_bin)
+        self.comparison.differentialRequested.connect(self.set_differential_settings)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.stack.addWidget(self.comparison)
         self.cleaning = CleaningView(self.undo, self.open_records)
         self.cleaning.applyRequested.connect(self._apply_cleaning)
+        self.cleaning.processingRequested.connect(self._edit_differential)
         self.cleaning.changed.connect(self._cleaning_changed)
         self.cleaning.status.connect(self._status)
         self.stack.addWidget(self.cleaning)
@@ -1465,7 +1470,8 @@ class MainWindow(QMainWindow):
             self._sync_busy()
         worker.start(worker.Job((rec.dataset_id, revision), workflow.analyse_file, rec.loaded,
                                 rec.effective_settings(), dqde_mv=rec.differential.bin_mV,
-                                excluded_voltage_rows=rec.voltage_exclusions),
+                                excluded_voltage_rows=rec.voltage_exclusions,
+                                interpolation=rec.differential.interpolation, previous_run=rec.run),
                      done=self._analysed, failed=self._analysis_failed)
         self._refresh_files()
 
@@ -1914,10 +1920,11 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self.project.changed()
 
-    def _comparison_bin(self, dataset_id, width):
-        rec = self.record_by_id(dataset_id)
-        if rec:
-            self.set_differential_settings(dataset_id, replace(rec.differential, bin_mV=width))
+    def _edit_differential(self):
+        if self.rec is not None:
+            settings = edit_differential(self, self.rec.differential)
+            if settings is not None:
+                self.set_differential_settings(self.rec.dataset_id, settings)
 
     def _comparison_figure(self):
         data = self.comparison.data()

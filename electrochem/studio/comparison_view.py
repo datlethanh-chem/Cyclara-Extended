@@ -1,6 +1,7 @@
 """The interactive comparison tab."""
 
 import csv
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from math import isfinite
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 
 from . import theme
+from .differential_controls import edit_differential
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
 from .quantitative import RateStage, validate_stages, write_rows
 from .strip import compress
@@ -29,7 +31,7 @@ class ComparisonView(QWidget):
     publicationRequested = Signal()
     dataChanged = Signal(object)
     status = Signal(str)
-    differentialRequested = Signal(str, float)
+    differentialRequested = Signal(str, object)
 
     def __init__(self, records, undo, active_record):
         super().__init__()
@@ -113,7 +115,7 @@ class ComparisonView(QWidget):
             ("Add annotation…", self._annotate),
             ("Clear annotations", lambda: self._change_appearance(annotations=[])),
             ("Reset appearance", self._reset_appearance),
-            ("dQ/dE bin width…", self._change_bin),
+            ("dQ/dV processing…", self._change_processing),
             ("Export original plotted values…", lambda: self._export_csv(original=True)),
         ):
             menu.addAction(title, action)
@@ -369,6 +371,11 @@ class ComparisonView(QWidget):
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
+            if options.visible and trace.reconstructed is not None:
+                mask = trace.reconstructed & np.isfinite(yy)
+                if mask.any():
+                    self.plot.plot(trace.x[mask], yy[mask], pen=None, symbol="o", symbolSize=6,
+                                   symbolBrush=None, symbolPen=shade)
             if options.visible and trace.sd is not None:
                 x = self._transform(trace.x, appearance.x)
                 y = self._transform(yy, appearance.y)
@@ -926,15 +933,20 @@ class ComparisonView(QWidget):
         if selected:
             QApplication.clipboard().setText("\n".join(selected))
 
-    def _change_bin(self):
+    def _change_processing(self):
         records = [rec for rec in self.records() if rec.valid_run() is not None]
         if not records:
             return
         choices = [f"{i + 1}. {rec.label}" for i, rec in enumerate(records)]
-        label, ok = QInputDialog.getItem(self, "Differential capacity", "Dataset", choices, editable=False)
+        enabled = [rec for rec in records if self.settings.members[rec.dataset_id].enabled]
+        shared = "All enabled datasets"
+        if len(enabled) > 1:
+            choices.append(shared)
+        label, ok = QInputDialog.getItem(self, "Differential capacity", "Apply processing to", choices, editable=False)
         if ok:
-            rec = records[choices.index(label)]
-            width, ok = QInputDialog.getDouble(self, "Differential capacity", "Potential bin width (mV)",
-                                                rec.differential.bin_mV, 0.1, 1000.0, 3)
-            if ok and width != rec.differential.bin_mV:
-                self.differentialRequested.emit(rec.dataset_id, width)
+            targets = enabled if label == shared else [records[choices.index(label)]]
+            settings = edit_differential(self, targets[0].differential)
+            if settings is not None:
+                for rec in targets:
+                    self.differentialRequested.emit(rec.dataset_id, replace(
+                        settings, peak_pair_window_mV=rec.differential.peak_pair_window_mV))

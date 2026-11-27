@@ -48,6 +48,19 @@ MAX_PEAKS = 6                        # per branch, the most prominent kept
 CAPACITY_UNIT_OF_BASIS = {"mAh/V": "mAh", "mAh/(g V)": "mAh/g", "mAh/(cm2 V)": "mAh/cm2"}
 
 
+@dataclass(frozen=True)
+class Interpolation:
+    """Opt-in time-ordered Q(V) processing. The existing bin width supplies the grid."""
+    max_gap_mV: float = 0.0
+    max_excluded: int = 3
+
+    def __post_init__(self):
+        if not np.isfinite(self.max_gap_mV) or not 0 <= self.max_gap_mV <= 1000:
+            raise ValueError("Maximum cleaning gap must be between 0 and 1000 mV")
+        if type(self.max_excluded) is not int or not 1 <= self.max_excluded <= 1000:
+            raise ValueError("Maximum excluded rows must be an integer between 1 and 1000")
+
+
 @dataclass
 class DqdvCurve:
     cycle: int
@@ -59,6 +72,9 @@ class DqdvCurve:
     bin_mV: float
     capacity: np.ndarray | None = None
     """Capacity interpolated on the grid (the function differentiated), on the capacity basis of `basis`."""
+
+    reconstructed: np.ndarray | None = None
+    """True where the derivative stencil used estimated capacity across a cleaning gap."""
 
     @property
     def capacity_unit(self) -> str:
@@ -88,7 +104,7 @@ class DqdvPeak:
     bin_mV: float
 
 
-def curve(tab, seg, s, branch, cycle, bin_mV=10.0) -> DqdvCurve | None:
+def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> DqdvCurve | None:
     """The branch's dQ/dE on a grid of bin_mV (M01 section 9.3), or None. A branch with a curve break (an
     interval where the time goes back, as at a tester's restart, or the current is missing, or the instrument
     flagged an error: segment.CURVE_BREAKS) or a pause the instrument marked inside it has none: its potential
@@ -106,6 +122,8 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0) -> DqdvCurve | None:
     elif kind == "areal":
         q = q / s.area_cm2; basis = "mAh/(cm2 V)"
     e = tab.e[branch.rows]
+    if interpolation is not None:
+        return _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
     if tab.excluded_voltage_rows and any(branch.start <= row <= branch.end for row in tab.excluded_voltage_rows):
         mode = tab.mode[branch.rows] if tab.mode is not None else None
         return _curve_with_voltage_gaps(e, q, mode, cycle, branch, bin_mV, basis)
@@ -175,6 +193,96 @@ def _curve_with_voltage_gaps(e, q, mode, cycle, branch, bin_mV, basis):
     if not np.isfinite(derivative).any():
         return None
     return DqdvCurve(cycle, branch.index, branch.direction, grid, derivative, basis, bin_mV, charge_at_grid)
+
+
+def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
+    """Interpolate monotone stretches in acquisition order and withhold ambiguous bins."""
+    mode = tab.mode[branch.rows] if tab.mode is not None else None
+    valid = np.isfinite(voltage) & np.isfinite(charge)
+    if mode is not None:
+        valid &= ~np.isin(mode, (2, 3))  # CV and rest
+    rows = np.flatnonzero(valid)
+    if rows.size < 3:
+        return None
+    v, q = voltage[rows], charge[rows]
+    # Branch names describe electrochemical charge/discharge, which can have
+    # inverted potential directions for a negative electrode referenced to Li.
+    if v[-1] == v[0]:
+        return None
+    ascending = v[-1] > v[0]
+    dv = np.diff(v)
+    compatible = seg.edges.supported[branch.start:branch.end].copy()
+    for column in (tab.ns, tab.mode):
+        if column is not None:
+            values = column[branch.rows]
+            compatible &= values[:-1] == values[1:]
+    n_excluded = np.diff(rows) - 1
+    prefix = np.r_[0, np.cumsum(~compatible)]
+    supported = np.diff(prefix[rows]) == 0
+    if np.any(n_excluded) and options.max_gap_mV > 0:
+        excluded = np.zeros(len(voltage), dtype=bool)
+        for row in tab.excluded_voltage_rows:
+            if branch.start <= row <= branch.end:
+                excluded[row - branch.start] = True
+        prefix = np.r_[0, np.cumsum(excluded)]
+        bridge = ((n_excluded <= options.max_excluded) & (np.diff(prefix[rows]) == n_excluded)
+                  & (np.abs(dv) * 1000 <= options.max_gap_mV + 1e-9))
+        supported &= (n_excluded == 0) | bridge
+    else:
+        supported &= n_excluded == 0
+    monotone = dv > 0 if ascending else dv < 0
+    supported &= monotone
+    if not np.isfinite(bin_mV) or bin_mV <= 0:
+        raise ValueError("Voltage interval must be finite and positive")
+    step = bin_mV / 1000
+    lo, hi = float(np.min(v)), float(np.max(v))
+    span = (hi - lo) / step
+    if not np.isfinite(span) or span > 100_000:
+        return None  # the voltage interval is too fine for this branch
+    grid = lo + step * np.arange(int(np.floor(span + 1e-9)) + 1)
+    qi = np.full(len(grid), np.nan)
+    owner = np.zeros(len(grid), dtype=int)
+    estimated = np.zeros(len(grid), dtype=bool)
+    # Refuse the voltage domains swept in reverse, including isolated
+    # reversals too short to produce a competing interpolated stretch.
+    reversed_edges = np.flatnonzero(~monotone)
+    lows = np.minimum(v[reversed_edges], v[reversed_edges + 1])
+    highs = np.maximum(v[reversed_edges], v[reversed_edges + 1])
+    occupancy = np.zeros(len(grid) + 1, dtype=int)
+    np.add.at(occupancy, np.searchsorted(grid, lows), 1)
+    np.add.at(occupancy, np.searchsorted(grid, highs, side="right"), -1)
+    ambiguous = np.cumsum(occupancy[:-1]) > 0
+
+    for index, (start, stop) in enumerate(_finite_sections(supported), 1):
+        indices = np.arange(start, stop + 1)
+        if not ascending:
+            indices = indices[::-1]
+        potential = v[indices]
+        a = np.searchsorted(grid, potential[0])
+        b = np.searchsorted(grid, potential[-1], side="right")
+        domain = slice(a, b)
+        free = owner[domain] == 0
+        owner[domain] = np.where(free, index, -1)
+        qi[domain] = np.where(free, np.interp(grid[domain], potential, q[indices]), np.nan)
+        for edge in np.flatnonzero(n_excluded[start:stop]) + start:
+            low, high = sorted(v[edge:edge + 2])
+            a, b = np.searchsorted(grid, [low, high])
+            estimated[max(0, a - 1):min(len(grid), b + 1)] = True
+
+    # Adjacent stretches cannot share a difference stencil, even when the grid
+    # is too coarse to contain a point in the gap.
+    joined = (owner[1:] > 0) & (owner[:-1] > 0) & (owner[1:] != owner[:-1])
+    qi[np.flatnonzero(joined) + 1] = np.nan
+    qi[ambiguous] = np.nan
+    d = np.full(len(grid), np.nan)
+    for start, stop in _finite_sections(np.isfinite(qi)):
+        if stop - start >= 3:
+            d[start:stop] = np.gradient(qi[start:stop], grid[start:stop])
+        else:
+            qi[start:stop] = np.nan
+    if not np.isfinite(d).any():
+        return None
+    return DqdvCurve(cycle, branch.index, branch.direction, grid, d, basis, bin_mV, qi, estimated & np.isfinite(d))
 
 
 def _find(c: DqdvCurve, min_prominence_fraction):
@@ -543,6 +651,9 @@ def plateau_analysis(curves, window_mV: float = PEAK_PAIR_WINDOW_MV,
                            else f"the {other} branch of this cycle has no dQ/dE curve" if (c, other) in withheld
                            else f"no {other} branch in this cycle")
                 t = member[id(p)]
+                peak_note = note
+                if cv.reconstructed is not None and np.any(cv.reconstructed & (cv.voltage_V >= lo) & (cv.voltage_V <= hi)):
+                    peak_note = " ".join(filter(None, (note, "Peak window includes reconstructed derivative bins.")))
                 rows.append(PlateauPeak(
                     cycle=c, branch=p.branch, direction=p.direction, peak=p.peak, voltage_V=p.voltage_V, dqdv=p.dqdv,
                     prominence=p.prominence, width_V=p.width_V, basis=p.basis, bin_mV=p.bin_mV,
@@ -554,7 +665,7 @@ def plateau_analysis(curves, window_mV: float = PEAK_PAIR_WINDOW_MV,
                     pairing=status, pairing_note=why, pair_window_mV=window_mV, track=t.track,
                     cycles_seen=cycle_ranges(t.cycles, known),
                     evolution=evolution_text(t, analysed[cv.direction], known),
-                    peaks_found=n, peaks_reported=len(pk), capped=n > len(pk), peaks_note=note,
+                    peaks_found=n, peaks_reported=len(pk), capped=n > len(pk), peaks_note=peak_note,
                     no_curve_cycles=gaps[cv.direction]))
     notes = []
     if cycles and not pair_rows and any(by_branch.get((c, "charge")) and by_branch.get((c, "discharge")) for c in cycles):
@@ -606,6 +717,8 @@ class DqdeGrid:
     basis: str
     bin_mV: float
 
+    reconstructed: np.ndarray | None = None
+
     def filled(self, first: int | None = None, last: int | None = None) -> "DqdeGrid":
         """Every integer cycle from the first to the last, NaN rows where a cycle has no curve: rows then sit at
         their cycle numbers, so a missing or unselected cycle shows as a gap, never as a neighbour's data.
@@ -617,8 +730,13 @@ class DqdeGrid:
         hi = hi if last is None else max(hi, int(last))
         full = np.arange(lo, hi + 1)
         z = np.full((len(full), len(self.voltage_V)), np.nan)
-        z[np.searchsorted(full, self.cycles)] = self.dqde
-        return DqdeGrid(self.direction, full, self.voltage_V, z, self.basis, self.bin_mV)
+        indices = np.searchsorted(full, self.cycles)
+        z[indices] = self.dqde
+        flags = None
+        if self.reconstructed is not None:
+            flags = np.zeros(z.shape, dtype=bool)
+            flags[indices] = self.reconstructed
+        return DqdeGrid(self.direction, full, self.voltage_V, z, self.basis, self.bin_mV, flags)
 
     def value(self, cycle: int, voltage: float):
         """(grid voltage, dQ/dE) of the node nearest `voltage` in `cycle`, or None."""
@@ -649,14 +767,17 @@ def evolution_grid(curves, direction: str) -> DqdeGrid | None:
     j0, j1 = int(np.ceil(lo / step - 1e-9)), int(np.floor(hi / step + 1e-9))
     grid = np.round(np.arange(j0, j1 + 1) * step, 12)
     z = np.full((len(mine), len(grid)), np.nan)
+    flags = np.zeros(z.shape, dtype=bool) if any(cv.reconstructed is not None for _, cv in mine) else None
     for k, (_, cv) in enumerate(mine):
         v = np.asarray(cv.voltage_V, float)
         inside = (grid >= v[0] - 1e-12) & (grid <= v[-1] + 1e-12)
         z[k, inside] = np.interp(grid[inside], v, np.asarray(cv.dqdv, float))
-    return DqdeGrid(direction, np.array([c for c, _ in mine], int), grid, z, mine[0][1].basis, mine[0][1].bin_mV)
+        if cv.reconstructed is not None:
+            flags[k, inside] = (np.interp(grid[inside], v, cv.reconstructed) > 0) & np.isfinite(z[k, inside])
+    return DqdeGrid(direction, np.array([c for c, _ in mine], int), grid, z, mine[0][1].basis, mine[0][1].bin_mV, flags)
 
 
-def grid_rows(grids) -> list[list]:
+def grid_rows(grids, *, reconstruction=False) -> list[list]:
     """dqde_map.csv: a header row (cycle, direction, basis, then one column per potential in V) and one row per
     cycle and direction, signed real units, empty where the branch was not measured."""
     grids = [g for g in grids if g is not None]
@@ -669,8 +790,9 @@ def grid_rows(grids) -> list[list]:
     for g in grids:
         for k, c in enumerate(g.cycles):
             row = [""] * len(volts)
-            for v, d in zip(g.voltage_V, g.dqde[k]):
+            for j, (v, d) in enumerate(zip(g.voltage_V, g.dqde[k])):
                 if np.isfinite(d):
-                    row[col[round(float(v), 9)]] = repr(float(d))
+                    row[col[round(float(v), 9)]] = (int(g.reconstructed[k, j]) if reconstruction and g.reconstructed is not None
+                                                   else 0 if reconstruction else repr(float(d)))
             out.append([int(c), g.direction, g.basis] + row)
     return out

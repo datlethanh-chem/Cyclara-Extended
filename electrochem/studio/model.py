@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
-from ..differential import PEAK_PAIR_WINDOW_MV
+from ..differential import Interpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
 
@@ -163,7 +163,20 @@ class DifferentialSettings:
     bin_mV: float = 10.0
     peak_pair_window_mV: float = PEAK_PAIR_WINDOW_MV
 
+    method: str = "existing"
+    max_gap_mV: float = 0.0
+    max_excluded: int = 3
+
+    @property
+    def interpolation(self):
+        return Interpolation(self.max_gap_mV, self.max_excluded) if self.method == "linear" else None
+
     def __post_init__(self):
+        if self.method not in {"existing", "linear"}:
+            raise ValueError("Unknown differential capacity method")
+        Interpolation(self.max_gap_mV, self.max_excluded)
+        if self.method == "linear" and not 0.1 <= self.bin_mV <= 1000:
+            raise ValueError("The linear voltage grid must be between 0.1 and 1000 mV")
         for value in (self.bin_mV, self.peak_pair_window_mV):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Differential settings must be finite and greater than zero")
@@ -268,7 +281,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
         """A result is shown only for the inputs it was computed from (U01 decision 10)."""
         return (self.run is not None and not self.analysis_error and self.run.loaded is self.loaded
                 and self.run.tab.excluded_voltage_rows == self.voltage_exclusions
-                and self.run_settings == self.effective_settings() and self.run.dqde_mv == self.differential.bin_mV)
+                and self.run_settings == self.effective_settings() and self.run.dqde_mv == self.differential.bin_mV
+                and self.run.interpolation == self.differential.interpolation)
 
     def available_cycles(self) -> list[int]:
         return [p.index for p in self.run.seg.pairs] if self.run else []

@@ -70,6 +70,9 @@ class ScientificAnswers(Model):
 class Processing(Model):
     bin_mV: Positive
     peak_pair_window_mV: Positive
+    method: Literal["existing", "linear"] = "existing"
+    max_gap_mV: Annotated[float, Field(ge=0, le=1000, allow_inf_nan=False)] = 0.0
+    max_excluded: Annotated[int, Field(ge=1, le=1000)] = 3
 
 
 class Dataset(Model):
@@ -354,7 +357,8 @@ def load_archive(path: Path):
                     rec.run_settings = rec.effective_settings()
                     try:
                         rec.run = workflow.analyse_file(loaded, rec.run_settings, dqde_mv=rec.differential.bin_mV,
-                                                        excluded_voltage_rows=rec.voltage_exclusions)
+                                                        excluded_voltage_rows=rec.voltage_exclusions,
+                                                        interpolation=rec.differential.interpolation)
                         rec.run.selected = rec.selected_cycles()
                     except (ValueError, RuntimeError) as exc:
                         rec.analysis_error = str(exc)
