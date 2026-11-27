@@ -8,6 +8,7 @@ figure at a time (pyplot keeps global state, so a lock serialises it).
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 import threading
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -228,20 +229,19 @@ class FigureStudio(QWidget):
                                       dqde_units=self.dq.currentData(), origin=self.origin.isChecked(),
                                       journal=self.journal.currentData(), evolution_cycles=self.evo.currentData())
 
-    def _key(self, rec):
-        return id(rec)
-
     def _ticked(self, it):
         if self.rec is not None:
-            self.ticks.setdefault(self._key(self.rec), {})[it.data(Qt.UserRole)] = it.checkState() == Qt.Checked
+            self.ticks.setdefault(self.rec.dataset_id, {})[it.data(Qt.UserRole)] = it.checkState() == Qt.Checked
         self._sync_export()
 
     def show_record(self, rec):
+        self._token += 1
+        switched = self.rec is not rec
         self.rec = rec
         self.list.blockSignals(True)
         self.list.clear()
         avail = workflow.figure_builders(rec.run, self.options()) if rec and rec.run else {}
-        kept = self.ticks.get(self._key(rec), {}) if rec else {}
+        kept = self.ticks.get(rec.dataset_id, {}) if rec else {}
         for name in ORDER:
             it = QListWidgetItem(NAMES[name])
             it.setData(Qt.UserRole, name)
@@ -255,8 +255,8 @@ class FigureStudio(QWidget):
                 it.setText(NAMES[name] + f"  ({self._short_why(rec)})")
             self.list.addItem(it)
         self.list.blockSignals(False)
-        if not avail:
-            self._clear(self._why_missing(None, rec))
+        if not avail or switched:
+            self._clear(None if avail else self._why_missing(None, rec))
         names = [n for n in ORDER if n in avail]
         self.current = self.picked if self.picked in names else (names[0] if names else None)
         if self.current:
@@ -279,7 +279,6 @@ class FigureStudio(QWidget):
 
     def _clear(self, why):
         """Nothing can be drawn for this record: no figure of another file stays on the sheet (r20)."""
-        self._token += 1                          # a render still running for the previous record is dropped
         self.sheet.setPixmap(QPixmap())
         self.sheet.setText(why or "")
         self.sheet.setFixedSize(QSize(420, 120))
@@ -354,7 +353,8 @@ class FigureStudio(QWidget):
         dpi = ppm * 25.4 * zoom * dpr
         self._scale = (ppm, calibrated, zoom)
         self.status.emit(f"Drawing {NAMES[self.current].lower()}…")
-        worker.start(worker.Job(token, render, self.rec.run, self.options(), self.current, dpi),
+        run = replace(self.rec.run, selected=self.rec.selected_cycles())
+        worker.start(worker.Job(token, render, run, self.options(), self.current, dpi),
                      done=self._rendered, failed=self._failed)
 
     def _rendered(self, token, out):

@@ -189,7 +189,8 @@ class Inspector(QScrollArea):
                     check(ed, commit=False)
         name = pend.get("focus")
         if name:
-            QTimer.singleShot(0, lambda: self._refocus(name))
+            inner = self.inner
+            QTimer.singleShot(0, self, lambda: self._refocus(name) if self.inner is inner else None)
 
     def _refocus(self, name):
         w = self.inner.findChild(QWidget, name)
@@ -221,7 +222,7 @@ class Inspector(QScrollArea):
         self.rec = rec
         self._fresh()
         if same:
-            QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(bar))
+            QTimer.singleShot(0, self, lambda: self.verticalScrollBar().setValue(bar) if self.rec is rec else None)
         self.first_open = None
         if rec is None:
             self.lay.addWidget(_label("Open a file to see what it holds.", "secondary"))
@@ -354,8 +355,9 @@ class Inspector(QScrollArea):
             ed.setPlaceholderText("for example Li+/Li or Na+/Na")
             ed.setAccessibleName("Reference electrode")
             lab.setBuddy(ed)
-            ed.editingFinished.connect(lambda ed=ed: self.answersChanged.emit({"reference": ed.text().strip()})
-                                       if ed.text().strip() != (self.rec.answers.reference if self.rec else "") else None)
+            inner = self.inner
+            ed.editingFinished.connect(lambda: self.answersChanged.emit({"reference": ed.text().strip()})
+                                       if self.inner is inner and ed.text().strip() != rec.answers.reference else None)
             row.addWidget(lab); row.addWidget(ed, 1)
             card.body.addLayout(row)
             if rec.answers.reference.strip():
@@ -375,7 +377,12 @@ class Inspector(QScrollArea):
         err = _label("", "error")
         err.hide()
 
+        inner = self.inner
+        rec = self.rec
+
         def validate(ed=ed, err=err, commit=True):
+            if self.inner is not inner:
+                return
             try:
                 v = parse_number(ed.text())
                 if v is not None and v <= 0:
@@ -398,9 +405,8 @@ class Inspector(QScrollArea):
                 return
             if integer and v is None:
                 v = 1                                  # an empty reference cycle means the first cycle
-            cur = getattr(self.rec.answers, key) if self.rec else None
-            extra = {k: x for k, x in (also or {}).items() if v is not None and self.rec
-                     and getattr(self.rec.answers, k) != x}
+            cur = getattr(rec.answers, key)
+            extra = {k: x for k, x in (also or {}).items() if v is not None and getattr(rec.answers, k) != x}
             if v != cur or extra:
                 ed.setProperty("committed", ed.text())
                 self.answersChanged.emit({key: v, **extra})

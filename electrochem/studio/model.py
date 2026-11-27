@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import math
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from uuid import uuid4
 
+from ..differential import PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
 
@@ -152,6 +155,20 @@ def open_questions(a: Answers, loaded: Loaded | None, run: Run | None = None) ->
 
 # ------------------------------------------------------------------ records
 
+DATASET_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#332288")
+
+
+@dataclass(frozen=True)
+class DifferentialSettings:
+    bin_mV: float = 10.0
+    peak_pair_window_mV: float = PEAK_PAIR_WINDOW_MV
+
+    def __post_init__(self):
+        for value in (self.bin_mV, self.peak_pair_window_mV):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Differential settings must be finite and greater than zero")
+
+
 @dataclass(eq=False)          # a record is one opened file: compared by identity, never field by field
 class Record:                 # (field comparison reaches numpy arrays and raises; review finding r17)
     path: Path
@@ -169,9 +186,58 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     profile: object = None
     """The readers.ImportProfile the file was read with, for a file from another instrument."""
 
+    dataset_id: str = field(default_factory=lambda: str(uuid4()), kw_only=True)
+    display_label: str = field(default="", kw_only=True)
+    color: str | None = field(default=None, kw_only=True)
+    default_color: str = field(default=DATASET_COLORS[0], kw_only=True)
+    differential: DifferentialSettings = field(default_factory=DifferentialSettings, kw_only=True)
+    _analysis_revision: int = field(default=0, init=False)
+    _analysis_job: int | None = field(default=None, init=False)
+    _cycles_explicit: bool = field(default=False, init=False)
+
+    @property
+    def source_name(self) -> str:
+        return self.path.name
+
+    @property
+    def source_fingerprint(self) -> str | None:
+        return self.loaded.tab.source_sha256 if self.loaded and self.loaded.tab is not None else None
+
+    @property
+    def import_mapping(self) -> dict | None:
+        return deepcopy(self.loaded.meta.get("import_profile")) if self.loaded is not None else None
+
+    @property
+    def display_color(self) -> str:
+        return self.color or self.default_color
+
+    def effective_settings(self) -> Settings:
+        return replace(settings_for(self.answers), peak_pair_window_mV=self.differential.peak_pair_window_mV)
+
+    @property
+    def analysis_status(self) -> str:
+        if self.error or self.analysis_error:
+            return "failed"
+        if self.current:
+            return "valid"
+        if self.run is not None:
+            return "stale"
+        if self.analysing or self.loaded is None:
+            return "pending"
+        return "unavailable"
+
+    def valid_run(self) -> Run | None:
+        """Borrow the current results for read-only use, including from inactive records."""
+        return self.run if self.current else None
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        run = self.valid_run()
+        return tuple(run.warnings) if run is not None else ()
+
     @property
     def label(self) -> str:
-        return self.path.stem
+        return self.display_label or self.path.stem
 
     @property
     def needs_mapping(self) -> bool:
@@ -197,7 +263,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     @property
     def current(self) -> bool:
         """A result is shown only for the inputs it was computed from (U01 decision 10)."""
-        return self.run is not None and self.run_settings == settings_for(self.answers)
+        return (self.run is not None and not self.analysis_error and self.run.loaded is self.loaded
+                and self.run_settings == self.effective_settings() and self.run.dqde_mv == self.differential.bin_mV)
 
     def available_cycles(self) -> list[int]:
         return [p.index for p in self.run.seg.pairs] if self.run else []
@@ -208,7 +275,7 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     def selected_cycles(self) -> list[int]:
         av = self.available_cycles()
         sel = parse_cycles(self.cycles_spec, av)
-        return sel or av[:5]
+        return sel if self._cycles_explicit else (sel or av[:5])
 
 
 # ------------------------------------------------------------------ value states

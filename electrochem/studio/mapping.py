@@ -128,7 +128,10 @@ class MappingPage(QWidget):
 
     def show_record(self, rec):
         self.rec = rec
+        self._job = None
         self._checked = None; self._loaded = None
+        if rec is None:
+            return
         prop = rec.proposal
         self.heading.setText(f"Map the columns of {rec.path.name}")
         self._fill_grid(prop)
@@ -457,13 +460,23 @@ class MappingPage(QWidget):
         self._restyle_report()
         self.check_btn.setEnabled(False)
         key = prof.model_dump_json()
-        self._job = worker.start(worker.Job((self.rec, key), workflow.open_with_profile, self.rec.path, prof),
-                                 done=self._checked_ok, failed=self._checked_failed)
+        token = (self.rec.dataset_id, key, object())
+        self._job = token
+        worker.start(worker.Job(token, workflow.open_with_profile, self.rec.path, prof),
+                     done=self._checked_ok, failed=self._checked_failed)
+
+    def _finish_check(self, token):
+        if token is not self._job:
+            return False
+        self._job = None
+        self.check_btn.setEnabled(True)
+        try:
+            return self.profile().model_dump_json() == token[1]
+        except ValueError:
+            return False
 
     def _checked_ok(self, token, loaded):
-        rec, key = token
-        self.check_btn.setEnabled(True)
-        if rec is not self.rec:
+        if not self._finish_check(token):
             return
         rep = loaded.meta["import_report"]
         cv = rep.get("counter_vs_integral") or {}
@@ -483,13 +496,11 @@ class MappingPage(QWidget):
         lines.append("The mapping passed. Open the file, or correct something and check again.")
         self.report.setText("\n".join(lines)); self.report.setProperty("role", "ok" if not warns else "provisional")
         self._restyle_report()
-        self._checked = key; self._loaded = loaded
+        self._checked = token[1]; self._loaded = loaded
         self.use_btn.setEnabled(True)
 
     def _checked_failed(self, token, msg, tb):
-        rec, key = token
-        self.check_btn.setEnabled(True)
-        if rec is not self.rec:
+        if not self._finish_check(token):
             return
         self.report.setText(msg); self.report.setProperty("role", "error"); self._restyle_report()
         self._checked = None; self._loaded = None

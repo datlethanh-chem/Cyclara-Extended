@@ -13,6 +13,7 @@ background; a result is shown only for the answers it was computed from.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -20,11 +21,12 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QProcess, QProcessEnvironment, QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap,
+from PySide6.QtCore import (QEasingCurve, QEvent, QProcess, QProcessEnvironment, QRectF, QSettings, QSignalBlocker,
+                            QSize, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap,
                            QUndoCommand, QUndoStack)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
@@ -40,7 +42,7 @@ from .mapping import MappingPage
 from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Reactor, Ripple, Sweep, ThemeReveal,
                      animate)
 from .inspector import Inspector
-from .model import Answers, Record, open_questions, settings_for
+from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, open_questions
 from .palette import Palette
 from .strip import CycleStrip, compress
 from .tables import Results
@@ -65,23 +67,31 @@ class AnswerCommand(QUndoCommand):
         old = {k: getattr(rec.answers, k) for k in new}
         names = ", ".join(k.replace("_", " ") for k in new)
         super().__init__(text or f"Set {names}")
-        self.win, self.rec, self.old, self.new = win, rec, old, new
+        self.win, self.dataset_id, self.old, self.new = win, rec.dataset_id, old, dict(new)
         self.restore = restore                   # restoring a session's answers: the inspector says so
         self._given = False
 
     def redo(self):
+        rec = self.win.record_by_id(self.dataset_id)
+        if rec is None:
+            self.setObsolete(True)
+            return
         if self._given:
-            self.win._bring_forward(self.rec)
+            self.win._bring_forward(rec)
         self._given = True
         if self.restore:
-            self.rec.restored = True
-        self.win._apply_answers(self.rec, self.new)
+            rec.restored = True
+        self.win._apply_answers(rec, self.new)
 
     def undo(self):
-        self.win._bring_forward(self.rec)
+        rec = self.win.record_by_id(self.dataset_id)
+        if rec is None:
+            self.setObsolete(True)
+            return
+        self.win._bring_forward(rec)
         if self.restore:
-            self.rec.restored = False
-        self.win._apply_answers(self.rec, self.old, undo=True)
+            rec.restored = False
+        self.win._apply_answers(rec, self.old, undo=True)
 
 
 # ------------------------------------------------------------------ small pieces
@@ -497,6 +507,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings(store, "studio")
         self.records: list[Record] = []
+        self._next_color = 0
+        self._exports = 0
         self.rec: Record | None = None
         self._ingesting: Record | None = None      # the file the reading screen is telling about
         self._intro: Ignition | None = None
@@ -821,6 +833,9 @@ class MainWindow(QMainWindow):
         act("folder", "Open a folder…", "Ctrl+Shift+O", lambda: self.open_folder())
         act("export", "Export figures and tables…", "Ctrl+E", lambda: self.export(None))
         act("close", "Close the selected file", QKeySequence.Close, lambda: self.close_record())
+        act("close_all", "Close all files", "", self.close_all_records)
+        act("rename_dataset", "Rename the selected dataset…", "", lambda: self._rename_dataset(self.rec))
+        act("dataset_color", "Choose a color for the selected dataset…", "", lambda: self._choose_dataset_color(self.rec))
         act("quit", "Exit" if platform_support.IS_WINDOWS else f"Quit {APP_NAME}", QKeySequence.Quit,
             lambda: self.close(), role=QAction.QuitRole, palette=False)
         undo = self.undo.createUndoAction(self, "Undo")
@@ -875,7 +890,7 @@ class MainWindow(QMainWindow):
         self.recent_menu = styled_menu(f.addMenu("Open recent"))
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         f.addSeparator(); f.addAction(A["export"])
-        f.addSeparator(); f.addAction(A["close"])
+        f.addSeparator(); f.addActions([A["rename_dataset"], A["dataset_color"], A["close"], A["close_all"]])
         f.addSeparator(); f.addAction(A["quit"])
         e = styled_menu(mb.addMenu("&Edit"))
         e.addActions([A["undo"], A["redo"]]); e.addSeparator()
@@ -952,12 +967,12 @@ class MainWindow(QMainWindow):
         if rec is None or rec.loaded is None:
             return methods_text.Context()
         run = rec.run
-        s = rec.run_settings if (run is not None and rec.run_settings is not None) else settings_for(rec.answers)
+        s = rec.run_settings if (run is not None and rec.run_settings is not None) else rec.effective_settings()
         # rec.profile holds the profile's name (meta["profile"]); reading .name from it gave None, so the methods
         # window never named the profile a file was read with
         prof = rec.profile if isinstance(rec.profile, str) else getattr(rec.profile, "name", None)
         return methods_text.Context(
-            settings=s, run=run, dqde_mv=run.dqde_mv if run is not None else 10.0,
+            settings=s, run=run, dqde_mv=run.dqde_mv if run is not None else rec.differential.bin_mV,
             dqde_units=self.studio.dq.currentData() if hasattr(self.studio, "dq") else "au",
             file_name=rec.path.name, profile_name=prof,
             mass_warnings=tuple(run.warnings) if run is not None else ())
@@ -1173,7 +1188,13 @@ class MainWindow(QMainWindow):
         for msg in skipped:
             self.results.activity.log(f"Skipped {msg}")
         opened = {r.path.resolve(): r for r in self.records}
-        new = [p for p in paths if p.resolve() not in opened]
+        seen = set(opened)
+        new = []
+        for path in paths:
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                new.append(path)
         if not new:
             if paths:
                 self._refresh_files(select=opened[paths[0].resolve()])
@@ -1187,7 +1208,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("last_dir", str(new[0].parent))
         recs = []
         for p in new:
-            rec = Record(p)
+            rec = Record(p, default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)])
+            self._next_color += 1
             self.records.append(rec)
             recs.append(rec)
             self.results.activity.log(f"Opening {p.name}")
@@ -1230,7 +1252,7 @@ class MainWindow(QMainWindow):
             self._refresh_files()
             if rec is self.rec:
                 self._show_record()
-            self._busy(any(r.loaded is None and not r.error for r in self.records))
+            self._sync_busy()
             return
         rec.proposal = None
         if loaded.meta.get("profile"):
@@ -1273,9 +1295,17 @@ class MainWindow(QMainWindow):
         if rec is self.rec:
             self._show_record()
 
+    @staticmethod
+    def _source_answers_key(rec):
+        path_digest = hashlib.sha256(os.fsencode(os.path.normcase(rec.path.resolve()))).hexdigest()
+        return f"source-answers/{rec.source_fingerprint}/{path_digest}"
+
     def _restore_answers(self, rec) -> bool:
         """Answers given for these exact bytes in an earlier session come back as one undo step."""
-        saved = self.settings.value(f"answers/{rec.loaded.tab.source_sha256}")
+        saved = self.settings.value(self._source_answers_key(rec))
+        if not saved and not any(other is not rec and other.source_fingerprint == rec.source_fingerprint
+                                 for other in self.records):
+            saved = self.settings.value(f"answers/{rec.source_fingerprint}")
         if not saved:
             return False
         try:
@@ -1296,7 +1326,7 @@ class MainWindow(QMainWindow):
     def _mapping_confirmed(self, rec, loaded, profile, save_name, instrument):
         """The import review step passed its check: open the file with that mapping, and remember the
         instrument when asked, so the next file with these columns opens without questions."""
-        if rec not in self.records:
+        if rec not in self.records or not rec.needs_mapping:
             return
         if save_name:
             from ..readers import Registry
@@ -1313,6 +1343,8 @@ class MainWindow(QMainWindow):
         self._opened(rec, loaded)
 
     def _open_failed(self, rec, msg, tb):
+        if rec not in self.records:
+            return
         rec.error = msg
         self.results.activity.log(f"Could not read {rec.path.name}: {msg}")
         self._log_error(tb)
@@ -1322,7 +1354,7 @@ class MainWindow(QMainWindow):
         self._refresh_files()
         if rec is self.rec:
             self._show_record()
-        self._busy(any(r.loaded is None and not r.error for r in self.records))
+        self._sync_busy()
 
     # ---------------------------------------------------------------- the reading screen
     def _ingest_finish(self, rec):
@@ -1345,33 +1377,60 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- analysis
     def request_analysis(self, rec):
-        if rec is None or rec.loaded is None or rec.loaded.tab is None:
+        if rec not in self.records or rec.loaded is None or rec.loaded.tab is None:
             return
-        if rec.analysing:
-            rec._again = True
-            return
+        rec._analysis_revision += 1
+        if not rec.analysing:
+            self._start_analysis(rec)
+
+    def set_differential_settings(self, dataset_id: str, settings: DifferentialSettings):
+        """Set per-dataset differential inputs using the existing analysis workflow."""
+        rec = self.record_by_id(dataset_id)
+        if rec is not None and settings != rec.differential:
+            rec.differential = settings
+            self.request_analysis(rec)
+            if rec is self.rec:
+                self._show_record()
+
+    def _start_analysis(self, rec):
+        revision = rec._analysis_revision
+        rec._analysis_job = revision
         rec.analysing = True
-        rec._again = False
-        s = settings_for(rec.answers)
-        self._busy(True, f"Analysing {rec.path.name}…")
-        worker.start(worker.Job((rec, s), workflow.analyse_file, rec.loaded, s),
+        rec.analysis_error = None
+        if rec is self.rec:
+            self._busy(True, f"Analysing {rec.path.name}…")
+        else:
+            self._sync_busy()
+        worker.start(worker.Job((rec.dataset_id, revision), workflow.analyse_file, rec.loaded,
+                                rec.effective_settings(), dqde_mv=rec.differential.bin_mV),
                      done=self._analysed, failed=self._analysis_failed)
         self._refresh_files()
 
-    def _analysed(self, token, run):
-        rec, s = token
+    def _finish_analysis_job(self, token):
+        dataset_id, revision = token
+        rec = self.record_by_id(dataset_id)
+        if rec is None or revision != rec._analysis_job:
+            return None
+        rec._analysis_job = None
         rec.analysing = False
-        if s == settings_for(rec.answers):
-            first = rec.run is None
-            rec.run, rec.run_settings, rec.analysis_error = run, s, None
-            if first:
-                av = rec.available_cycles()
-                rec.focus_cycle = rec.selected_cycles()[0] if av else None
-                if self._ingesting is rec:
-                    self._tell_segmentation(rec)
-        if getattr(rec, "_again", False) or s != settings_for(rec.answers):
-            self.request_analysis(rec)                       # inputs changed meanwhile: analyse the current ones
-        self._busy(any(r.analysing or (r.loaded is None and not r.error) for r in self.records))
+        if revision != rec._analysis_revision:
+            self._start_analysis(rec)
+            return None
+        return rec
+
+    def _analysed(self, token, run):
+        rec = self._finish_analysis_job(token)
+        if rec is None:
+            return
+        first = rec.run is None
+        rec.run, rec.run_settings = run, replace(run.settings)
+        selected = rec.selected_cycles()
+        run.selected = selected
+        if rec.focus_cycle not in rec.available_cycles():
+            rec.focus_cycle = selected[0] if selected else None
+        if first and self._ingesting is rec:
+            self._tell_segmentation(rec)
+        self._sync_busy()
         self._refresh_files()
         if rec is self.rec:
             self._show_record()
@@ -1382,7 +1441,8 @@ class MainWindow(QMainWindow):
         if rec in self.records and rec.loaded is None and not rec.error:
             if self._ingesting is rec:
                 self.ingest.progress(msg)
-            self._status(f"{msg}: {rec.path.name}")
+            if self.rec is rec:
+                self._status(f"{msg}: {rec.path.name}")
 
     def _tell_segmentation(self, rec):
         seg, sm = rec.run.seg, rec.run.an.summary
@@ -1397,15 +1457,16 @@ class MainWindow(QMainWindow):
         self._ingest_finish(rec)
 
     def _analysis_failed(self, token, msg, tb):
-        rec, s = token
-        rec.analysing = False
+        rec = self._finish_analysis_job(token)
+        if rec is None:
+            return
         rec.analysis_error = msg
         self.results.activity.log(f"Analysis of {rec.path.name} failed: {msg}")
         self._log_error(tb)
         if self._ingesting is rec:
             self.ingest.step(f"Analysis failed: {msg}", "error")
             self._ingest_finish(rec)
-        self._busy(False)
+        self._sync_busy()
         self._refresh_files()
         if rec is self.rec:
             self._show_record()
@@ -1442,8 +1503,10 @@ class MainWindow(QMainWindow):
             setattr(rec.answers, k, v)
         txt = ", ".join(f"{k.replace('_', ' ')} = {v if v not in (None, '') else 'not given'}" for k, v in values.items())
         self.results.activity.log(f"{rec.path.name}: {'undo, ' if undo else ''}{txt}")
-        if rec.loaded:
-            self.settings.setValue(f"answers/{rec.loaded.tab.source_sha256}", json.dumps(rec.answers.to_dict()))
+        if rec.source_fingerprint:
+            answers = json.dumps(rec.answers.to_dict())
+            self.settings.setValue(self._source_answers_key(rec), answers)
+            self.settings.setValue(f"answers/{rec.source_fingerprint}", answers)
         engine_keys = {"charge", "configuration", "reference", "mass_mg", "no_mass", "area_cm2", "molar_mass_g_mol",
                        "electrons", "reference_cycle", "cycle_order", "use_instrument_dq"}
         if engine_keys & set(values):
@@ -1466,6 +1529,13 @@ class MainWindow(QMainWindow):
         self.undo.endMacro()
         self._status(f"Answers applied to {n} other file{'s' if n != 1 else ''}" if n else "The other files already had these answers")
 
+    def open_records(self) -> tuple[Record, ...]:
+        """Snapshot the open-record order. Borrow the records for read-only use."""
+        return tuple(self.records)
+
+    def record_by_id(self, dataset_id: str) -> Record | None:
+        return next((rec for rec in self.records if rec.dataset_id == dataset_id), None)
+
     # ---------------------------------------------------------------- showing
     def _refresh_files(self, select=None):
         cur = select or self.rec
@@ -1478,6 +1548,10 @@ class MainWindow(QMainWindow):
             col = {"ready to export": t.ok, "could not be read": t.error, "analysis failed": t.error}.get(r.state)
             icon = "check" if r.state == "ready to export" else ("cross" if col == t.error else "file")
             it.setIcon(theme.icon(icon, col or t.muted))
+            if r.color:
+                swatch = QPixmap(9, 9)
+                swatch.fill(QColor(r.color))
+                it.setIcon(QIcon(swatch))
             it.setSizeHint(QSize(180, 46))
             self.files.addItem(it)
         if cur in self.records:
@@ -1523,10 +1597,16 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self._panels()
         self._refresh_methods()
+        if self.mapping.rec is not None and (self.mapping.rec is not rec or not rec.needs_mapping):
+            self.mapping.show_record(None)
         if rec is None:
             self.empty.set_recent(self._recent())
             self.centre.fade_to(0)
             self.inspector.show_record(None)
+            self.studio.show_record(None)
+            self.results.show_record(None)
+            for view in self.views:
+                view.show_record(None, [], None)
             return
         if rec.needs_mapping:
             self.title.setText(rec.label)
@@ -1538,6 +1618,7 @@ class MainWindow(QMainWindow):
                 v.show_record(None, [], None)
             self.inspector.show_record(None)
             self.results.show_record(None)
+            self.studio.show_record(None)
             self.strip.set_data([], [])
             return
         self.centre.fade_to(2 if self._ingesting is rec else 1)
@@ -1549,8 +1630,6 @@ class MainWindow(QMainWindow):
         self._feed_strip(rec)
         for v in self.views:
             v.show_record(rec, sel, rec.focus_cycle)
-        if rec.run:
-            rec.run.selected = sel                      # the figure cycles are the cycles you picked
         self.studio.show_record(rec)
         self.results.show_record(rec)
         self.inspector.show_record(rec, rec.focus_cycle)
@@ -1600,12 +1679,12 @@ class MainWindow(QMainWindow):
             self.strip.empty_text = "No charge and discharge could be paired into a cycle"
         if not rec.run:
             self.strip.set_data([], [])
-            self.expr.setText(rec.cycles_spec)
+            self._show_cycle_expression(rec)
             return
         s = rec.run.settings
         cyc = rec.run.an.cycles
         vals = [cycle_capacity(c, "discharge", s) if c.complete else None for c in cyc]   # the basis the unit names
-        key = (rec.loaded.tab.source_sha256, id(rec)) if grow else None
+        key = rec.dataset_id if grow else None
         why = {c.cycle: ("no partner branch" if c.charge_branch is None or c.discharge_branch is None else
                          "a branch reaches the end of the file or has an unsupported interval")
                for c in cyc if not c.complete}
@@ -1613,7 +1692,12 @@ class MainWindow(QMainWindow):
                             capacity_unit(s), incomplete=[c.cycle for c in cyc if not c.complete], key=key,
                             incomplete_why=why)
         self.strip.set_selection(rec.selected_cycles(), rec.focus_cycle)
-        self.expr.setText(compress(rec.selected_cycles()))
+        self._show_cycle_expression(rec)
+
+    def _show_cycle_expression(self, rec):
+        text = rec.cycles_spec if rec._cycles_explicit or rec.run is None else compress(rec.selected_cycles())
+        with QSignalBlocker(self.expr):
+            self.expr.setText(text)
 
     def _update_chrome(self):
         rec = self.rec
@@ -1651,11 +1735,12 @@ class MainWindow(QMainWindow):
         if not self.rec:
             return
         self.rec.cycles_spec = compress(sel)
-        self.expr.setText(self.rec.cycles_spec)
+        self.rec._cycles_explicit = True
+        self._show_cycle_expression(self.rec)
         self._selection_changed()
 
     def _expr_changed(self):
-        if self.rec:
+        if self.rec and self.expr.isModified():
             self.set_cycles_spec(self.expr.text())
 
     def set_cycles_spec(self, spec):
@@ -1666,16 +1751,17 @@ class MainWindow(QMainWindow):
         sel = parse_cycles(spec, rec.available_cycles(), missing)
         if not sel:
             self._status("No cycle in that list exists in this file; the selection was kept")
-            self.expr.setText(compress(rec.selected_cycles()))
+            self._show_cycle_expression(rec)
             return
         if missing:
             av = rec.available_cycles()
             self._status(f"Not in this file, left out: {', '.join(missing[:6])}{'…' if len(missing) > 6 else ''} "
                          f"(cycles {av[0]} to {av[-1]})")
         rec.cycles_spec = compress(sel)
+        rec._cycles_explicit = True
         self.strip.set_selection(sel, rec.focus_cycle if rec.focus_cycle in sel else sel[0])
         rec.focus_cycle = self.strip.focus
-        self.expr.setText(rec.cycles_spec)
+        self._show_cycle_expression(rec)
         self._selection_changed()
 
     def set_focus_cycle(self, c):
@@ -1747,6 +1833,7 @@ class MainWindow(QMainWindow):
             self._status("The analysis is catching up with your last answer; export again in a moment")
             return
         opts = opts or self.studio.options()
+        opts = replace(opts, plots=set(opts.plots))
         open_q = open_questions(rec.answers, rec.loaded, rec.run)
         if open_q:
             names = "; ".join(q.title for q in open_q)
@@ -1763,12 +1850,17 @@ class MainWindow(QMainWindow):
         out = self._claim_folder(Path(parent), rec.path.stem)
         if out is None:
             return
-        rec.run.selected = rec.selected_cycles()
-        run = replace(rec.run, selected=list(rec.run.selected))
+        run = replace(rec.run, selected=rec.selected_cycles())
+        self._exports += 1
         self._busy(True, f"Exporting to {out.name}…")
         self.results.activity.log(f"Export of {rec.path.name} to {out} started (cycles {compress(run.selected)})")
-        worker.start(worker.Job((rec, out, opts), self._export_job, run, out, opts, progress=True),
-                     done=self._exported, failed=self._export_failed, progress=lambda _, m: self._status(m))
+        token = (rec.dataset_id, out, opts, tuple(self.results.activity.lines()))
+        worker.start(worker.Job(token, self._export_job, run, out, opts, progress=True),
+                     done=self._exported, failed=self._export_failed, progress=self._export_progress)
+
+    def _export_progress(self, token, message):
+        if self.rec is not None and self.rec.dataset_id == token[0]:
+            self._status(message)
 
     def _claim_folder(self, parent: Path, stem: str):
         """Create the results folder now, on this thread, under a name nothing else has: a folder or a
@@ -1798,9 +1890,12 @@ class MainWindow(QMainWindow):
         return record
 
     def _exported(self, token, record):
-        rec, out, opts = token
-        self._busy(False)
-        (out / "activity.txt").write_text("\n".join(self.results.activity.lines()) + "\n", encoding="utf-8")
+        dataset_id, out, opts, activity = token
+        self._exports -= 1
+        self._sync_busy()
+        (out / "activity.txt").write_text("\n".join(activity) + "\n", encoding="utf-8")
+        if self.record_by_id(dataset_id) is None:
+            return
         fails = sum(1 for cs in record.get("figure_checks", {}).values() for c in cs if c["status"] == "fail")
         nfig = len(record.get("figures", {}))
         msg = f"Exported {nfig} figure{'s' if nfig != 1 else ''} and every table to {out}."
@@ -1819,10 +1914,14 @@ class MainWindow(QMainWindow):
         self._status("Export finished")
 
     def _export_failed(self, token, msg, tb):
-        self._busy(False)
+        self._exports -= 1
+        self._sync_busy()
         self._log_error(tb)
-        self.results.activity.log(f"Export failed: {msg}")
-        self.toast.show_message(f"Export failed: {msg}")
+        rec = self.record_by_id(token[0])
+        if rec is not None:
+            self.results.activity.log(f"Export of {rec.path.name} failed: {msg}")
+            if rec is self.rec:
+                self.toast.show_message(f"Export failed: {msg}")
 
     def _build_origin(self, odir):
         self._busy(True, "Building the Origin project; Origin opens and closes by itself…")
@@ -1831,28 +1930,80 @@ class MainWindow(QMainWindow):
                      failed=lambda _, m, tb: (self._busy(False), self.toast.show_message(m)))
 
     # ---------------------------------------------------------------- misc
-    def close_record(self):
-        if not self.rec:
+    def close_record(self, rec=None):
+        closing = self.rec if rec is None else rec
+        if closing not in self.records:
             return
-        k = self.records.index(self.rec)
-        closing = self.records.pop(k)
-        if self._ingesting is closing:
-            self._ingesting = None
-        self.results.activity.log(f"Closed {closing.path.name}")
-        self.rec = self.records[min(k, len(self.records) - 1)] if self.records else None
+        index = self.records.index(closing)
+        self.records.remove(closing)
+        self._forget_record(closing)
+        if closing is self.rec:
+            self.rec = self.records[min(index, len(self.records) - 1)] if self.records else None
+            self._show_record()
         self._refresh_files()
+        self._sync_busy()
+
+    def close_all_records(self):
+        for rec in self.records:
+            self._forget_record(rec)
+        self.records.clear()
+        self.rec = None
+        self.undo.clear()
         self._show_record()
+        self._refresh_files()
+        self._sync_busy()
+
+    def _forget_record(self, rec):
+        if self._ingesting is rec:
+            self._ingesting = None
+        rec._analysis_job = None
+        rec.analysing = False
+        self.studio.ticks.pop(rec.dataset_id, None)
+        self.results.activity.log(f"Closed {rec.path.name}")
+
+    def set_dataset_presentation(self, dataset_id: str, *, label=None, color=None):
+        rec = self.record_by_id(dataset_id)
+        if rec is None:
+            return
+        if color is not None:
+            shade = QColor(color)
+            if color and not shade.isValid():
+                raise ValueError("Invalid dataset color")
+            rec.color = shade.name() if color else None
+        if label is not None:
+            rec.display_label = label.strip()
+        self._refresh_files()
+        if rec is self.rec:
+            self.title.setText(rec.label)
+
+    def _rename_dataset(self, rec):
+        if rec is not None:
+            label, ok = QInputDialog.getText(self, "Rename dataset", "Display label", text=rec.label)
+            if ok:
+                self.set_dataset_presentation(rec.dataset_id, label=label)
+
+    def _choose_dataset_color(self, rec):
+        if rec is not None:
+            color = QColorDialog.getColor(QColor(rec.display_color), self, "Dataset color")
+            if color.isValid():
+                self.set_dataset_presentation(rec.dataset_id, color=color.name())
 
     def _file_menu(self, pos):
-        it = self.files.itemAt(pos)
-        if not it:
+        item = self.files.itemAt(pos)
+        if not item:
             return
-        m = styled_menu(QMenu(self))
-        m.addAction("Show in folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.rec.path.parent))))
-        m.addAction("Use these answers for every open file", self.answers_to_all)
-        m.addSeparator()
-        m.addAction("Close", self.close_record)
-        m.exec(self.files.mapToGlobal(pos))
+        rec = self.records[self.files.row(item)]
+        menu = styled_menu(QMenu(self))
+        menu.addAction("Show in folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(rec.path.parent))))
+        menu.addAction("Rename dataset…", lambda: self._rename_dataset(rec))
+        menu.addAction("Choose dataset color…", lambda: self._choose_dataset_color(rec))
+        if rec.color:
+            menu.addAction("Reset dataset color", lambda: self.set_dataset_presentation(rec.dataset_id, color=""))
+        if rec is self.rec:
+            menu.addAction("Use these answers for every open file", self.answers_to_all)
+        menu.addSeparator()
+        menu.addAction("Close", lambda: self.close_record(rec))
+        menu.exec(self.files.mapToGlobal(pos))
 
     def show_palette(self):
         Palette(self, self.all_actions).exec()
@@ -1899,6 +2050,11 @@ class MainWindow(QMainWindow):
             f"{z} undoes any answer, in the file it was given for.\n\n"
             "A cycle here is one charge paired with one discharge, numbered from 1. EC-Lab's own cycle "
             "counter can differ by one; the Branches table lists both."))
+
+    def _sync_busy(self):
+        pending = self._exports or any(
+            rec.analysing or (rec.loaded is None and not rec.error) for rec in self.records)
+        self._busy(pending)
 
     def _busy(self, on, text=None):
         self.busy.setVisible(bool(on))
