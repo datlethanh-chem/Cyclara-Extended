@@ -68,6 +68,14 @@ Choose **Linear interpolation (Origin-style)** in **dQ/dV processing…**. The d
 
 This mode bridges voltage-only cleaning exclusions with retained support on both sides in the same compatible, monotone stretch. Reconstruction spanning at least 50 mV or ten excluded rows is flagged for review. Step and mode changes, unsupported acquisition intervals, pre-existing missing voltage, repeated voltage, and reversals can leave unsupported grid nodes. Centered differences use one-sided stencils at the endpoints of supported runs with at least three nodes. Differential capacity has one value per supported grid node. Export **interpolated_voltage_capacity.csv** to inspect the grid used for differentiation. A [synthetic example](examples/origin-interpolation/README.md) supports manual comparison with Origin.
 
+## Apparent composition in voltage profiles
+
+Enter **Composition parameters…** and select a horizontal-axis mode in **Voltage profiles**, **Comparison → Plot tools**, or **Figures**. Enter a fixed reference molar mass, an active mass in the dataset's scientific settings, and the alkali reaction during labelled charge. The formula field is descriptive and the molar mass is entered manually. A positive signed capacity advances during labelled charge and reverses during discharge. Apparent content is x₀ plus signed specific capacity times 3.6 M/(zF) for insertion during charge, or minus that amount for extraction. Unmodelled reactions can make this estimate differ from chemical composition.
+
+Per-cycle mode starts again at x₀ for each cycle. Continuous mode starts at the chosen reference cycle and accumulates supported branch charge in chronological order. Cycle overrides can re-anchor either mode. If history is missing or interrupted, the composition is withheld until a known anchor. The ordinary capacity plot retains its branch-relative convention. Dual axes use signed specific capacity and require a common affine transform for every displayed curve. The top axis inherits the bottom limits through that transform.
+
+Selected axis settings are saved with the dataset, comparison or named figure. Figures write the original profile CSV and a companion `curves_potential_composition.csv` with original and signed specific capacity, apparent content and the effective anchor. Comparison CSVs include the corresponding provenance when a composition profile is selected.
+
 ## Phase 7 — scientific and Windows validation
 
 `tests/` covers scientific contracts, text/native readers, instrument variants and performance, segmentation, cycling, differential, figures, Studio, citation, and installer behavior. Reuse `data/examples/`, `data/demo/`, and licensed inputs in `data/public/`. The frozen `tests/fixtures/reader_reference/` and `reference/fixtures/` give upstream comparison baselines. Preserve reference expectations, keeping display-unit changes and scientific output changes distinguishable.

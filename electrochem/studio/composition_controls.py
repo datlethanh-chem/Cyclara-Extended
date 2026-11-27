@@ -1,0 +1,119 @@
+"""Composition dialogs and synchronised linear axes for Studio plots."""
+from html import escape
+
+import numpy as np
+from PySide6.QtGui import QFont
+from pyqtgraph import AxisItem
+
+from ..composition import Composition, MODES, ProfileAxes, secondary_mapping
+from .plot_controls import edit_fields
+
+MATERIAL_FIELDS = (
+    ("ion", "Alkali ion (Li, Na, K or custom)", str), ("formula", "Chemical formula (optional)", str),
+    ("molar_mass", "Reference molar mass (g/mol)", float), ("x0", "Initial apparent content x₀", float),
+    ("electrons", "Electrons per ion", float),
+    ("charge_reaction", "Electrode reaction during labelled charge",
+     {"": "Choose a reaction", "insertion": "Alkali insertion", "extraction": "Alkali extraction"}),
+    ("reference", "Reference mode", {"per_cycle": "Reset each cycle", "continuous": "Continuous"}),
+    ("reference_cycle", "Anchor cycle (continuous mode)", int),
+    ("start_branch", "Anchor at start of", {"first": "First recorded branch", "charge": "Charge", "discharge": "Discharge"}),
+    ("overrides", "Cycle overrides (e.g. 3:0.8, 12:1.1)", str),
+)
+AXES_FIELDS = (
+    ("mode", "Horizontal axes", MODES), ("reverse", "Reverse bottom axis", bool),
+    ("label", "Bottom label", str), ("top_label", "Top label", str),
+    ("low", "Bottom minimum (blank for auto)", float), ("high", "Bottom maximum (blank for auto)", float),
+    ("major", "Bottom major tick interval", float), ("minor", "Bottom minor tick interval", float),
+    ("top_major", "Top major tick interval", float), ("top_minor", "Top minor tick interval", float),
+    ("precision", "Decimal places", int), ("font_size", "Font size (pt)", int), ("font_family", "Font family", str),
+)
+
+
+def edit_material(parent, material, mass=None):
+    values = (material.model_dump() if material is not None else dict(
+        ion="Na", formula="", molar_mass=mass, x0=1., electrons=1., charge_reaction="",
+        reference="per_cycle", reference_cycle=1, start_branch="first", overrides=[]))
+    values["overrides"] = ", ".join(f"{cycle}:{value:g}" for cycle, value in values["overrides"])
+
+    def validate(fields):
+        overrides = []
+        for item in fields["overrides"].split(","):
+            if item.strip():
+                cycle, value = item.split(":")
+                overrides.append((int(cycle), float(value)))
+        return Composition.model_validate(fields | {"overrides": overrides})
+
+    return edit_fields(parent, "Composition parameters", MATERIAL_FIELDS, values, validate)
+
+
+def edit_axes(parent, axes):
+    return edit_fields(parent, "Composition axis settings", AXES_FIELDS, axes.model_dump(), ProfileAxes.model_validate)
+
+
+class CompositionTopAxis(AxisItem):
+    def __init__(self):
+        super().__init__("top")
+        self.mapping = None
+        self.precision = 3
+        self.intervals = None
+        self.mapping_scale = None
+        self.enableAutoSIPrefix(False)
+
+    def tickValues(self, lo, hi, size):
+        if self.mapping is None:
+            return super().tickValues(lo, hi, size)
+        _, forward, inverse = self.mapping
+        left, right = sorted(float(v) for v in forward([lo, hi]))
+        if self.intervals and self.intervals[0] and (right - left) / min(x for x in self.intervals if x) <= 500:
+            ticks = [(step, np.arange(np.ceil(left / step), np.floor(right / step) + 1) * step)
+                     for step in self.intervals if step]
+            if len(ticks) > 1:
+                step, minor = ticks[1]
+                ratio = minor / ticks[0][0]
+                ticks[1] = (step, minor[~np.isclose(ratio, np.round(ratio), rtol=0, atol=1e-9)])
+        else:
+            ticks = super().tickValues(left, right, size)
+        scale = self.mapping_scale or abs(float(forward(1) - forward(0)))
+        return [(spacing / scale, sorted(inverse(values))) for spacing, values in ticks]
+
+    def tickStrings(self, values, scale, spacing):
+        if self.mapping is None:
+            return super().tickStrings(values, scale, spacing)
+        return [f"{value:.{self.precision}f}" for value in self.mapping[1](values)]
+
+
+def configure_axes(plot, axes, transform, *, title, frame=True, fit=True):
+    pi = plot.getPlotItem()
+    bottom, top = pi.getAxis("bottom"), pi.getAxis("top")
+    mapping = secondary_mapping(transform, axes.mode) if transform is not None else None
+    if isinstance(top, CompositionTopAxis):
+        top.mapping = mapping
+        top.mapping_scale = (abs(transform.slope) if axes.mode == "capacity_bottom" else 1 / abs(transform.slope)
+                             ) if transform is not None else None
+        top.precision = axes.precision
+        top.intervals = axes.top_major, axes.top_minor
+        top.setStyle(showValues=mapping is not None)
+        top.showLabel(mapping is not None)
+        top.picture = None
+        top.update()
+    pi.showAxis("top", mapping is not None or frame)
+    pi.getViewBox().invertX(axes.reverse if axes.mode != "capacity" else False)
+    if axes.mode == "capacity":
+        return
+    font = QFont(axes.font_family) if axes.font_family else QFont()
+    font.setPointSize(axes.font_size)
+    for axis in (bottom, top):
+        axis.setTickFont(font)
+    label_style = {"font-size": f"{axes.font_size}pt"}
+    if axes.font_family:
+        label_style["font-family"] = axes.font_family
+    bottom.setLabel(text=escape(axes.label or title), **label_style)
+    if mapping is not None:
+        top.setLabel(text=escape(axes.top_label or mapping[0]), **label_style)
+    bottom.tick_precision = axes.precision
+    major, minor = axes.major, axes.minor
+    lo, hi = pi.getViewBox().viewRange()[0] if axes.low is None else (axes.low, axes.high)
+    if major and abs(hi - lo) / (minor or major) <= 500:
+        bottom.setTickSpacing(levels=[(major, 0)] + ([(minor, 0)] if minor else []))
+    if fit and axes.low is not None:
+        plot.setXRange(axes.low, axes.high, padding=0)

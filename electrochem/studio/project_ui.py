@@ -176,6 +176,7 @@ class ProjectUI:
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
+                composition=rec.composition, profile_axes=rec.profile_axes,
                 explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
                 voltage_exclusions=sorted(rec.voltage_exclusions),
                 draft_voltage_exclusions=(sorted(rec.draft_voltage_exclusions)
@@ -349,7 +350,7 @@ class ProjectUI:
         elif win.rec is not None and win.rec.valid_run() is not None:
             figure = project.Figure(dataset_id=UUID(win.rec.dataset_id), cycles=win.studio.selected_cycles(win.rec),
                                     appearance=win.studio.project_appearance().model_copy(
-                                        update={"picked": win.studio.current}),
+                                        update={"picked": win.studio.current, "profile_axes": win.studio.options().profile_axes}),
                                     annotation=annotation,
                                     size_mm=win.studio.saved_size())
         else:

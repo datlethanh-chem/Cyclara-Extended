@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 
 from . import theme
+from .composition_controls import CompositionTopAxis, configure_axes, edit_axes
 from .differential_controls import edit_differential
 from .comparison import BASES, BRANCHES, CURVES, PLOTS, ComparisonSettings, Member, collect, write_csv
 from .quantitative import RateStage, validate_stages, write_rows
@@ -32,6 +33,8 @@ class ComparisonView(QWidget):
     dataChanged = Signal(object)
     status = Signal(str)
     differentialRequested = Signal(str, object)
+
+    compositionRequested = Signal(object)
 
     def __init__(self, records, undo, active_record):
         super().__init__()
@@ -106,6 +109,8 @@ class ComparisonView(QWidget):
             ("Clear selection", self._clear_selection),
             ("Copy selected values", self._copy_selection),
             ("X axis…", lambda: self._edit_axis("x")),
+            ("Composition parameters…", self._edit_composition),
+            ("Profile horizontal axes…", self._edit_profile_axes),
             ("Y axis…", lambda: self._edit_axis("y")),
             ("Reset axis limits to automatic", self._reset_limits),
             ("Curve properties…", self._choose_curve),
@@ -153,7 +158,7 @@ class ComparisonView(QWidget):
         self.note.setProperty("role", "provisional")
         self.note.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.note)
-        self.plot = pg.PlotWidget(axisItems=theme.plain_axes())
+        self.plot = pg.PlotWidget(axisItems=theme.plain_axes() | {"top": CompositionTopAxis()})
         self.plot.setAccessibleName("Comparison overlay")
         self.legend = self.plot.addLegend(colCount=2)
         self.legend.setToolTip("Click to toggle, double-click to isolate or show all, right-click for properties")
@@ -209,7 +214,7 @@ class ComparisonView(QWidget):
         options.pop("journal")
         options.pop("formats")
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
-                               rec.label, rec.display_color, frozenset(rec.plot_masks)) for rec in records))
+                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition) for rec in records))
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key
@@ -223,7 +228,8 @@ class ComparisonView(QWidget):
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
         self.history.setEnabled(self.settings.plot not in CURVES)
-        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention"})
+        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention"} and
+                              not (self.settings.plot == "profiles" and self.settings.profile_axes.mode != "capacity"))
         self._timer.start(0)
 
     def _update_table(self):
@@ -431,6 +437,8 @@ class ComparisonView(QWidget):
         self.note.setVisible(bool(self.note.text()))
         self.csv.setEnabled(bool(data.series))
         self.figure.setEnabled(bool(data.series))
+        configure_axes(self.plot, data.profile_axes, data.secondary, title=appearance.x.label or data.xlabel,
+                       frame=appearance.frame == "full", fit=previous is None or previous.profile_axes != data.profile_axes)
         self.dataChanged.emit(data)
 
     def _set_group_means(self, enabled):
@@ -615,9 +623,27 @@ class ComparisonView(QWidget):
         for item, x, position in self._stage_labels:
             item.setPos(x, .96 * hi + .04 * lo if position == "top" else .96 * lo + .04 * hi)
 
+    def _edit_composition(self):
+        records = list(self.records())
+        if not records:
+            return
+        choices = [f"{i + 1}. {rec.label}" for i, rec in enumerate(records)]
+        answer, ok = QInputDialog.getItem(self, "Composition parameters", "Dataset", choices, editable=False)
+        if ok:
+            self.compositionRequested.emit(records[choices.index(answer)])
+
+    def _edit_profile_axes(self):
+        axes = edit_axes(self, self.settings.profile_axes)
+        if axes is not None:
+            self.settings.profile_axes = axes
+            self._options_changed()
+
     def fit(self):
         self.plot.enableAutoRange()
-        appearance = self.data().appearance
+        data = self.data()
+        if data.profile_axes.mode != "capacity" and data.profile_axes.low is not None:
+            self.plot.setXRange(data.profile_axes.low, data.profile_axes.high, padding=0)
+        appearance = data.appearance
         for settings, apply in ((appearance.x, self.plot.setXRange), (appearance.y, self.plot.setYRange)):
             if settings.low is not None:
                 lo, hi = (settings.low, settings.high)
@@ -652,15 +678,17 @@ class ComparisonView(QWidget):
             self.refresh(True)
 
     def _change_appearance(self, **fields):
-        key = self.settings.plot
+        key = self.settings.appearance_key
         self.settings.appearance[key] = self.data().appearance.model_copy(update=fields)
         self.refresh(True)
 
     def _reset_appearance(self):
-        self.settings.appearance.pop(self.settings.plot, None)
+        self.settings.appearance.pop(self.settings.appearance_key, None)
         self.refresh(True)
 
     def _edit_axis(self, axis):
+        if axis == "x" and self.data().profile_axes.mode != "capacity":
+            return self._edit_profile_axes()
         options = getattr(self.data().appearance, axis)
         value = edit_fields(self, f"{axis.upper()} axis properties", AXIS_FIELDS, options.model_dump(),
                             AxisOptions.model_validate)
@@ -677,7 +705,7 @@ class ComparisonView(QWidget):
         value = edit_fields(self, "Plot appearance", GENERAL_FIELDS, app.model_dump(),
                             lambda fields: PlotAppearance.model_validate(app.model_dump() | fields))
         if value is not None:
-            self.settings.appearance[self.settings.plot] = value
+            self.settings.appearance[self.settings.appearance_key] = value
             self.refresh(True)
 
     def _legend_click(self, event, trace):

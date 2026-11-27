@@ -10,6 +10,7 @@ from math import isfinite
 import numpy as np
 
 from .. import plotting
+from ..composition import ProfileAxes, Transform, chronology, common_transform, profile_coordinates
 from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_capacity
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
@@ -54,13 +55,20 @@ class ComparisonSettings:
     formats: tuple[str, ...] = ("pdf", "svg", "png")
     appearance: dict[str, PlotAppearance] = field(default_factory=dict)
 
+    profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
     replicate_statistics: bool = False
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
 
+    @property
+    def appearance_key(self):
+        return (f"profiles:{self.profile_axes.mode}" if self.plot == "profiles" and self.profile_axes.mode != "capacity"
+                else self.plot)
+
     def to_dict(self):
         data = asdict(self)
         data["formats"] = list(self.formats)
+        data["profile_axes"] = self.profile_axes.model_dump(mode="json")
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
         data["appearance"] = {key: value.model_dump(mode="json") for key, value in self.appearance.items()}
@@ -69,6 +77,7 @@ class ComparisonSettings:
     @classmethod
     def from_dict(cls, data):
         fields = dict(data)
+        fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
             for key, member in fields.get("members", {}).items()
@@ -106,6 +115,10 @@ class Series:
     reconstructed: np.ndarray | None = None
     interpolation: dict | None = None
     capacity: np.ndarray | None = None
+    original_profile_capacity: np.ndarray | None = None
+    apparent_content: np.ndarray | None = None
+    composition: dict | None = None
+    transform: Transform | None = None
 
     @property
     def key(self):
@@ -141,6 +154,8 @@ class ComparisonData:
     stage_summary: tuple[dict, ...] = ()
     extraction: tuple[dict, ...] = ()
     extraction_marker: tuple[str, float] | None = None
+    profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
+    secondary: Transform | None = None
 
     @property
     def xlabel(self):
@@ -207,6 +222,10 @@ def _describe(items):
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
     plot, basis = options.plot, options.normalization
+    axes = options.profile_axes if plot == "profiles" else ProfileAxes()
+    compositional = axes.mode != "capacity"
+    if compositional:
+        basis = "specific"
     curves = plot in CURVES
     needs_capacity = plot in {"profiles", "capacity", "differential"}
     warnings, inputs, series = [], [], []
@@ -284,7 +303,10 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     stage_markers = {}
     if not blocked:
         for rec, member, label, run, settings, cycles in inputs:
+            before = len(series)
             _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles)
+            if compositional:
+                series[before:] = _compose_profiles(series[before:], rec, run, axes, warnings)
             if not curves and member.stages:
                 for stage in member.stages:
                     stage_markers.setdefault(stage, []).append(label)
@@ -309,7 +331,13 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         "retention": ("Cycle", "", "Capacity retention", "%"),
         "differential": (potential, "V", "dQ/dV" if configurations == {True} else "dQ/dE", DQU[basis]),
     }
-    appearance = options.appearance.get(plot, PlotAppearance()).model_copy(deep=True)
+    appearance = options.appearance.get(options.appearance_key)
+    if appearance is None:
+        appearance = options.appearance.get(plot, PlotAppearance())
+        if compositional:
+            from .plot_edit import AxisOptions
+            appearance = appearance.model_copy(update={"annotations": [], "x": AxisOptions()})
+    appearance = appearance.model_copy(deep=True)
     for field, axis in (("x", appearance.x), ("y", appearance.y)):
         if axis.logarithmic and any(np.any(np.isfinite(getattr(trace, field)) & (getattr(trace, field) <= 0))
                                     for trace in series):
@@ -319,9 +347,23 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     if cleaning:
         warnings.append("Scientific voltage exclusions are applied before the plotted results are calculated.")
     qty = quantities[plot]
+    secondary = None
+    if compositional:
+        labels = {trace.transform.label for trace in series}
+        label = next(iter(labels)) if len(labels) == 1 else "Apparent alkali content x"
+        qty = (("Signed specific capacity", "mAh/g") if axes.mode == "capacity_bottom"
+               else (label, "")) + qty[2:]
+        if appearance.x.logarithmic or appearance.x.low is not None:
+            appearance.x = appearance.x.model_copy(update={"logarithmic": False, "low": None, "high": None})
+        if axes.mode != "composition":
+            secondary = common_transform([trace.transform for trace in series])
+            if series and secondary is None:
+                warnings.append("The selected profiles use different composition transforms. The shared top axis is unavailable.")
+        if options.extraction_value is not None:
+            warnings.append("Capacity measurements use E vs. Q mode.")
     marker = None
     extracted = ()
-    if plot == "profiles" and options.extraction_value is not None:
+    if plot == "profiles" and not compositional and options.extraction_value is not None:
         marker = options.extraction_mode, options.extraction_value
         extracted = extract(series, *marker, qty[1], qty[3])
     stages = tuple((stage, stage.label if len(names) == len(inputs) else f"{stage.label} ({', '.join(names)})")
@@ -330,7 +372,36 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         warnings.append("Rate stage definitions vary by cell. The stage table lists each dataset’s definitions.")
     warnings.sort(key=lambda message: "Large cleaning gap reconstructed" not in message)
     return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
-                          stages, tuple(stage_summary), extracted, marker)
+                          stages, tuple(stage_summary), extracted, marker, axes, secondary)
+
+
+def _compose_profiles(traces, rec, run, axes, warnings):
+    material = rec.composition
+    if material is None:
+        warnings.append(f"{rec.label}: enter composition parameters under Plot tools.")
+        return
+    entries = chronology(run.tab, run.seg, run.settings, material, [trace.cycle for trace in traces])
+    pairs = {pair.index: pair for pair in run.seg.pairs}
+    missing = []
+    for trace in traces:
+        branch = getattr(pairs[trace.cycle], trace.branch)
+        entry = entries.get(branch.index)
+        if entry is None:
+            missing.append(f"{trace.cycle} {trace.branch}")
+            continue
+        signed, content = profile_coordinates(run.tab, run.seg, run.settings, branch, entry)
+        good = trace.point_numbers >= 0
+        x = np.full(trace.x.shape, np.nan)
+        apparent = x.copy()
+        rows = trace.point_numbers[good] - branch.start
+        x[good] = signed[rows] if axes.mode == "capacity_bottom" else content[rows]
+        apparent[good] = content[rows]
+        if entry[3] < len(signed):
+            missing.append(f"{trace.cycle} {trace.branch} (partial)")
+        yield replace(trace, x=x, original_profile_capacity=trace.x, apparent_content=apparent,
+                      composition=material.model_dump(mode="json"), transform=entry[0])
+    if missing:
+        warnings.append(f"{rec.label}: composition withheld where charge history has no valid anchor: {_describe(missing)}.")
 
 
 def _group_curves(series, options, warnings):
@@ -458,12 +529,17 @@ def write_csv(path, data: ComparisonData, *, original=False):
                          "group", "sample_sd", "n_cells", "reference_discharge_mAh",
                          "linear_QV", "max_gap_mV", "max_excluded_rows", "interpolated_gap",
                          "resampled_capacity", "resampled_capacity_unit", "grid_mode",
-                         "requested_points", "requested_minimum_V", "requested_maximum_V"))
+                         "requested_points", "requested_minimum_V", "requested_maximum_V",
+                         "original_specific_capacity_mAh_g", "apparent_alkali_content", "alkali_ion",
+                         "reference_molar_mass_g_mol", "anchor_x0", "electrons_per_ion",
+                         "charge_reaction", "composition_reference", "composition_reference_cycle", "composition_anchor_branch",
+                         "effective_anchor_cycle"))
         for trace in data.series:
             style = data.appearance.curves.get(trace.key)
             if not original and style is not None and not style.visible:
                 continue
             interpolation = trace.interpolation or {}
+            material = trace.composition or {}
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
                 cycle = trace.cycle if trace.cycle is not None else int(x)
@@ -480,7 +556,14 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.capacity[index] if trace.capacity is not None and np.isfinite(trace.capacity[index]) else "",
                                  capacity_unit if trace.capacity is not None else "",
                                  *(interpolation.get(key, "") for key in
-                                   ("spacing", "points", "minimum_V", "maximum_V"))))
+                                   ("spacing", "points", "minimum_V", "maximum_V")),
+                                 trace.original_profile_capacity[index] if trace.original_profile_capacity is not None else "",
+                                 trace.apparent_content[index] if trace.apparent_content is not None else "",
+                                 material.get("ion"), material.get("molar_mass"),
+                                 trace.transform.origin if trace.transform else "",
+                                 *(material.get(key) for key in
+                                   ("electrons", "charge_reaction", "reference", "reference_cycle", "start_branch")),
+                                 trace.transform.anchor_cycle if trace.transform else ""))
 
 
 def build_figure(data: ComparisonData, journal):
@@ -578,7 +661,8 @@ def build_figure(data: ComparisonData, journal):
         ax.set_xlim(xlim)
         ax.set_ylim(ylim)
     if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
-        legend = (ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncols=min(3, len(data.series)))
+        legend = (ax.legend(loc="best" if data.secondary else "lower left",
+                            bbox_to_anchor=None if data.secondary else (0, 1.01), ncols=min(3, len(data.series)))
                   if appearance.legend == "default" else ax.legend(loc=appearance.legend))
         for label in legend.get_texts():
             label.set_parse_math(False)
@@ -592,4 +676,6 @@ def build_figure(data: ComparisonData, journal):
     if ax.get_legend() is not None and appearance.legend_font_size is not None:
         for label in ax.get_legend().get_texts():
             label.set_fontsize(appearance.legend_font_size)
+    if data.profile_axes.mode != "capacity":
+        plotting.composition_axes(ax, data.profile_axes, data.secondary, data.appearance.x.label or data.xlabel)
     return fig

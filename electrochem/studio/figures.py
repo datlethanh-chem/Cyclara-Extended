@@ -95,6 +95,8 @@ def render(run, opts, name, dpi):
 
 class FigureStudio(QWidget):
     processingRequested = Signal()
+    compositionRequested = Signal()
+    profileAxesRequested = Signal()
     exportRequested = Signal(object)          # ExportOptions
     status = Signal(str)
     appearanceChanged = Signal(str, object)
@@ -103,6 +105,7 @@ class FigureStudio(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rec = None
+        self.profile_snapshot = None
         self.annotation = ""
         self.cycle_override = None
         self.size_override = None
@@ -160,6 +163,12 @@ class FigureStudio(QWidget):
         combo("Coulombic efficiency axis", [("Zoomed to the data", "auto"), ("0 to 100 %", "full")], "ce")
         combo("Differential capacity", [("Normalised (a.u.)", "au"), ("Real units", "real")], "dq")
         combo("dQ/dE map and surface", [("Every cycle", "all"), ("Selected cycles", "selected")], "evo")
+        self.composition_button = QPushButton("Composition parameters…")
+        self.composition_button.clicked.connect(self.compositionRequested)
+        sl.addWidget(self.composition_button)
+        self.profile_axes_button = QPushButton("Profile horizontal axes…")
+        self.profile_axes_button.clicked.connect(self._edit_profile_axes)
+        sl.addWidget(self.profile_axes_button)
         l = QLabel("Files"); l.setProperty("role", "section"); sl.addWidget(l)
         self.fmt = {}
         row = QHBoxLayout()
@@ -247,6 +256,17 @@ class FigureStudio(QWidget):
             self.fmt["png"].setText("PNG" if narrow else "PNG 600 dpi")
 
     # ---------------------------------------------------------------- state
+    def _edit_profile_axes(self):
+        if self.profile_snapshot is None:
+            self.profileAxesRequested.emit()
+            return
+        from .composition_controls import edit_axes
+        updated = edit_axes(self, self.profile_snapshot)
+        if updated is not None:
+            self.profile_snapshot = updated
+            self.configurationChanged.emit()
+            self._timer.start()
+
     def options(self) -> workflow.ExportOptions:
         plots = {self.list.item(k).data(Qt.UserRole) for k in range(self.list.count())
                  if self.list.item(k).checkState() == Qt.Checked}
@@ -255,7 +275,9 @@ class FigureStudio(QWidget):
                                       dqde_units=self.dq.currentData(), origin=self.origin.isChecked(),
                                       journal=self.journal.currentData(), evolution_cycles=self.evo.currentData(),
                                       annotation=self.annotation, figure_size_mm=self.size_override,
-                                      figure_size_plot=self.current if self.size_override is not None else None)
+                                      figure_size_plot=self.current if self.size_override is not None else None,
+                                      profile_axes=self.profile_snapshot or (self.rec.profile_axes if self.rec else None),
+                                      composition=self.rec.composition if self.rec else None)
 
     def selected_cycles(self, rec):
         if self.cycle_override is None:
@@ -271,7 +293,8 @@ class FigureStudio(QWidget):
         plots = options.plots if self.comparison is None else workflow.FIGURE_NAMES
         return Appearance(journal=journal, formats=list(formats), palette=options.palette,
                           ce_range=options.ce_range, dqde_units=options.dqde_units, origin=options.origin,
-                          evolution_cycles=options.evolution_cycles, plots=sorted(plots), picked=self.picked, zoom=self.zoom)
+                          evolution_cycles=options.evolution_cycles, plots=sorted(plots), picked=self.picked, zoom=self.zoom,
+                          profile_axes=self.profile_snapshot)
 
     def set_project_appearance(self, appearance):
         from PySide6.QtCore import QSignalBlocker
@@ -282,6 +305,7 @@ class FigureStudio(QWidget):
                 widget.setCurrentIndex(widget.findData(value))
         with QSignalBlocker(self.origin):
             self.origin.setChecked(appearance.origin)
+        self.profile_snapshot = appearance.profile_axes
         self.zoom = appearance.zoom
         self.picked = appearance.picked
         if self.comparison is None:
@@ -318,6 +342,8 @@ class FigureStudio(QWidget):
             getattr(self, key).setVisible(not enabled)
             self._option_labels[key].setVisible(not enabled)
         self.origin.setVisible(not enabled)
+        self.composition_button.setVisible(not enabled)
+        self.profile_axes_button.setVisible(not enabled)
         self.list.setFixedHeight(44 if enabled else len(ORDER) * 34 + 10)
 
     def _appearance(self):

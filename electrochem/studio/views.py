@@ -18,6 +18,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
                                QCheckBox, QPushButton)
 
+from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
+from .composition_controls import CompositionTopAxis, configure_axes
 from ..cycling import CAPACITY_UNITS, capacity_basis as basis_of, cumulative_charge, cycle_capacity
 from ..plotting import capacity_basis
 from . import theme
@@ -289,13 +291,26 @@ def _pen(color, width=1.4, style=Qt.SolidLine):
 # ------------------------------------------------------------------ potential vs capacity
 
 class ProfilesView(View):
+    compositionRequested = Signal()
+    profileAxesRequested = Signal()
     title = "Voltage profiles"
 
     def __init__(self, parent=None, compact=False):
         super().__init__(parent)
         self.compact = compact
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0)
+        if not compact:
+            controls = QHBoxLayout()
+            for label, action in (("Composition parameters…", self.compositionRequested),
+                                  ("Horizontal axes…", self.profileAxesRequested)):
+                button = QPushButton(label)
+                button.clicked.connect(action)
+                controls.addWidget(button)
+            controls.addStretch()
+            lay.addLayout(controls)
         self.plot = self.new_plot()
+        if not compact:
+            self.plot.getPlotItem().setAxisItems({"top": CompositionTopAxis()})
         lay.addWidget(self.plot)
 
     def redraw(self):
@@ -309,16 +324,20 @@ class ProfilesView(View):
             return
         run, s, tab = rec.run, rec.run.settings, rec.run.tab
         self.set_empty(None if run.seg.pairs else NO_CYCLES)
-        theme.style_plot(self.plot, xlabel=capacity_titles(s), ylabel=potential_titles(tab, s))
         notes = []
         if s.charge is None:
             notes.append("Branches are paired by current sign only until the charging direction is stated.")
         if not s.energy_allowed:
             notes.append("The potential axis is named from the file column until you say what it measures.")
-        self.set_note(notes if not self.compact else [])
+        axes = ProfileAxes() if self.compact else rec.profile_axes
+        material = rec.composition
+        converted = axes.mode != "capacity"
+        order = self.drawn()
+        entries = chronology(tab, run.seg, s, material, order) if converted and material and rec.current else {}
+        transforms, unavailable = [], False
+        title = primary_label(axes.mode, material.label if material else "Apparent alkali content x")
         pairs = {p.index: p for p in run.seg.pairs}
         cols = self.colors()
-        order = self.drawn()
         unit = capacity_unit(s)
         for c in order:
             p = pairs.get(c)
@@ -327,17 +346,39 @@ class ProfilesView(View):
             for br in (p.charge, p.discharge):
                 if br is None:
                     continue
-                q = capacity_basis(cumulative_charge(tab, run.seg, br, s.use_instrument_dq), s)
+                if converted:
+                    entry = entries.get(br.index)
+                    if entry is None:
+                        unavailable = True
+                        continue
+                    signed, content = profile_coordinates(tab, run.seg, s, br, entry)
+                    q = signed if axes.mode == "capacity_bottom" else content
+                    transforms.append(entry[0])
+                    unavailable |= entry[3] < len(q)
+                else:
+                    q = capacity_basis(cumulative_charge(tab, run.seg, br, s.use_instrument_dq), s)
                 e = tab.e[br.rows]
                 focus = c == self.focus
                 item = pg.PlotDataItem(q, e, pen=_pen(cols[c], 2.6 if focus else 1.3,
-                                                      Qt.DashLine if self.preview(c) else Qt.SolidLine))
+                                                      Qt.DashLine if self.preview(c) else Qt.SolidLine), connect="finite")
                 item.setZValue(10 if focus else 1)
                 pi.addItem(self.keep(item, q, e))
                 d = br.direction
                 self._points.append((self.plot, q, e,
-                                     lambda k, c=c, d=d, q=q, e=e: f"Cycle {c}, {d}: {q[k]:.4g} {unit} at {e[k]:.4f} V"))
+                                     lambda k, c=c, d=d, q=q, e=e: f"Cycle {c}, {d}: "
+                                     f"{q[k]:.4g} {title if converted else unit} at {e[k]:.4f} V"))
         pi.enableAutoRange()
+        secondary = common_transform(transforms) if axes.mode not in {"capacity", "composition"} else None
+        if unavailable:
+            notes.append("Composition needs material parameters, active mass and a valid charge anchor. Interrupted history is withheld.")
+        if transforms and axes.mode not in {"capacity", "composition"} and secondary is None:
+            notes.append("Different composition anchors prevent a shared top axis.")
+        theme.style_plot(self.plot, xlabel=title if converted else capacity_titles(s), ylabel=potential_titles(tab, s))
+        if not self.compact:
+            pi.getAxis("bottom").tick_precision = None
+            pi.getAxis("bottom").setTickSpacing()
+            configure_axes(self.plot, axes, secondary, title=title)
+        self.set_note(notes if not self.compact else [])
 
 
 # ------------------------------------------------------------------ capacity and efficiency

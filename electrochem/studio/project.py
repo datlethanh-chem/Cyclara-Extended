@@ -14,6 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
+from ..composition import Composition, ProfileAxes
 from .. import workflow
 from ..plotting import JOURNALS
 from ..readers.profile import ImportProfile
@@ -89,6 +90,8 @@ class Dataset(Model):
     default_color: Color
     answers: ScientificAnswers
     differential: Processing
+    composition: Composition | None = None
+    profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
     cycles: str
     explicit_cycles: bool = False
     focus_cycle: Cycle | None = None
@@ -120,6 +123,7 @@ class Study(Model):
     formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
 
+    profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
     replicate_statistics: bool = False
     extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
     extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None
@@ -146,6 +150,7 @@ class Appearance(Model):
     plots: list[str] = Field(default_factory=lambda: list(workflow.FIGURE_NAMES))
     picked: str | None = None
     zoom: Literal["fit", "true", "x2"] = "fit"
+    profile_axes: ProfileAxes | None = None
 
     _journal = field_validator("journal")(Study.known_journal.__func__)
 
@@ -351,7 +356,8 @@ def load_archive(path: Path):
                                  plot_masks=set(dataset.plot_masks), display_label=dataset.display_label, color=dataset.color, default_color=dataset.default_color,
                                  answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
-                                 profile=loaded.meta.get("profile"))
+                                 profile=loaded.meta.get("profile"), composition=dataset.composition,
+                                 profile_axes=dataset.profile_axes)
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions
                     rec.draft_voltage_exclusions = rec.voltage_exclusions if draft is None else frozenset(draft)
@@ -383,6 +389,8 @@ def signature(rec):
     inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
                       rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(),
                       Processing.model_validate(asdict(rec.differential)).model_dump()]
+    if rec.composition is not None:
+        inputs.append({"composition": rec.composition.model_dump(mode="json")})
     if rec.voltage_exclusions:
         inputs.append({"scientific_voltage_exclusions": sorted(rec.voltage_exclusions)})
     raw = json.dumps(inputs, sort_keys=True, allow_nan=False, default=str).encode("utf-8")

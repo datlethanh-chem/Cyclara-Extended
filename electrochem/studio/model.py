@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
+from ..composition import Composition, ProfileAxes
 from ..differential import Interpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
@@ -214,6 +215,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     color: str | None = field(default=None, kw_only=True)
     default_color: str = field(default=DATASET_COLORS[0], kw_only=True)
     differential: DifferentialSettings = field(default_factory=DifferentialSettings, kw_only=True)
+    composition: Composition | None = field(default=None, kw_only=True)
+    profile_axes: ProfileAxes = field(default_factory=ProfileAxes, kw_only=True)
     _analysis_revision: int = field(default=0, init=False)
     _analysis_job: int | None = field(default=None, init=False)
     _cycles_explicit: bool = field(default=False, init=False)

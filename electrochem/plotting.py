@@ -41,6 +41,7 @@ from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 import numpy as np
 
 from .cycling import capacity_basis as basis_of, cumulative_charge, cycle_capacity
+from .composition import chronology, common_transform, primary_label, profile_coordinates, secondary_mapping
 
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 
@@ -380,11 +381,84 @@ def save(fig, stem, formats=("pdf", "svg", "png")) -> list[Path]:
 
 # ---------------------------------------------------------------- panels
 
-def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", ocv_marker=False, journal="nature"):
+def composition_axes(ax, axes, transform, title):
+    from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
+
+    family = {"fontfamily": axes.font_family} if axes.font_family else {}
+    ax.set_xlabel(axes.label or title, fontsize=axes.font_size, parse_math=False, **family)
+    ax.tick_params(axis="x", labelsize=axes.font_size)
+    if axes.low is not None:
+        ax.set_xlim(axes.low, axes.high)
+    if ax.xaxis_inverted() != axes.reverse:
+        ax.invert_xaxis()
+
+    def ticks(axis, span, major, minor):
+        if major and span / major <= 500:
+            axis.set_major_locator(MultipleLocator(major))
+        if minor and span / minor <= 500:
+            axis.set_minor_locator(MultipleLocator(minor))
+        elif not minor:
+            axis.set_minor_locator(AutoMinorLocator())
+        axis.set_major_formatter(FormatStrFormatter(f"%.{axes.precision}f"))
+        if axes.font_family:
+            for label in axis.get_ticklabels():
+                label.set_fontfamily(axes.font_family)
+
+    span = abs(np.diff(ax.get_xlim())[0])
+    ticks(ax.xaxis, span, axes.major, axes.minor)
+    if transform is not None:
+        label, forward, inverse = secondary_mapping(transform, axes.mode)
+        top = ax.secondary_xaxis("top", functions=(forward, inverse))
+        top.set_xlabel(axes.top_label or label, fontsize=axes.font_size, parse_math=False, **family)
+        top.tick_params(axis="x", labelsize=axes.font_size, direction="in")
+        ticks(top.xaxis, abs(np.diff(forward(ax.get_xlim()))[0]), axes.top_major, axes.top_minor)
+        ax.tick_params(axis="x", which="both", top=False)
+
+
+def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
+    entries = chronology(tab, seg, s, material, [cycle for cycle, _ in selected]) if material is not None else {}
+    transforms = []
+    missing = False
+    for color, (cycle, pair) in zip(cycle_colors(len(selected), palette), selected):
+        for branch in (pair.charge, pair.discharge):
+            if branch is None:
+                continue
+            entry = entries.get(branch.index)
+            if entry is None:
+                missing = True
+                continue
+            q, content = profile_coordinates(tab, seg, s, branch, entry)
+            transforms.append(entry[0])
+            missing |= entry[3] < len(q)
+            ax.plot(q if axes.mode == "capacity_bottom" else content, tab.e[branch.rows], color=color,
+                    linestyle="-" if branch.direction == "charge" else "--", lw=1.0,
+                    label=f"Cycle {cycle} {branch.direction}")
+    title = primary_label(axes.mode, material.label if material else "Apparent alkali content x")
+    box(ax, title, potential_label(tab, s))
+    secondary = common_transform(transforms) if axes.mode != "composition" else None
+    if transforms:
+        ax.legend(loc="best")
+        notices = []
+        if axes.mode != "composition" and secondary is None:
+            notices.append("Top axis unavailable: different composition anchors")
+        if missing:
+            notices.append("Some composition withheld after interrupted or unanchored history")
+        if notices:
+            _corner_note(ax, "\n".join(notices))
+    else:
+        ax.text(.5, .5, "Composition needs material parameters, mass and a valid charge anchor.",
+                transform=ax.transAxes, ha="center", va="center", wrap=True, fontsize=axes.font_size)
+    composition_axes(ax, axes, secondary, title)
+
+
+def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", ocv_marker=False, journal="nature", *, profile_axes=None, material=None):
     """Potential against capacity for the selected cycles (1-based)."""
     apply_style(journal)
     fig, ax = _new(ax, width or col_width("single", journal), 0.86)
     sel = _selected_pairs(seg, cycles)
+    if profile_axes is not None and profile_axes.mode != "capacity":
+        _composition_profiles(tab, seg, s, sel, profile_axes, material, ax, palette)
+        return fig
     colors = cycle_colors(len(sel), palette)
     xmax = 0.0
     for color, (c, p) in zip(colors, sel):
@@ -611,14 +685,15 @@ def overview_time(tab, s, width=None, journal="nature"):
 
 
 def summary_figure(tab, seg, analysis, s, cycles, bin_mV=10.0, palette="blues", ce_range="auto", dqde_units="au",
-                   journal="nature", *, processed=None):
+                   journal="nature", *, processed=None, profile_axes=None, material=None):
     """Double-column, four-panel figure: a potential-capacity, b capacity and efficiency, c dQ/dE, d average voltages."""
     apply_style(journal)
     w = col_width("double", journal)
     fig, axes = plt.subplots(2, 2, figsize=(w, w * 0.80), layout="constrained")
     fig.get_layout_engine().set(wspace=0.08, hspace=0.06)
     (a, b), (c, d) = axes
-    voltage_capacity(tab, seg, s, cycles, ax=a, palette=palette, journal=journal)
+    voltage_capacity(tab, seg, s, cycles, ax=a, palette=palette, journal=journal,
+                     profile_axes=profile_axes, material=material)
     capacity_efficiency(analysis.cycles, s, ax=b, ce_range=ce_range, journal=journal)
     # colours are those of panel a, so c carries no second cycle legend
     dqde(tab, seg, s, cycles, ax=c, bin_mV=bin_mV, palette=palette, units=dqde_units, journal=journal, legend=False, processed=processed)

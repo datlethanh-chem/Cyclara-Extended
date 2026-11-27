@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import CREDIT, __version__, citation, differential, methods_text, origin_export, plotting
 from .cleaning import exclude_voltage
+from .composition import Composition, ProfileAxes, chronology, profile_coordinates
 from .cycling import Settings, analyse, cumulative_charge, rows
 from .metadata import _raw_header, from_header, sibling_export, theoretical_from_header
 from .segment import segment
@@ -426,6 +427,29 @@ def curve_rows(tab, seg, s, selected):
     return out
 
 
+def composition_rows(run, material):
+    entries = chronology(run.tab, run.seg, run.settings, material, run.selected)
+    material_values = {"alkali_ion": material.ion, "formula": material.formula, "reference_molar_mass_g_mol": material.molar_mass,
+                       "electrons_per_ion": material.electrons, "charge_reaction": material.charge_reaction,
+                       "composition_reference": material.reference, "reference_cycle": material.reference_cycle,
+                       "anchor_branch": material.start_branch}
+    for pair in run.seg.pairs:
+        if pair.index not in run.selected:
+            continue
+        for branch in (pair.charge, pair.discharge):
+            if branch is None or branch.index not in entries:
+                continue
+            entry = entries[branch.index]
+            signed, content = profile_coordinates(run.tab, run.seg, run.settings, branch, entry)
+            original = cumulative_charge(run.tab, run.seg, branch, run.settings.use_instrument_dq) / (
+                3.6 * run.settings.active_mass_mg * 1e-3)
+            for index, (voltage, capacity, q, x) in enumerate(zip(run.tab.e[branch.rows], original, signed, content)):
+                yield {"cycle": pair.index, "branch": branch.direction, "row": branch.start + index + 1,
+                       "potential_V": voltage, "original_specific_capacity_mAh_g": capacity,
+                       "signed_specific_capacity_mAh_g": q, "apparent_alkali_content": x,
+                       "anchor_x0": entry[0].origin, "effective_anchor_cycle": entry[0].anchor_cycle, **material_values}
+
+
 @dataclass
 class ExportOptions:
     plots: set = field(default_factory=lambda: set(FIGURE_NAMES))
@@ -439,6 +463,8 @@ class ExportOptions:
     annotation: str = ""
     figure_size_mm: tuple[float, float] | None = None
     figure_size_plot: str | None = None
+    profile_axes: ProfileAxes | None = None
+    composition: Composition | None = None
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
@@ -511,7 +537,8 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
     j = o.journal
     b = {}
     if tab.e is not None and seg.pairs:
-        b["potential_capacity"] = lambda: plotting.voltage_capacity(tab, seg, s, sel, palette=o.palette, journal=j)
+        b["potential_capacity"] = lambda: plotting.voltage_capacity(
+            tab, seg, s, sel, palette=o.palette, journal=j, profile_axes=o.profile_axes, material=o.composition)
         b["dqde"] = lambda: plotting.dqde(tab, seg, s, sel, bin_mV=run.dqde_mv, palette=o.palette, units=o.dqde_units, journal=j, processed=run.dqde_curves)
         # the evolution figures: availability from the pairs alone (no curve is computed until a figure is drawn)
         evo = run.all_cycles if getattr(o, "evolution_cycles", "all") == "all" else sel
@@ -527,7 +554,8 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
         b["capacity_efficiency"] = lambda: plotting.capacity_efficiency(an.cycles, s, ce_range=o.ce_range, journal=j)
         if s.energy_allowed and tab.e is not None:
             b["average_voltage"] = lambda: plotting.average_voltage(an.cycles, s, journal=j)
-            b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j, processed=run.dqde_curves)
+            b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j, processed=run.dqde_curves,
+                                                           profile_axes=o.profile_axes, material=o.composition)
     return b
 
 
@@ -569,6 +597,8 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
     builders = figure_builders(run, o)
     if tab.e is not None:
         write_csv(out / "curves_potential_capacity.csv", curve_rows(tab, seg, s, selected))
+        if o.composition is not None:
+            write_csv(out / "curves_potential_composition.csv", list(composition_rows(run, o.composition)))
         crv = []
         dq_objs = run.dqde_curves()
         for c, cv in dq_objs:
@@ -632,6 +662,10 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
             profile_name=meta.get("profile") if meta else None, mass_warnings=tuple(run.warnings))),
         "citation": {"reference": citation.plain(), "bibtex": citation.bibtex()},
     }
+    if o.composition is not None:
+        record["composition"] = o.composition.model_dump(mode="json")
+    if o.profile_axes is not None:
+        record["profile_axes"] = o.profile_axes.model_dump(mode="json")
     if tab.excluded_voltage_rows:
         record["scientific_cleaning"] = {"scope": "voltage", "row_id_base": 1,
                                          "excluded_row_ids": [i + 1 for i in sorted(tab.excluded_voltage_rows)]}

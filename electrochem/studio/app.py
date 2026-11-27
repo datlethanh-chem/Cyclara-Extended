@@ -44,6 +44,7 @@ from .mapping import MappingPage
 from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Reactor, Ripple, Sweep, ThemeReveal,
                      animate)
 from .inspector import Inspector
+from .composition_controls import edit_axes, edit_material
 from .differential_controls import edit_differential
 from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, open_questions
 from .palette import Palette
@@ -705,6 +706,9 @@ class MainWindow(QMainWindow):
         for n, cls in VIEWS:
             w = cls()
             w.focusRequested.connect(self.set_focus_cycle)
+            if hasattr(w, "compositionRequested"):
+                w.compositionRequested.connect(lambda: self._edit_composition())
+                w.profileAxesRequested.connect(self._edit_profile_axes)
             if hasattr(w, "processingRequested"):
                 w.processingRequested.connect(self._edit_differential)
             self.views.append(w)
@@ -713,11 +717,14 @@ class MainWindow(QMainWindow):
         self.studio.exportRequested.connect(self.export)
         self.studio.status.connect(self._status)
         self.studio.processingRequested.connect(self._edit_differential)
+        self.studio.compositionRequested.connect(lambda: self._edit_composition())
+        self.studio.profileAxesRequested.connect(self._edit_profile_axes)
         self.stack.addWidget(self.studio)
         self.comparison = ComparisonView(self.open_records, self.undo, lambda: self.rec)
         self.comparison.publicationRequested.connect(self._comparison_figure)
         self.comparison.dataChanged.connect(self._comparison_updated)
         self.comparison.status.connect(self._status)
+        self.comparison.compositionRequested.connect(self._edit_composition)
         self.comparison.differentialRequested.connect(self.set_differential_settings)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.stack.addWidget(self.comparison)
@@ -1920,6 +1927,24 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self.project.changed()
 
+    def _edit_composition(self, record=None):
+        rec = self.rec if record is None else record
+        if rec is not None:
+            material = edit_material(self, rec.composition, rec.answers.molar_mass_g_mol)
+            if material is not None and rec in self.records:
+                rec.composition = material
+                self._show_record()
+                self.comparison.refresh(True)
+                self.project.changed()
+
+    def _edit_profile_axes(self):
+        if self.rec is not None:
+            axes = edit_axes(self, self.rec.profile_axes)
+            if axes is not None:
+                self.rec.profile_axes = axes
+                self._show_record()
+                self.project.changed()
+
     def _edit_differential(self):
         if self.rec is not None:
             settings = edit_differential(self, self.rec.differential, self.rec)
@@ -2037,6 +2062,7 @@ class MainWindow(QMainWindow):
         if any(trace.excluded.any() for trace in data.series):
             write_csv(out / "comparison_original.csv", data, original=True)
         metadata = {"appearance": data.appearance.model_dump(mode="json"),
+                    "profile_axes": data.profile_axes.model_dump(mode="json"),
                     "rate_stages": [dict(stage.model_dump(mode="json"), display_label=label)
                                     for stage, label in data.stages],
                     "measurement": data.extraction_marker,
