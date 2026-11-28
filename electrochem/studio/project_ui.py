@@ -48,6 +48,7 @@ class ProjectUI:
         figures.addAction("Save current figure…", self.save_figure_dialog)
         figures.addAction("Compose multi-panel figure…", self.compose_figure_dialog)
         self.named_menu(figures, self.figures_for_menu, self.open_figure, "figure")
+        project_menu.addAction("Batch export figures and comparisons…", self.batch_export_dialog)
         project_menu.addAction("Project notes…", self.edit_notes)
 
     def comparisons_for_menu(self):
@@ -286,7 +287,7 @@ class ProjectUI:
             self.open_figure(manifest.active_figure)
         else:
             for button in win.view_buttons.buttons():
-                if button.text() == manifest.active_workspace:
+                if button.text() == ("Data" if manifest.active_workspace == "Timeline" else manifest.active_workspace):
                     win.show_view(win.view_buttons.id(button))
                     break
             if manifest.comparison_publication and win.rec is not None:
@@ -433,6 +434,70 @@ class ProjectUI:
         studio.publication_changed()
         win._update_chrome()
 
+    def batch_export_dialog(self):
+        from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QListWidget, QVBoxLayout)
+        from .batch_export import export_batch, from_figure, from_study
+        from .origin_options import choose_origin
+        from . import worker
+
+        sources = ([("Comparison", name, value) for name, value in self.comparisons.items()] +
+                   [("Figure", name, value) for name, value in self.figures.items()])
+        if not sources:
+            self._fail("Nothing to export", "Save one or more figures or comparisons first.")
+            return
+        dialog = QDialog(self.win)
+        dialog.setWindowTitle("Batch export publications")
+        layout = QVBoxLayout(dialog)
+        listing = QListWidget()
+        listing.setSelectionMode(QListWidget.ExtendedSelection)
+        listing.addItems([f"{kind} · {name}" for kind, name, _ in sources])
+        listing.selectAll()
+        layout.addWidget(listing)
+        formats = {fmt: QCheckBox(fmt.upper()) for fmt in ("pdf", "svg", "png")}
+        for option in formats.values():
+            option.setChecked(True)
+            layout.addWidget(option)
+        origin_check = QCheckBox("Origin package")
+        layout.addWidget(origin_check)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if not dialog.exec():
+            return
+        entries = []
+        missing = []
+        for item in listing.selectedItems():
+            kind, name, value = sources[listing.row(item)]
+            make = from_study if kind == "Comparison" else from_figure
+            entry = make(name, value, self.win.records)
+            (missing if entry is None else entries).append(name if entry is None else entry)
+        if not entries:
+            self._fail("Nothing to export", "The selected publications have no current results.")
+            return
+        panels = tuple(panel for entry in entries if entry.page for panel in entry.page.panels)
+        origin = None
+        if origin_check.isChecked() and panels:
+            origin = choose_origin(self.win, panels, individual=False)
+            if origin is None:
+                return
+        parent = QFileDialog.getExistingDirectory(self.win, "Choose where the batch goes",
+                                                  self.win.settings.value("export_dir", ""))
+        if not parent:
+            return
+        target = self.win._claim_folder(Path(parent), "publication-batch")
+        if target is None:
+            return
+        self.win._exports += 1
+        self.win._busy(True, "Batch exporting publications…")
+        def finished(path, results):
+            self.win._comparison_exported(path, results)
+            completed, failures = results
+            self.win._status(f"Exported {len(completed)} publications. {len(missing) + len(failures)} unavailable or failed.")
+        worker.start(worker.Job(target, export_batch, entries, target,
+                                tuple(fmt for fmt, cb in formats.items() if cb.isChecked()), origin),
+                     done=finished, failed=self.win._comparison_export_failed)
+
     def _figure_panels(self, fig):
         """Yield panel settings and original plot styles for saved figure operations."""
         from .native_publication import GROUPS, comparison_appearance, single_settings
@@ -454,7 +519,8 @@ class ProjectUI:
             axes = fig.appearance.profile_axes or rec.profile_axes
             sources = [(f"{chosen}:{index}", single_settings(rec, fig.cycles, kind, axes),
                         fig.appearance.dqde_units if kind == "differential" else None)
-                       for index, kind in enumerate(GROUPS.get(chosen, ()))]
+                       for index, kind in enumerate(GROUPS.get(chosen, ()))
+                       if kind != "efficiency" or fig.appearance.show_ce]
         for key, settings, dq_units in sources:
             settings.profile_axes = fig.appearance.publication_axes.get(key, settings.profile_axes)
             override = fig.appearance.publication_styles.get(key)

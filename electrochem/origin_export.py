@@ -36,7 +36,7 @@ def _write_origin_csv(path, columns, long_names, units, comments):
         w = csv.writer(fh)
         w.writerow(long_names); w.writerow(units); w.writerow(comments)
         for k in range(n):
-            w.writerow([("" if k >= len(c) or c[k] is None or (isinstance(c[k], float) and np.isnan(c[k])) else c[k]) for c in columns])
+            w.writerow([("" if k >= len(c) or c[k] is None or (isinstance(c[k], (float, np.floating)) and not np.isfinite(c[k])) else c[k]) for c in columns])
 
 
 def _units_from_name(name: str) -> str:
@@ -150,6 +150,137 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
     (odir / "README.txt").write_text(_README)
     return odir
 
+
+
+def _origin_text(text):
+    import re
+    return re.sub(r"<(sub|sup)>([^<>]*)</\1>", lambda match:
+                  (r"\-" if match[1] == "sub" else r"\+") + "(" + match[2] + ")", text)
+
+
+def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots", dual_ce=False):
+    """Add editable scientific XY graphs to the same Origin package used by single-cell export."""
+    from shutil import copyfile
+    from . import CREDIT
+    from .composition import secondary_mapping
+    from .studio.plot_edit import curve_presentation, legend_groups
+    from .studio.waterfall import tick_labels
+
+    if not panels:
+        return None
+    odir = Path(out) / "origin"
+    odir.mkdir(parents=True, exist_ok=True)
+    filename = odir / "origin_spec.json"
+    spec = json.loads(filename.read_text(encoding="utf-8")) if filename.exists() else {"software": CREDIT, "cell": title}
+    spec["version"] = 2
+    charts = spec.setdefault("graphs", [])
+    if options.graphs and options.template:
+        template_file = Path(options.template)
+        if template_file.suffix.lower() not in {".otpu", ".otp"}:
+            raise ValueError("Select an Origin graph template (.otpu or .otp).")
+        template = "graph_template" + template_file.suffix
+        copyfile(template_file, odir / template)
+    else:
+        template = ""
+
+    def add(a, b=None):
+        data = panels[a]
+        entries = (data,) if b is None else (data, panels[b])
+        columns, names, units, comments, designations = [], [], [], [], []
+        curves = []
+        graph = {"name": f"{title} · {data.plot}", "plot": data.plot, "curves": curves,
+                 "legend_title": _origin_text(data.appearance.legend_title), "legend": data.appearance.legend,
+                 "legend_style": data.appearance.legend_style.model_dump(), "title": _origin_text(data.appearance.title),
+                 "title_style": data.appearance.title_style.model_dump(),
+                 "notes": list(dict.fromkeys(note for entry in entries for note in entry.warnings)),
+                 "annotations": [note.model_dump() for note in data.appearance.annotations if note.visible],
+                 "stages": [stage.model_dump() | {"display": label} for stage, label in data.stages],
+                 "waterfall": data.waterfall.model_dump() if data.waterfall else None,
+                 "waterfall_ticks": tick_labels(data), "make_graph": options.graphs,
+                 "template": template, "background": data.appearance.background, "grid": data.appearance.grid}
+
+        if axes and axes[a].get("legend_style"):
+            graph["legend_style"] = axes[a]["legend_style"]
+        for note in graph["annotations"]:
+            note["text"] = _origin_text(note["text"])
+
+        def axis_config(panel, side, index):
+            options = getattr(panel.appearance, side)
+            effective = axes[index].get(side, {}) if axes and index < len(axes) else {}
+            return options.model_dump() | effective | {
+                "label": _origin_text(effective.get("label") or options.label or (panel.xlabel if side == "x" else panel.ylabel)),
+                "reverse": panel.profile_axes.reverse if side == "x" else False}
+        graph["x"] = axis_config(data, "x", a)
+        graph["y"] = axis_config(data, "y", a)
+        if b is not None:
+            graph["right"] = axis_config(panels[b], "y", b)
+        if data.secondary is not None:
+            top_name, forward, _ = secondary_mapping(data.secondary, data.profile_axes.mode)
+            top = axis_config(data, "top", a)
+            top["label"] = _origin_text(data.profile_axes.top_label or top_name)
+            limits = graph["x"].get("limits")
+            top.update(slope=float(forward(1) - forward(0)), intercept=float(forward(0)),
+                       limits=list(map(float, forward(limits))) if limits else None)
+            graph["top"] = top
+
+        def column(values, name, unit, comment, axis="n"):
+            columns.append(values)
+            names.append(name)
+            units.append(unit)
+            comments.append(comment)
+            designations.append(axis)
+            return len(columns) - 1
+
+        for layer, panel in enumerate(entries):
+            groups = {trace.key: label for label, group in legend_groups(panel) for trace in group}
+            for trace in panel.series:
+                if not options.includes(trace, panel.appearance):
+                    continue
+                style, color, line, (_, marker), filled, _ = curve_presentation(panel, trace)
+                index = b if layer else a
+                artists = axes[index].get("curves", {}) if axes and index < len(axes) else {}
+                stroke = style.model_dump() | {"color": color, "line": line, "marker": marker, "filled": filled}
+                stroke.update(artists.get(trace.key, artists.get(trace.key.split("/", 1)[-1], {})))
+                label = groups.get(trace.key, trace.legend)
+                comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
+                x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
+                record = {
+                    "x": column(x, panel.x_quantity, panel.x_unit, comment, "x"),
+                    "y": column(trace.plotted_y, panel.y_quantity, panel.y_unit, comment, "y"),
+                    "style": stroke, "layer": layer, "legend_group": f"{layer}:{label}",
+                    "label": _origin_text(panel.appearance.legend_labels.get(label, label)),
+                    "id": trace.key, "dataset_id": trace.dataset_id, "cycle": trace.cycle, "branch": trace.branch,
+                    "processing": trace.interpolation, "bin_mV": trace.bin_mV, "offset": trace.offset,
+                }
+                for values, field, long_name, unit, designation in (
+                    (trace.raw_differential, "raw", "Unshifted signed derivative",
+                     panel.x_unit if panel.waterfall and panel.waterfall.vertical else panel.y_unit, "n"),
+                    (trace.sd, "error", "Sample standard deviation", panel.y_unit, "e"),
+                    (trace.contributors, "n", "Contributing cells", "", "n"),
+                    (trace.reconstructed, "reconstructed", "Reconstructed point", "", "n"),
+                    (trace.original_profile_capacity, "capacity", "Specific capacity", "mAh/g", "n"),
+                    (trace.apparent_content, "composition", "Apparent composition", "", "n"),
+                ):
+                    if values is not None and len(values):
+                        record[field] = column(values, long_name, unit, comment, designation)
+                curves.append(record)
+        if not curves:
+            return
+        graph["worksheet"] = f"plot_{len(charts) + 1:02d}.csv"
+        graph["designations"] = "".join(designations)
+        _write_origin_csv(odir / graph["worksheet"], columns, names, units, comments)
+        charts.append(graph)
+
+    if dual_ce and len(panels) == 2:
+        add(0, 1)
+    else:
+        for i in range(len(panels)):
+            add(i)
+    filename.write_text(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    (odir / "build_origin_project.py").write_text(_SCRIPT, encoding="utf-8")
+    (odir / "README.txt").write_text(_README + "\nAdditional plot sheets use the X/Y designations in origin_spec.json. "
+                                    "The script creates new editable workbooks and graphs.\n", encoding="utf-8")
+    return odir
 
 def write_plateau_tables(odir: Path, report) -> list[Path]:
     """dqde_peaks.csv and dqde_pairs.csv (differential.PlateauReport) in Origin's three-header layout."""
@@ -265,7 +396,8 @@ def log(*parts):
     msg = " ".join(str(x) for x in parts)
     print(msg)
     LOG.write(msg + "\n"); LOG.flush()
-spec = json.load(open(os.path.join(HERE, "origin_spec.json")))
+with open(os.path.join(HERE, "origin_spec.json"), encoding="utf-8") as manifest:
+    spec = json.load(manifest)
 
 if op.oext:
     sys.excepthook = lambda *a: (op.exit(), sys.__excepthook__(*a))
@@ -389,103 +521,278 @@ def plot_props(p, color=None, **props):
             log("  (plot property skipped:", k, ")", exc)
 
 
-cycles, ckeys = load_table("cycles", os.path.join(HERE, "cycles.csv"))
-branches, _ = load_table("branches", os.path.join(HERE, "branches.csv"))
-rests, _ = load_table("rests", os.path.join(HERE, "rests.csv"))
-curves, _ = load_table("curves", os.path.join(HERE, "curves_potential_capacity_wide.csv"))
-dqde, _ = load_table("dqde", os.path.join(HERE, "dqde_wide.csv"))
-overview, _ = load_table("overview", os.path.join(HERE, "overview_time.csv"))
+def legacy_graphs():
+    cycles, ckeys = load_table("cycles", os.path.join(HERE, "cycles.csv"))
+    branches, _ = load_table("branches", os.path.join(HERE, "branches.csv"))
+    rests, _ = load_table("rests", os.path.join(HERE, "rests.csv"))
+    curves, _ = load_table("curves", os.path.join(HERE, "curves_potential_capacity_wide.csv"))
+    dqde, _ = load_table("dqde", os.path.join(HERE, "dqde_wide.csv"))
+    overview, _ = load_table("overview", os.path.join(HERE, "overview_time.csv"))
 
 
-def col(name):
-    return ckeys.index(name)
+    def col(name):
+        return ckeys.index(name)
 
 
-colors = ["#%02x%02x%02x" % tuple(int(255 * v) for v in rgb) for rgb in spec["colors_blue_ramp"]]
+    colors = ["#%02x%02x%02x" % tuple(int(255 * v) for v in rgb) for rgb in spec["colors_blue_ramp"]]
 
-sel = spec["selected_cycles"]
-emin, emax = spec["potential_min"], spec["potential_max"]
-epad = 0.05 * (emax - emin)
+    sel = spec["selected_cycles"]
+    emin, emax = spec["potential_min"], spec["potential_max"]
+    epad = 0.05 * (emax - emin)
 
-# Graph 1: potential vs capacity, one XY pair per branch, cycles in blue shades
-g1 = op.new_graph(template="line", lname="Potential_capacity")
-gl = g1[0]
-for k in range(0, curves.cols, 2):
-    p = gl.add_plot(curves, coly=k + 1, colx=k, type="l")
-    plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
-gl.rescale()
-style_layer(gl, spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", spec["potential_label_title"],
-            xlim=(-0.03 * spec["capacity_max"], 1.05 * spec["capacity_max"]), ylim=(emin - epad, emax + 0.35 * (emax - emin)))
-legend_per_cycle(gl, sel, "top-left")
+    # Graph 1: potential vs capacity, one XY pair per branch, cycles in blue shades
+    g1 = op.new_graph(template="line", lname="Potential_capacity")
+    gl = g1[0]
+    for k in range(0, curves.cols, 2):
+        p = gl.add_plot(curves, coly=k + 1, colx=k, type="l")
+        plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
+    gl.rescale()
+    style_layer(gl, spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", spec["potential_label_title"],
+                xlim=(-0.03 * spec["capacity_max"], 1.05 * spec["capacity_max"]), ylim=(emin - epad, emax + 0.35 * (emax - emin)))
+    legend_per_cycle(gl, sel, "top-left")
 
-# Graph 2: capacity and coulombic efficiency vs cycle number (double Y)
-key_d, key_c = "discharge_plotted", "charge_plotted"      # on the basis the axis title names
-g2 = op.new_graph(template="DoubleY", lname="Capacity_efficiency")
-l1, l2 = g2[0], g2[1]
-pc_ = l1.add_plot(cycles, coly=col(key_c), colx=col("cycle"), type="s"); plot_props(pc_, "#56B4E9", **{"symbol.kind": 5, "symbol.interior": 1, "symbol.size": 5})   # charge: light-blue diamond
-pd_ = l1.add_plot(cycles, coly=col(key_d), colx=col("cycle"), type="s"); plot_props(pd_, "#0072B2", **{"symbol.kind": 2, "symbol.interior": 1, "symbol.size": 5})   # discharge: blue circle
-pe_ = l2.add_plot(cycles, coly=col("coulombic_efficiency_pct"), colx=col("cycle"), type="s"); plot_props(pe_, "#000000", **{"symbol.kind": 3, "symbol.interior": 1, "symbol.size": 5})
-l1.rescale(); l2.rescale()
-qmax = max((v for v in cycles.to_list(col(key_c)) + cycles.to_list(col(key_d)) if isinstance(v, (int, float)) and not math.isnan(v)), default=1.0)
-style_layer(l1, "Cycle number", spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", xlim=(0, spec["n_cycles"] + 1), ylim=(0, qmax * 1.4))
-style_layer(l2, "Cycle number", "Coulombic efficiency (%)", xlim=(0, spec["n_cycles"] + 1),
-            ylim=tuple(spec["ce_ylim"]))      # contains every value, as in the exported figure
-legend_text(l1, "\\l(1) Charge%(CRLF)\\l(2) Discharge%(CRLF)\\l(2.1) Coulombic efficiency", "bottom-right")
+    # Graph 2: capacity and coulombic efficiency vs cycle number (double Y)
+    key_d, key_c = "discharge_plotted", "charge_plotted"      # on the basis the axis title names
+    g2 = op.new_graph(template="DoubleY", lname="Capacity_efficiency")
+    l1, l2 = g2[0], g2[1]
+    pc_ = l1.add_plot(cycles, coly=col(key_c), colx=col("cycle"), type="s"); plot_props(pc_, "#56B4E9", **{"symbol.kind": 5, "symbol.interior": 1, "symbol.size": 5})   # charge: light-blue diamond
+    pd_ = l1.add_plot(cycles, coly=col(key_d), colx=col("cycle"), type="s"); plot_props(pd_, "#0072B2", **{"symbol.kind": 2, "symbol.interior": 1, "symbol.size": 5})   # discharge: blue circle
+    pe_ = l2.add_plot(cycles, coly=col("coulombic_efficiency_pct"), colx=col("cycle"), type="s"); plot_props(pe_, "#000000", **{"symbol.kind": 3, "symbol.interior": 1, "symbol.size": 5})
+    l1.rescale(); l2.rescale()
+    qmax = max((v for v in cycles.to_list(col(key_c)) + cycles.to_list(col(key_d)) if isinstance(v, (int, float)) and not math.isnan(v)), default=1.0)
+    style_layer(l1, "Cycle number", spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", xlim=(0, spec["n_cycles"] + 1), ylim=(0, qmax * 1.4))
+    style_layer(l2, "Cycle number", "Coulombic efficiency (%)", xlim=(0, spec["n_cycles"] + 1),
+                ylim=tuple(spec["ce_ylim"]))      # contains every value, as in the exported figure
+    legend_text(l1, "\\l(1) Charge%(CRLF)\\l(2) Discharge%(CRLF)\\l(2.1) Coulombic efficiency", "bottom-right")
 
-# Graph 3: dQ/dE with potential on the vertical axis
-g3 = op.new_graph(template="line", lname="dQdE")
-gl = g3[0]
-for k in range(0, dqde.cols, 2):
-    p = gl.add_plot(dqde, coly=k + 1, colx=k, type="l")
-    plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
-gl.rescale()
-xl = 1.1 if spec["dqde_units"] == "a.u." else None
-rows = ((len(sel) + 1) // 2 if len(sel) > 4 else len(sel)) + 1
-frac_bottom = rows * 0.068 + 0.03
-frac_top = 0.16
-total = (emax - emin) / (1 - frac_bottom - frac_top)
-style_layer(gl, "d\\i(Q)/d\\i(E) (" + spec["dqde_units"] + ")", spec["potential_label_title"],
-            xlim=(-xl, xl) if xl else None, ylim=(emin - frac_bottom * total, emax + frac_top * total))
-legend_per_cycle(gl, sel, "bottom-left", title="10 mV bins")
-lt(gl, "draw -n zline -l -v 0;", "zline.color=color(190,190,190);")      # grey line at dQ/dE = 0
-ya = emax + 0.05 * total                                                  # arrows just above the data
-yl_ = emax + 0.10 * total                                                 # labels above the arrows, inside the frame
-xa = xl if xl else 1.0
-lt(gl, 'label -s -n lblD Discharge;', f"lblD.x={-0.5 * xa};", f"lblD.y={yl_};", "lblD.fsize=16;",
-       'label -s -n lblC Charge;', f"lblC.x={0.5 * xa};", f"lblC.y={yl_};", "lblC.fsize=16;",
-       f"draw -n arrD -la {{{-0.05 * xa}, {ya}, {-0.95 * xa}, {ya}}};",
-       f"draw -n arrC -la {{{0.05 * xa}, {ya}, {0.95 * xa}, {ya}}};")
+    # Graph 3: dQ/dE with potential on the vertical axis
+    g3 = op.new_graph(template="line", lname="dQdE")
+    gl = g3[0]
+    for k in range(0, dqde.cols, 2):
+        p = gl.add_plot(dqde, coly=k + 1, colx=k, type="l")
+        plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
+    gl.rescale()
+    xl = 1.1 if spec["dqde_units"] == "a.u." else None
+    rows = ((len(sel) + 1) // 2 if len(sel) > 4 else len(sel)) + 1
+    frac_bottom = rows * 0.068 + 0.03
+    frac_top = 0.16
+    total = (emax - emin) / (1 - frac_bottom - frac_top)
+    style_layer(gl, "d\\i(Q)/d\\i(E) (" + spec["dqde_units"] + ")", spec["potential_label_title"],
+                xlim=(-xl, xl) if xl else None, ylim=(emin - frac_bottom * total, emax + frac_top * total))
+    legend_per_cycle(gl, sel, "bottom-left")
+    lt(gl, "draw -n zline -l -v 0;", "zline.color=color(190,190,190);")      # grey line at dQ/dE = 0
+    ya = emax + 0.05 * total                                                  # arrows just above the data
+    yl_ = emax + 0.10 * total                                                 # labels above the arrows, inside the frame
+    xa = xl if xl else 1.0
+    lt(gl, 'label -s -n lblD Discharge;', f"lblD.x={-0.5 * xa};", f"lblD.y={yl_};", "lblD.fsize=16;",
+           'label -s -n lblC Charge;', f"lblC.x={0.5 * xa};", f"lblC.y={yl_};", "lblC.fsize=16;",
+           f"draw -n arrD -la {{{-0.05 * xa}, {ya}, {-0.95 * xa}, {ya}}};",
+           f"draw -n arrC -la {{{0.05 * xa}, {ya}, {0.95 * xa}, {ya}}};")
 
-# Graph 4: average potentials and hysteresis (double Y)
-g4 = op.new_graph(template="DoubleY", lname="Average_voltage")
-l1, l2 = g4[0], g4[1]
-p1 = l1.add_plot(cycles, coly=col("average_charge_voltage_V"), colx=col("cycle"), type="s"); plot_props(p1, "#D55E00", **{"symbol.kind": 3, "symbol.interior": 1, "symbol.size": 5})
-p2 = l1.add_plot(cycles, coly=col("average_discharge_voltage_V"), colx=col("cycle"), type="s"); plot_props(p2, "#0072B2", **{"symbol.kind": 4, "symbol.interior": 1, "symbol.size": 5})
-p3 = l2.add_plot(cycles, coly=col("average_voltage_hysteresis_V"), colx=col("cycle"), type="s"); plot_props(p3, "#000000", **{"symbol.kind": 1, "symbol.interior": 1, "symbol.size": 4})
-l1.rescale(); l2.rescale()
-vc = [v for v in cycles.to_list(col("average_charge_voltage_V")) if isinstance(v, (int, float)) and not math.isnan(v)]
-vd = [v for v in cycles.to_list(col("average_discharge_voltage_V")) if isinstance(v, (int, float)) and not math.isnan(v)]
-span = max(vc) - min(vd)
-style_layer(l1, "Cycle number", "Average potential (V)", xlim=(0, spec["n_cycles"] + 1), ylim=(min(vd) - 0.08 * span, max(vc) + 0.40 * span))
-style_layer(l2, "Cycle number", "Average voltage hysteresis, \\g(D)\\i(E) (V)", xlim=(0, spec["n_cycles"] + 1), ylim=(0, (max(vc) - min(vd)) * 2.2))
-legend_text(l1, "\\l(1) Average charge voltage%(CRLF)\\l(2) Average discharge voltage%(CRLF)\\l(2.1) Hysteresis, \\g(D)\\i(E)", "top-right")
+    # Graph 4: average potentials and hysteresis (double Y)
+    g4 = op.new_graph(template="DoubleY", lname="Average_voltage")
+    l1, l2 = g4[0], g4[1]
+    p1 = l1.add_plot(cycles, coly=col("average_charge_voltage_V"), colx=col("cycle"), type="s"); plot_props(p1, "#D55E00", **{"symbol.kind": 3, "symbol.interior": 1, "symbol.size": 5})
+    p2 = l1.add_plot(cycles, coly=col("average_discharge_voltage_V"), colx=col("cycle"), type="s"); plot_props(p2, "#0072B2", **{"symbol.kind": 4, "symbol.interior": 1, "symbol.size": 5})
+    p3 = l2.add_plot(cycles, coly=col("average_voltage_hysteresis_V"), colx=col("cycle"), type="s"); plot_props(p3, "#000000", **{"symbol.kind": 1, "symbol.interior": 1, "symbol.size": 4})
+    l1.rescale(); l2.rescale()
+    vc = [v for v in cycles.to_list(col("average_charge_voltage_V")) if isinstance(v, (int, float)) and not math.isnan(v)]
+    vd = [v for v in cycles.to_list(col("average_discharge_voltage_V")) if isinstance(v, (int, float)) and not math.isnan(v)]
+    span = max(vc) - min(vd)
+    style_layer(l1, "Cycle number", "Average potential (V)", xlim=(0, spec["n_cycles"] + 1), ylim=(min(vd) - 0.08 * span, max(vc) + 0.40 * span))
+    style_layer(l2, "Cycle number", "Average voltage hysteresis, \\g(D)\\i(E) (V)", xlim=(0, spec["n_cycles"] + 1), ylim=(0, (max(vc) - min(vd)) * 2.2))
+    legend_text(l1, "\\l(1) Average charge voltage%(CRLF)\\l(2) Average discharge voltage%(CRLF)\\l(2.1) Hysteresis, \\g(D)\\i(E)", "top-right")
 
-# Graph 5: overview, potential on the left axis and current on the right
-g5 = op.new_graph(template="DoubleY", lname="Overview_time")
-l1, l2 = g5[0], g5[1]
-plot_props(l1.add_plot(overview, coly=1, colx=0, type="l"), "#0072B2", **{"line.width": 1})
-plot_props(l2.add_plot(overview, coly=2, colx=0, type="l"), "#D55E00", **{"line.width": 1})
-l1.rescale(); l2.rescale()
-style_layer(l1, "Time (h)", spec["potential_label_title"])
-style_layer(l2, "Time (h)", "Current (mA)")
-lt(l1, "label -r legend;")
-lt(l2, "label -r legend;")
+    # Graph 5: overview, potential on the left axis and current on the right
+    g5 = op.new_graph(template="DoubleY", lname="Overview_time")
+    l1, l2 = g5[0], g5[1]
+    plot_props(l1.add_plot(overview, coly=1, colx=0, type="l"), "#0072B2", **{"line.width": 1})
+    plot_props(l2.add_plot(overview, coly=2, colx=0, type="l"), "#D55E00", **{"line.width": 1})
+    l1.rescale(); l2.rescale()
+    style_layer(l1, "Time (h)", spec["potential_label_title"])
+    style_layer(l2, "Time (h)", "Current (mA)")
+    lt(l1, "label -r legend;")
+    lt(l2, "label -r legend;")
+
+
+def safe_text(value):
+    # Keep text inside one LabTalk string literal and disable substitution.
+    return str(value).replace('"', "'").replace("%", "％").replace("\r", " ").replace("\n", " ")
+
+
+def rgb(value):
+    if isinstance(value, str) and len(value) == 7 and value[0] == "#":
+        return "color(" + ",".join(str(int(value[i:i+2], 16)) for i in (1, 3, 5)) + ")"
+    return None
+
+
+def font(gl, name, style):
+    size = style.get("size")
+    color = rgb(style.get("color"))
+    family = style.get("family")
+    if size:
+        lt(gl, f"{name}.fsize={size};")
+    if color:
+        lt(gl, f"{name}.color={color};")
+    if family:
+        lt(gl, f'{name}.font$="{safe_text(family)}";')
+    if style.get("bold") is not None:
+        lt(gl, f"{name}.bold={int(style['bold'])};")
+    if style.get("italic") is not None:
+        lt(gl, f"{name}.italic={int(style['italic'])};")
+
+
+def configure_axis(gl, dimension, axis, label_object):
+    target = gl.axis(dimension)
+    target.title = axis["label"] if axis.get("show_title") is not False else ""
+    limits = axis.get("limits") or (axis.get("low"), axis.get("high"))
+    if None not in limits:
+        setter = gl.set_xlim if dimension == "x" else gl.set_ylim
+        if axis.get("reverse") and limits[0] < limits[1]:
+            limits = tuple(reversed(limits))
+        step = axis.get("interval")
+        setter(*limits, step) if step else setter(*limits)
+    if axis.get("logarithmic"):
+        target.scale = "log10"
+    if axis.get("direction") == "out":
+        lt(gl, f"layer.{dimension}.ticks=2;")
+    if axis.get("width"):
+        lt(gl, f"layer.{dimension}.width={axis['width']};")
+    if axis.get("minor_interval") and axis.get("interval") and axis.get("show_minor") is not False:
+        minor = max(0, round(axis["interval"] / axis["minor_interval"]) - 1)
+        lt(gl, f"layer.{dimension}.minorTicks={minor};")
+    if axis.get("show_labels") is not None:
+        lt(gl, f"layer.{dimension}.showLabels={int(axis['show_labels'])};")
+    if axis.get("show_major") is False:
+        lt(gl, f"layer.{dimension}.ticks=0;")
+    if axis.get("show_minor") is False:
+        lt(gl, f"layer.{dimension}.minorTicks=0;")
+    if axis.get("show_spine") is False:
+        lt(gl, f"layer.{dimension}.show=0;")
+    if axis.get("tick_style", {}).get("size"):
+        lt(gl, f"layer.{dimension}.label.pt={axis['tick_style']['size']};")
+    font(gl, label_object, axis.get("text_style", {}))
+
+
+def custom_graph(graph):
+    wks, _ = load_table(graph["name"], os.path.join(HERE, graph["worksheet"]))
+    wks.cols_axis(graph["designations"])
+    if not graph["make_graph"]:
+        return
+    template = graph["template"]
+    default = "DoubleY" if "right" in graph else "DoubleX" if "top" in graph else "line"
+    graph_page = op.new_graph(template=os.path.join(HERE, template) if template else default, lname=graph["name"])
+    if graph_page is None:
+        log("Template unavailable; using a plain graph:", template or default)
+        graph_page = op.new_graph(template="line", lname=graph["name"])
+    if "right" in graph or "top" in graph:
+        try:
+            second = graph_page[1]
+        except (IndexError, TypeError):
+            second = graph_page.add_layer(2 if "right" in graph else 3)
+    primary = graph_page[0]
+    markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 13, "x": 8, "+": 7}
+    lines = {"-": 0, "--": 1, ":": 2, "-.": 3}
+    entries, used = [], set()
+    counts = [0, 0]
+    for curve in graph["curves"]:
+        layer = curve["layer"]
+        gl = graph_page[layer]
+        style = curve["style"]
+        marker = markers.get(style["marker"], 0)
+        line = lines.get(style["line"])
+        kind = "l"
+        if marker:
+            kind = "y" if line is not None else "s"
+        plot = gl.add_plot(wks, colx=curve["x"], coly=curve["y"], type=kind,
+                           colyerr=curve.get("error", -1))
+        if plot is None:
+            log("Curve skipped by Origin:", curve["id"])
+            continue
+        counts[layer] += 1
+        props = {"symbol.kind": marker, "symbol.size": round(style["size"]),
+                 "symbol.interior": 1 if style["filled"] else 2, "symbol.edgewidth": round(style["edge_width"]),
+                 "line.width": round(style["width"] * 2), "line.style": line or 0}
+        plot_props(plot, style["color"], **props)
+        plot.transparency = round(100 * (1 - style["opacity"]))
+        if edge := rgb(style.get("edge_color")):
+            lt(gl, f"set %({counts[layer]}) -k {edge};")
+        if style.get("visible") is False:
+            lt(gl, f"set %({counts[layer]}) -s 0;")
+        if curve["legend_group"] not in used and style.get("visible", True):
+            used.add(curve["legend_group"])
+            plot_index = counts[layer]
+            location = f"{layer + 1}.{plot_index}" if layer else str(plot_index)
+            entries.append(rf"\l({location}) " + safe_text(curve["label"]))
+    primary.rescale()
+    if background := rgb(graph.get("background")):
+        lt(primary, f"layer.background={background};")
+    if graph.get("grid") is not None:
+        lt(primary, f"layer.x.showGrids={int(graph['grid'])};", f"layer.y.showGrids={int(graph['grid'])};")
+    configure_axis(primary, "x", graph["x"], "xb")
+    configure_axis(primary, "y", graph["y"], "yl")
+    if "right" in graph:
+        second.rescale()
+        configure_axis(second, "x", graph["x"], "xb")
+        configure_axis(second, "y", graph["right"], "yr")
+    if "top" in graph:
+        try:
+            configure_axis(second, "x", graph["top"], "xt")
+        except Exception as exc:
+            log("Origin template does not expose a top layer; conversion retained in the manifest:", exc)
+    if graph.get("legend") == "hidden":
+        lt(primary, "label -r legend;")
+    elif entries:
+        if graph.get("legend_title"):
+            entries.insert(0, safe_text(graph["legend_title"]))
+        legend_text(primary, "%(CRLF)".join(entries), graph["legend"].replace("upper", "top"))
+        font(primary, "legend", graph["legend_style"])
+    if graph["title"]:
+        lt(primary, f'label -s -n cyclara_title "{safe_text(graph["title"])}";')
+        font(primary, "cyclara_title", graph["title_style"])
+    for index, note in enumerate(graph["annotations"]):
+        name = f"cyclara_note{index}"
+        if note["kind"] == "text":
+            lt(primary, f'label -s -n {name} "{safe_text(note["text"])}";',
+               f"{name}.x={note['x']};", f"{name}.y={note['y']};")
+            font(primary, name, note.get("style", {}))
+        elif note["kind"] in {"horizontal", "vertical"}:
+            direction, key = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
+            lt(primary, f"draw -n {name} -l -{direction} {note[key]};")
+    for index, stage in enumerate(graph["stages"]):
+        name = f"cyclara_rate{index}"
+        height = "to" if stage["position"] == "top" else "from"
+        number = (stage["start"] + stage["end"]) / 2
+        lt(primary, f'label -s -n {name} "{safe_text(stage["display"])}";',
+           f"{name}.x={number};", f"{name}.y=layer.y.{height};")
+        if stage["boundaries"]:
+            lt(primary, f"draw -n {name}a -l -v {stage['start'] - .5};",
+               f"draw -n {name}b -l -v {stage['end'] + .5};")
+    for index, (offset, label) in enumerate(graph["waterfall_ticks"]):
+        name = f"cyclara_cycle{index}"
+        reverse = graph["waterfall"]["vertical"]
+        x, y = (offset, "layer.y.from") if reverse else ("layer.x.from", offset)
+        lt(primary, f'label -s -n {name} "{safe_text(label)}";', f"{name}.x={x};", f"{name}.y={y};")
+
+
+if "colors_blue_ramp" in spec:
+    legacy_graphs()
+for graph in spec.get("graphs", []):
+    try:
+        custom_graph(graph)
+    except Exception as exc:
+        log("Graph skipped:", graph["name"], exc)
 
 try:
     op.lt_exec(f'type "Built by {spec.get("software", "electrochem-toolkit")}";')
 except Exception:
     pass
-out = os.path.join(HERE, os.path.splitext(spec["cell"])[0] + ".opju")
+stem = os.path.splitext(os.path.basename(spec["cell"]))[0]
+out = os.path.join(HERE, stem + ".opju")
+number = 2
+while os.path.exists(out):
+    out = os.path.join(HERE, f"{stem}_{number}.opju")
+    number += 1
 op.save(out)
 log("saved", out)
 LOG.close()

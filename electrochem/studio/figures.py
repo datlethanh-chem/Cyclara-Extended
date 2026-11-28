@@ -79,7 +79,11 @@ SHAPES = {"summary": ("double", 0.80), "overview_time": ("double", 0.42), "dqde_
 def render(run, opts, name, dpi):
     """Draw the preview and record curve and axis hit locations in the worker."""
     with RENDER_LOCK:
-        if opts.publication_page is not None:
+        if opts.publication_source is not None:
+            from .native_publication import apply_overrides
+            fig = apply_overrides(workflow.figure_builders(run, opts)[name](), opts.publication_source,
+                                  opts.publication_page or opts.publication_source)
+        elif opts.publication_page is not None:
             fig = build_page(opts.publication_page, opts.journal)
         elif name == "comparison":
             from .comparison import build_figure
@@ -115,6 +119,7 @@ class FigureStudio(QWidget):
         super().__init__(parent)
         self.rec = None
         self.profile_snapshot = None
+        self.composition_snapshot = None
         self.plot_style_snapshot = None
         self.grid_page = None
         self.publication_styles = {}
@@ -148,7 +153,7 @@ class FigureStudio(QWidget):
         side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         side = QWidget(); side_scroll.setWidget(side)
         spl.addWidget(side_scroll)
-        sl = QVBoxLayout(side); sl.setContentsMargins(12, 12, 12, 12); sl.setSpacing(5)
+        sl = QVBoxLayout(side); sl.setContentsMargins(7, 8, 7, 8); sl.setSpacing(5)
         self.list = QListWidget()
         self.list.setFixedHeight(len(ORDER) * 34 + 10)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -177,12 +182,16 @@ class FigureStudio(QWidget):
         combo("Coulombic efficiency axis", [("Zoomed to the data", "auto"), ("0 to 100 %", "full")], "ce")
         combo("Differential capacity", [("Normalised (a.u.)", "au"), ("Real units", "real")], "dq")
         combo("dQ/dE map and surface", [("Every cycle", "all"), ("Selected cycles", "selected")], "evo")
-        self.composition_button = QPushButton("Composition parameters…")
-        self.composition_button.clicked.connect(self.compositionRequested)
-        sl.addWidget(self.composition_button)
-        self.profile_axes_button = QPushButton("Profile horizontal axes…")
+        self.show_ce = QCheckBox("Show coulombic efficiency")
+        self.show_ce.setChecked(True)
+        self.show_ce.toggled.connect(self._changed)
+        sl.addWidget(self.show_ce)
+        self.profile_axes_button = QPushButton("Profile axes and composition…")
         self.profile_axes_button.clicked.connect(self._edit_profile_axes)
         sl.addWidget(self.profile_axes_button)
+        self.processing_btn = QPushButton("dQ/dV processing…")
+        self.processing_btn.clicked.connect(self.processingRequested)
+        sl.addWidget(self.processing_btn)
         l = QLabel("Files"); l.setProperty("role", "section"); sl.addWidget(l)
         self.fmt = {}
         row = QHBoxLayout()
@@ -197,14 +206,12 @@ class FigureStudio(QWidget):
         sl.addWidget(self.origin)
         self.origin.toggled.connect(self.configurationChanged.emit)
         sl.addStretch(1)
-        self.export_btn = QPushButton("Export figures and tables…")
+        self.export_btn = QPushButton("Export…")
+        self.export_btn.setToolTip("Export selected figures and numerical tables")
         self.export_btn.setProperty("kind", "primary")
         self.export_btn.setIcon(theme.icon("export", theme.tokens().primary_text))
         self.export_btn.clicked.connect(lambda: self.exportRequested.emit(self.options()))
         brow = QHBoxLayout(); brow.setContentsMargins(12, 4, 12, 12); brow.addWidget(self.export_btn)
-        self.processing_btn = QPushButton("dQ/dV processing…")
-        self.processing_btn.clicked.connect(self.processingRequested)
-        brow.addWidget(self.processing_btn)
         spl.addLayout(brow)
         self.list_panel = Panel(side_panel, "Figure List", edge="left")
         root.addWidget(self.list_panel)
@@ -284,10 +291,11 @@ class FigureStudio(QWidget):
     def _edit_profile_axes(self):
         if self.rec is None:
             return
-        from .composition_controls import edit_axes
-        updated = edit_axes(self, self.profile_snapshot or self.rec.profile_axes)
-        if updated is not None:
-            self.profile_snapshot = updated
+        from .composition_controls import edit_profile
+        values = edit_profile(self, self.profile_snapshot or self.rec.profile_axes,
+                              self.composition_snapshot or self.rec.composition, self.rec.answers.molar_mass_g_mol)
+        if values is not None:
+            self.profile_snapshot, self.composition_snapshot = values
             self.configurationChanged.emit()
             self._timer.start()
 
@@ -295,13 +303,13 @@ class FigureStudio(QWidget):
         plots = {self.list.item(k).data(Qt.UserRole) for k in range(self.list.count())
                  if self.list.item(k).checkState() == Qt.Checked}
         return workflow.ExportOptions(plots=plots, formats=tuple(f for f, cb in self.fmt.items() if cb.isChecked()) or ("pdf",),
-                                      palette=self.palette.currentData(), ce_range=self.ce.currentData(),
+                                      palette=self.palette.currentData(), ce_range=self.ce.currentData(), show_ce=self.show_ce.isChecked(),
                                       dqde_units=self.dq.currentData(), origin=self.origin.isChecked(),
                                       journal=self.journal.currentData(), evolution_cycles=self.evo.currentData(),
                                       annotation=self.annotation, figure_size_mm=self.size_override,
                                       figure_size_plot=self.current if self.size_override is not None else None,
                                       profile_axes=self.profile_snapshot or (self.rec.profile_axes if self.rec else None),
-                                      composition=self.rec.composition if self.rec else None,
+                                      composition=self.composition_snapshot or (self.rec.composition if self.rec else None),
                                       page_options=self.page_options if self.page_options != PageOptions() else None,
                                       studio_plot_record=(replace(self.rec, plot_appearance=self.plot_style_snapshot)
                                                           if self.rec is not None and self.plot_style_snapshot is not None
@@ -320,9 +328,9 @@ class FigureStudio(QWidget):
                             and self._single_appearance is not None else (options.journal, options.formats))
         plots = options.plots if self.comparison is None and self.grid_page is None else workflow.FIGURE_NAMES
         return Appearance(journal=journal, formats=list(formats), palette=options.palette,
-                          ce_range=options.ce_range, dqde_units=options.dqde_units, origin=options.origin,
+                          ce_range=options.ce_range, show_ce=options.show_ce, dqde_units=options.dqde_units, origin=options.origin,
                           evolution_cycles=options.evolution_cycles, plots=sorted(plots), picked=self.picked, zoom=self.zoom,
-                          profile_axes=self.profile_snapshot, plot_appearance=self.plot_style_snapshot,
+                          profile_axes=self.profile_snapshot, composition=self.composition_snapshot, plot_appearance=self.plot_style_snapshot,
                           publication_styles=dict(self.publication_styles),
                           publication_axes=dict(self.publication_axes), page=self.page_options)
 
@@ -333,9 +341,11 @@ class FigureStudio(QWidget):
                               (self.dq, appearance.dqde_units), (self.evo, appearance.evolution_cycles)):
             with QSignalBlocker(widget):
                 widget.setCurrentIndex(widget.findData(value))
-        with QSignalBlocker(self.origin):
+        with QSignalBlocker(self.origin), QSignalBlocker(self.show_ce):
             self.origin.setChecked(appearance.origin)
+            self.show_ce.setChecked(appearance.show_ce)
         self.profile_snapshot = appearance.profile_axes
+        self.composition_snapshot = appearance.composition
         self.plot_style_snapshot = appearance.plot_appearance
         self.publication_styles = dict(appearance.publication_styles)
         self.publication_axes = dict(appearance.publication_axes)
@@ -373,13 +383,20 @@ class FigureStudio(QWidget):
         self.configurationChanged.emit()
 
     def _comparison_mode(self, enabled):
-        for key in ("palette", "ce", "dq", "evo"):
-            getattr(self, key).setVisible(not enabled)
-            self._option_labels[key].setVisible(not enabled)
-        self.origin.setVisible(not enabled)
-        self.composition_button.setVisible(not enabled)
-        self.profile_axes_button.setVisible(not enabled)
         self.list.setFixedHeight(44 if enabled else len(ORDER) * 34 + 10)
+
+    def _sidebar(self):
+        plot = self.current
+        choice = self.comparison.plot if self.comparison is not None else None
+        flags = {"palette": plot in {"potential_capacity", "dqde", "summary"},
+                 "ce": plot == "capacity_efficiency", "dq": plot in {"dqde", "summary", "dqde_map", "dqde_surface"},
+                 "evo": plot in {"dqde_map", "dqde_surface"}}
+        for key, visible in flags.items():
+            getattr(self, key).setVisible(visible)
+            self._option_labels[key].setVisible(visible)
+        self.show_ce.setVisible(flags["ce"])
+        self.processing_btn.setVisible(flags["dq"] or choice in {"differential", "waterfall"})
+        self.profile_axes_button.setVisible(plot == "potential_capacity")
 
     def _appearance(self):
         return self.journal.currentData(), tuple(f for f, box in self.fmt.items() if box.isChecked())
@@ -416,7 +433,7 @@ class FigureStudio(QWidget):
             self._apply_appearance(settings.journal, settings.formats)
         self.list.blockSignals(True)
         self.list.clear()
-        item = QListWidgetItem("Comparison overlay")
+        item = QListWidgetItem("dQ/dV waterfall" if data.waterfall is not None else "Comparison overlay")
         item.setData(Qt.UserRole, "comparison")
         self.list.addItem(item)
         self.list.setCurrentRow(0)
@@ -439,6 +456,7 @@ class FigureStudio(QWidget):
             self.publication_styles = {}
             self.publication_axes = {}
             self.profile_snapshot = None
+            self.composition_snapshot = None
             self.plot_style_snapshot = None
             self.size_override = None
             self.cycle_override = None
@@ -522,7 +540,7 @@ class FigureStudio(QWidget):
               bool(self.comparison.series) if self.comparison is not None else
               self.rec is not None and self.rec.run is not None and bool(self.options().plots))
         self.export_btn.setEnabled(ok)
-        self.processing_btn.setVisible(self.comparison is None and self.grid_page is None)
+        self._sidebar()
         self.processing_btn.setEnabled(ok)
 
     def _pick(self, row):
@@ -532,6 +550,7 @@ class FigureStudio(QWidget):
         if not (it.flags() & Qt.ItemIsEnabled):
             return
         self.current = it.data(Qt.UserRole)
+        self._sidebar()
         self.picked = self.current
         self.configurationChanged.emit()
         self._timer.start()
@@ -572,7 +591,7 @@ class FigureStudio(QWidget):
             self.grid_page = None
             self._comparison_mode(False)
 
-    def editable_page(self):
+    def source_page(self):
         if self.grid_page is not None:
             page = self.grid_page
         elif self.comparison is not None:
@@ -583,17 +602,21 @@ class FigureStudio(QWidget):
                 return None
             options = self.options()
             key = (id(self.rec.run), self.current, tuple(self.selected_cycles(self.rec)),
-                   options.profile_axes, options.dqde_units, options.ce_range,
+                   options.profile_axes, options.dqde_units, options.ce_range, options.show_ce, options.composition,
                    dict(options.studio_plot_record.plot_appearance))
             if self._page_cache is None or self._page_cache[0] != key:
                 run = replace(self.rec.run, selected=list(key[2]))
                 self._page_cache = key, single_panels(run, options, self.current)
             page = self._page_cache[1]
-        return page.styled(self.publication_styles, self.publication_axes, self.current)
+        return page
+
+    def editable_page(self):
+        page = self.source_page()
+        return page.styled(self.publication_styles, self.publication_axes, self.current) if page else None
 
     def publication_page(self):
         overrides = self.publication_styles.keys() | self.publication_axes.keys()
-        if self.grid_page is not None or any(k.startswith(f"{self.current}:") for k in overrides):
+        if self.grid_page is not None or self.comparison is not None or any(k.startswith(f"{self.current}:") for k in overrides):
             return self.editable_page()
         return None
 
@@ -616,6 +639,8 @@ class FigureStudio(QWidget):
             return
         opts = self.options()
         page = self.publication_page()
+        if self.rec is not None:
+            opts.publication_source = self.source_page()
         if page is not None:
             opts.publication_page = page
         run = self.comparison or self.grid_page

@@ -29,10 +29,9 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
-import pyqtgraph as pg
 
 from .panels import CompactLabel, Panel
-from .plot_controls import plot_button
+from .plot_controls import plot_button, plot_mouse_mode
 from .. import __author__, __url__, __version__, methods_text, origin_export, workflow
 from ..cycling import cycle_capacity
 from ..metadata import _raw_header, exported_from
@@ -54,7 +53,7 @@ from .palette import Palette
 from .project_ui import ProjectUI
 from .strip import CycleStrip, compress
 from .tables import Results
-from .views import (CapacityView, DataView, DifferentialView, EvolutionView, OverviewView, ProfilesView, TimelineView,
+from .views import (CapacityView, DataView, DifferentialView, EvolutionView, OverviewView, ProfilesView,
                     VoltageView, capacity_unit, ref_text)
 
 APP_NAME = brand.APP_NAME
@@ -262,7 +261,7 @@ class Toast(QFrame):
 
 # ------------------------------------------------------------------ window
 VIEWS = [("Overview", OverviewView), ("Profiles", ProfilesView), ("Capacity", CapacityView),
-         ("dQ/dE", DifferentialView), ("Evolution", EvolutionView), ("Voltage", VoltageView), ("Timeline", TimelineView),
+         ("dQ/dE", DifferentialView), ("Evolution", EvolutionView), ("Voltage", VoltageView),
          ("Data", DataView)]
 VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison", "Data Cleaning"]
 ISSUES = f"{__url__}/issues"
@@ -717,6 +716,11 @@ class MainWindow(QMainWindow):
         head.addWidget(self.detach_button)
         head.addWidget(plot_button("focus", "Focus Plot", lambda: self.act["focus_plot"].trigger()))
         head.addWidget(plot_button("fit", "Fit plot", self.fit_view))
+        for icon, label, action in (("zoom", "Rectangle zoom", lambda: self._mouse_mode("zoom")),
+                                    ("pan", "Pan plots", lambda: self._mouse_mode("pan")),
+                                    ("cursor", "Inspect data", lambda: self._mouse_mode(None)),
+                                    ("properties", "Plot properties", self._plot_properties)):
+            head.addWidget(plot_button(icon, label, action))
         self.stale = QLabel("Updating for your last answer: until it is done, plots and tables show your previous answers")
         self.stale.setProperty("role", "provisional")
         self.stale.setWordWrap(True)
@@ -736,6 +740,8 @@ class MainWindow(QMainWindow):
             w.detachRequested.connect(lambda kind: self.open_plot_window(kind or None))
             w.publicationRequested.connect(self.open_native_publication)
             w.plotAppearanceChanged.connect(self.update_plot_appearance)
+            if isinstance(w, EvolutionView):
+                w.configurationChanged.connect(self._refresh_plot_windows)
             if hasattr(w, "compositionRequested"):
                 w.compositionRequested.connect(lambda: self._edit_composition())
                 w.profileAxesRequested.connect(self._edit_profile_axes)
@@ -961,6 +967,7 @@ class MainWindow(QMainWindow):
         for panel, title in self.PLOT_PANELS.items():
             act(f"panel_{panel}", title, "", lambda on, p=panel: self._set_panel(p, on), checkable=True)
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
+        act("plot_origin", "Export plot to Origin…", "", lambda: self.export_plot_origin())
         act("tables", "Show the tables", "Ctrl+J", lambda on: self.toggle_tables(on), checkable=True)
         A["tables"].setChecked(True)
         act("prev", "Previous cycle", "[", lambda: self.step_focus(-1))
@@ -1014,8 +1021,7 @@ class MainWindow(QMainWindow):
         panels.addActions(panel_actions)
         quick_panels = styled_menu(QMenu(self.panel_button))
         quick_panels.addActions([A["focus_plot"], A["detach"]])
-        quick_panels.addAction("Pan plots", lambda: self._mouse_mode(pg.ViewBox.PanMode))
-        quick_panels.addAction("Zoom box", lambda: self._mouse_mode(pg.ViewBox.RectMode))
+        quick_panels.addAction(A["plot_origin"])
         quick_panels.addSeparator()
         quick_panels.addActions(panel_actions)
         self.panel_button.setMenu(quick_panels)
@@ -1769,12 +1775,11 @@ class MainWindow(QMainWindow):
             current = self.stack.currentWidget()
             source = ("comparison" if current is self.comparison or self.studio.comparison is not None else
                       "profiles" if isinstance(current, ProfilesView) else
+                      "waterfall" if isinstance(current, EvolutionView) and current.mode.currentData() == "waterfall" else
                       "differential" if isinstance(current, (DifferentialView, EvolutionView)) else
                       "capacity" if isinstance(current, CapacityView) else
                       "average_voltage" if isinstance(current, VoltageView) else
-                      "voltage_time" if isinstance(current, TimelineView) else None)
-        if source == "waterfall":
-            source = "differential"
+                      None)
         if source not in PLOTS and source not in {"comparison"}:
             choices = {**PLOTS, "comparison": "Current comparison"}
             text, ok = QInputDialog.getItem(self, "Open in Separate Window", "Plot", list(choices.values()), editable=False)
@@ -2205,6 +2210,13 @@ class MainWindow(QMainWindow):
 
     def open_native_publication(self, kind):
         from .native_publication import GROUPS
+        if kind == "waterfall":
+            view = next(view for view in self.views if isinstance(view, EvolutionView))
+            settings = view.waterfall_settings()
+            if settings is not None:
+                from .comparison import collect
+                self._open_publication_snapshot(collect(self.records, settings), settings)
+            return
         figure = next((name for name, kinds in GROUPS.items() if kind in kinds), None)
         if figure is not None and self.rec is not None:
             self.project.leave_figure()
@@ -2214,6 +2226,7 @@ class MainWindow(QMainWindow):
             self.studio.publication_axes = {k: v for k, v in self.studio.publication_axes.items() if not k.startswith(prefix)}
             self.studio.cycle_override = None
             self.studio.profile_snapshot = None
+            self.studio.composition_snapshot = None
             self.studio.plot_style_snapshot = None
             self.studio.picked = figure
             self.show_view(self.stack.indexOf(self.studio))
@@ -2230,7 +2243,9 @@ class MainWindow(QMainWindow):
     def open_detached_publication(self, view):
         from .comparison import ComparisonSettings
         settings = ComparisonSettings.from_dict(view.settings.to_dict())
-        data = view.data()
+        self._open_publication_snapshot(view.data(), settings)
+
+    def _open_publication_snapshot(self, data, settings):
         if data.series:
             self.project.leave_figure()
             self.studio.publication_styles.pop("comparison:0", None)
@@ -2258,7 +2273,81 @@ class MainWindow(QMainWindow):
         plots = (view.plot,) if view is self.comparison else getattr(view, "plots", ())
         for plot in plots:
             if plot.isVisible():
-                plot.getViewBox().setMouseMode(mode)
+                plot_mouse_mode(plot, mode)
+
+    def _plot_properties(self):
+        view = self.stack.currentWidget()
+        if view is self.comparison:
+            return view._edit_general()
+        if view is self.studio:
+            return self.studio.editor.general(None)
+        if hasattr(view, "plot_tools"):
+            traces = [trace for entries in view.plot_tools.traces.values() for trace in entries.values()]
+            if traces:
+                view.plot_tools.edit_general(traces[0].kind)
+
+    def export_plot_origin(self, origin_view=None):
+        from .comparison import collect
+        from .native_publication import single_panels
+        from .origin_options import choose_origin
+        from .publication import Page, PageOptions, export_page
+
+        view = origin_view if origin_view is not None else self.stack.currentWidget()
+        native = None
+        if isinstance(view, ComparisonView):
+            page = Page((view.data(),))
+            journal = view.settings.journal
+        elif view is self.studio:
+            page = view.editable_page()
+            opts = view.options()
+            journal = opts.journal
+            if view.rec is not None and view.rec.valid_run() is not None and page is not None:
+                run = replace(view.rec.run, selected=view.selected_cycles(view.rec))
+                native = run, opts, view.current, view.source_page()
+        elif isinstance(view, EvolutionView) and view.mode.currentData() == "waterfall":
+            settings = view.waterfall_settings()
+            if settings is None:
+                return
+            page = Page((collect(self.records, settings),))
+            journal = settings.journal
+        else:
+            rec = self.rec
+            if rec is None or rec.valid_run() is None:
+                return
+            name = ("potential_capacity" if isinstance(view, (ProfilesView, OverviewView)) else
+                    "capacity_efficiency" if isinstance(view, CapacityView) else
+                    "dqde" if isinstance(view, (DifferentialView, EvolutionView)) else
+                    "average_voltage" if isinstance(view, VoltageView) else "overview_time")
+            opts = self.studio.options()
+            opts = replace(opts, studio_plot_record=rec, profile_axes=rec.profile_axes, composition=rec.composition)
+            run = replace(rec.run, selected=rec.selected_cycles())
+            if name not in workflow.figure_builders(run, opts):
+                self._status("The current dataset has no results for this plot.")
+                return
+            page = single_panels(run, opts, name)
+            native = run, opts, name, page
+            journal = opts.journal
+        if page is None or not any(panel.series for panel in page.panels):
+            self._status("There are no current scientific curves to export.")
+            return
+        options = choose_origin(self, page.panels)
+        if options is None:
+            return
+        if options.scope == "individual" and not options.curve_ids:
+            self._status("Select at least one curve.")
+            return
+        parent = QFileDialog.getExistingDirectory(self, "Choose where the Origin package goes",
+                                                  self.settings.value("export_dir", ""))
+        if not parent:
+            return
+        self.settings.setValue("export_dir", parent)
+        out = self._claim_folder(Path(parent), f"Origin-{page.panels[0].plot}")
+        if out is not None:
+            self._exports += 1
+            self._busy(True, "Exporting editable Origin package…")
+            worker.start(worker.Job(out, export_page, page, out, journal, (), "", None, PageOptions(), options,
+                                    native=native, title=page.panels[0].plot),
+                         done=self._comparison_exported, failed=self._comparison_export_failed)
 
     def fit_view(self):
         w = self.stack.currentWidget()
@@ -2275,7 +2364,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- export
     def export(self, opts=None):
         page = self.studio.publication_page() if self.stack.currentWidget() is self.studio else None
-        if page is not None and (self.studio.grid_page is not None or self.studio.comparison is not None):
+        if page is not None and (self.studio.grid_page is not None or
+                                 self.studio.comparison is not None and self.studio.publication_styles):
             return self._export_publication_page(page, opts or self.studio.options())
         if self.stack.currentWidget() is self.comparison or self.studio.comparison is not None:
             return self._export_comparison(opts)
@@ -2286,8 +2376,13 @@ class MainWindow(QMainWindow):
             self._status("The analysis is catching up with your last answer; export again in a moment")
             return
         opts = opts or self.studio.options()
+        if self.stack.currentWidget() is self.studio and opts.origin and page is None:
+            page = self.studio.editable_page()
+        from .origin_options import OriginOptions
         opts = replace(opts, plots=set(opts.plots), publication_page=page,
-                       publication_name=self.studio.current if page is not None else None)
+                       publication_name=self.studio.current if page is not None else None,
+                       publication_source=self.studio.source_page() if page is not None else None,
+                       origin_options=OriginOptions() if page is not None and opts.origin else None)
         open_q = open_questions(rec.answers, rec.loaded, rec.run)
         if open_q:
             names = "; ".join(q.title for q in open_q)
@@ -2314,6 +2409,7 @@ class MainWindow(QMainWindow):
 
     def _export_publication_page(self, page, opts):
         from .publication import PageOptions, export_page
+        from .origin_options import OriginOptions
 
         parent = QFileDialog.getExistingDirectory(self, "Choose where the figure export goes",
                                                   self.settings.value("export_dir", ""))
@@ -2326,7 +2422,7 @@ class MainWindow(QMainWindow):
         self._exports += 1
         self._busy(True, "Exporting publication figure…")
         worker.start(worker.Job(out, export_page, page, out, opts.journal, opts.formats, opts.annotation,
-                                opts.figure_size_mm, opts.page_options or PageOptions()),
+                                opts.figure_size_mm, opts.page_options or PageOptions(), OriginOptions() if opts.origin else None),
                      done=self._comparison_exported, failed=self._comparison_export_failed)
 
     def _export_progress(self, token, message):
@@ -2362,12 +2458,16 @@ class MainWindow(QMainWindow):
     def _comparison_export_job(data, out, journal, formats, annotation="", size_mm=None, page_options=None):
         from .comparison import build_figure, write_tables
         from .figures import RENDER_LOCK
+        from .origin_options import OriginOptions
+        from .publication import click_targets
         from .. import plotting
 
         write_tables(out, data, "comparison")
         with RENDER_LOCK:
             fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm, page_options=page_options)
             checks = plotting.check_figure(fig, journal)
+            origin_export.write_plot_package(out, (data,), OriginOptions(),
+                                             axes=[target[4] for target in click_targets(fig)], title="Comparison")
             plotting.save(fig, out / "comparison", formats, dpi=page_options.dpi if page_options else None)
         notes = [*data.warnings, "", *(f"{check.status}: {check.name}. {check.detail}" for check in checks)]
         (out / "comparison_notes.txt").write_text("\n".join(notes) + "\n", encoding="utf-8")

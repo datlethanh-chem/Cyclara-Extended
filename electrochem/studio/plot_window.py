@@ -57,6 +57,7 @@ class PlotWindow(QMainWindow):
         full.toggled.connect(lambda on: self.showFullScreen() if on else self.showNormal())
         toolbar.addAction(full)
         toolbar.addAction("Save as comparison…", self._save_study)
+        toolbar.addAction("Export to Origin…", lambda: self.studio.export_plot_origin(self.view))
         toolbar.addAction(theme.icon("figure"), "Open in Figures", lambda: self.studio.open_detached_publication(self.view))
         self._pending = QTimer(self, singleShot=True, interval=20)
         self._pending.timeout.connect(self.refresh)
@@ -78,6 +79,10 @@ class PlotWindow(QMainWindow):
     def _main_settings(self):
         if self.source == "comparison":
             return self.studio.comparison.settings.to_dict()
+        if self.source == "waterfall":
+            from .views import EvolutionView
+            view = next(view for view in self.studio.views if isinstance(view, EvolutionView))
+            return (view.waterfall_settings() or ComparisonSettings(plot="waterfall")).to_dict()
         rec = self.studio.rec
         run = rec.valid_run() if rec else None
         entries = {rec.dataset_id: Member(cycles=compress(rec.selected_cycles()) or "1")} if rec else {}

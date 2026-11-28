@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QMenu
 from ..scientific_text import qt_text
 from . import theme
 from .plot_clipboard import xy_columns
-from .plot_controls import GENERAL_FIELDS, edit_axis_options, edit_curves, edit_fields, pg_axis_values
+from .plot_controls import GENERAL_FIELDS, apply_axis_fonts, clicked_axis, edit_curves, edit_fields, edit_interactive_axis
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, safe_spacing
 
 PENS = {"-": Qt.SolidLine, "--": Qt.DashLine, "-.": Qt.DashDotLine, ":": Qt.DotLine}
@@ -171,6 +171,7 @@ class NativePlotTools:
                 font = {"font-family": appearance.font or theme.FAMILY,
                         "font-size": f"{appearance.font_size or 9}pt"}
                 plot.setLabel(name, qt_text(options.label) if options.label else axis.labelText, **font)
+            apply_axis_fonts(plot, name, options, appearance)
             span = plot.viewRange()[0 if direction == "x" else 1]
             step = safe_spacing(options, *sorted(span))
             axis.setTickSpacing(levels=([(step, 0)] + ([(options.minor_interval or step / 2, 0)]
@@ -229,12 +230,11 @@ class NativePlotTools:
         if not self.owner.rec or getattr(self.owner, "compact", False):
             return
         if event.button() == Qt.RightButton or event.double():
-            for side, key in (("bottom", "x"), ("left", "y"), ("top", "x")):
-                axis = plot.getAxis(side)
-                if axis.isVisible() and axis.sceneBoundingRect().contains(event.scenePos()):
-                    event.accept()
-                    self.edit_axis(plot, key)
-                    return
+            key = clicked_axis(plot, event.scenePos())
+            if key is not None:
+                event.accept()
+                self.edit_axis(plot, key)
+                return
         if event.button() == Qt.RightButton:
             trace = self.nearest(plot, event.scenePos())
             event.accept()
@@ -249,8 +249,7 @@ class NativePlotTools:
             self.owner.profileAxesRequested.emit()
             return
         current = getattr(self.appearance(kind), direction)
-        options = edit_axis_options(self.owner, f"{direction.upper()} axis properties", current,
-                                    pg_axis_values(plot, direction, current))
+        options = edit_interactive_axis(self.owner, plot, direction, current)
         if options is not None:
             self.save(kind, **{direction: options})
 
@@ -353,7 +352,7 @@ class NativePlotTools:
         menu.addAction("Rectangle zoom", lambda: plot.getViewBox().setMouseMode(pg.ViewBox.RectMode))
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
-        if source in {"profiles", "differential", "capacity", "efficiency", "average_voltage",
+        if source in {"profiles", "differential", "waterfall", "capacity", "efficiency", "average_voltage",
                       "hysteresis", "voltage_time", "current_time"}:
             menu.addAction("Open in Figures", lambda: self.owner.publicationRequested.emit(source))
         menu.addAction("Open in Separate Window", lambda: self.owner.detachRequested.emit(source or ""))

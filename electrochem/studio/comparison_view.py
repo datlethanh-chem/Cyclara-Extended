@@ -26,8 +26,8 @@ from .strip import compress
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
                         branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing)
 from .plot_clipboard import xy_columns
-from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, edit_axis_options, edit_curves,
-                            edit_fields, pg_axis_values, plot_button)
+from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, apply_axis_fonts, clicked_axis, edit_curves,
+                            edit_fields, edit_interactive_axis, plot_button, plot_mouse_mode)
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
 
@@ -197,6 +197,7 @@ class ComparisonView(QWidget):
         layout.addWidget(self.note)
         self.plot = pg.PlotWidget(axisItems=theme.plain_axes() | {"top": CompositionTopAxis()})
         self.plot.setAccessibleName("Comparison overlay")
+        plot_mouse_mode(self.plot)
         self.legend = self.plot.addLegend(colCount=2)
         self.legend.setToolTip("Click to toggle, double-click to isolate or show all, right-click for properties")
         layout.addWidget(self.plot, 1)
@@ -482,12 +483,11 @@ class ComparisonView(QWidget):
             opposite.setStyle(tickLength=axis_settings.length * (-1 if axis_settings.direction == "in" else 1))
             self.plot.getPlotItem().showAxis(("top", "right")[index], appearance.frame == "full")
             axis.picture = None
-            if appearance.font or appearance.font_size:
-                font = QFont(appearance.font or theme.FAMILY)
-                font.setPointSize(appearance.font_size or 9)
-                axis.setTickFont(font)
-                axis.setLabel(text=axis.labelText, **{"font-family": font.family(),
-                                                     "font-size": f"{font.pointSize()}pt"})
+            apply_axis_fonts(self.plot, name, axis_settings, appearance)
+        if data.waterfall is not None:
+            from .waterfall import tick_labels
+            self.plot.getAxis("bottom" if data.waterfall.vertical else "left").setTicks(
+                [tick_labels(data)] if data.waterfall.labels else None)
         self.selection.intersection_update({(trace.dataset_id, trace.point_id(i))
                                             for trace in data.series for i in self._selected_indices(trace)})
         self._draw_selection()
@@ -702,10 +702,10 @@ class ComparisonView(QWidget):
             self._options_changed()
 
     def _pan(self):
-        self.plot.getViewBox().setMouseMode(pg.ViewBox.PanMode)
+        plot_mouse_mode(self.plot, "pan")
 
     def _zoom_box(self):
-        self.plot.getViewBox().setMouseMode(pg.ViewBox.RectMode)
+        plot_mouse_mode(self.plot, "zoom")
 
     def fit(self):
         self.plot.enableAutoRange()
@@ -761,8 +761,7 @@ class ComparisonView(QWidget):
         if axis == "x" and self.data().profile_axes.mode != "capacity":
             return self._edit_profile_axes()
         options = getattr(self.data().appearance, axis)
-        value = edit_axis_options(self, f"{axis.upper()} axis properties", options,
-                                  pg_axis_values(self.plot, axis, options))
+        value = edit_interactive_axis(self, self.plot, axis, options)
         if value is not None:
             self._change_appearance(**{axis: value})
 
@@ -982,11 +981,11 @@ class ComparisonView(QWidget):
 
     def _plot_click(self, event):
         if event.double() or event.button() == Qt.RightButton:
-            for name, axis in (("bottom", "x"), ("left", "y"), ("top", "x")):
-                if self.plot.getAxis(name).isVisible() and self.plot.getAxis(name).sceneBoundingRect().contains(event.scenePos()):
-                    event.accept()
-                    self._edit_axis(axis)
-                    return
+            axis = clicked_axis(self.plot, event.scenePos())
+            if axis is not None:
+                event.accept()
+                self._edit_axis(axis)
+                return
         if event.button() not in (Qt.LeftButton, Qt.RightButton) or self.rectangle is not None:
             return
         found = self._nearest(event.scenePos())
@@ -999,9 +998,10 @@ class ComparisonView(QWidget):
                 key = (trace.dataset_id, trace.point_id(index))
                 self.selection.symmetric_difference_update({key})
                 self._draw_selection()
-        elif event.button() == Qt.RightButton and not self.detached:
+        elif event.button() == Qt.RightButton:
             menu = QMenu(self)
-            menu.addAction("Open in Separate Window", self.detachRequested.emit)
+            if not self.detached:
+                menu.addAction("Open in Separate Window", self.detachRequested.emit)
             menu.addAction("Copy visible curves as XY columns", self._copy_visible)
             menu.addAction("Focus Plot", self.focusRequested.emit)
             event.accept()

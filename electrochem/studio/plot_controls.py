@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QUndoCommand
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 
@@ -48,21 +48,34 @@ def style_icon(field, value):
     return QIcon(tile)
 
 
-def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False):
+def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False, tabs=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
-    body = QWidget()
-    form = QFormLayout(body)
-    if len(fields) > 10:
+    def form_page():
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        body = QWidget()
         scroll.setWidget(body)
+        return scroll, QFormLayout(body)
+
+    if tabs:
+        tab_widget = QTabWidget()
+        layout.addWidget(tab_widget)
+        forms = {}
+        for label, group in tabs.items():
+            page, form = form_page()
+            tab_widget.addTab(page, label)
+            forms.update({field: form for field in group})
+    elif len(fields) > 10:
+        scroll, form = form_page()
         layout.addWidget(scroll)
+    else:
+        form = QFormLayout()
+        layout.addLayout(form)
+    if tabs or len(fields) > 10:
         room = dialog.screen().availableGeometry()
         dialog.resize(min(600, room.width() - 50), min(560, room.height() - 70))
-    else:
-        layout.addWidget(body)
     readers, baselines = {}, {}
     effective = effective or {}
     for name, label, kind in fields:
@@ -121,7 +134,7 @@ def edit_fields(parent, title, fields, values, validate, *, effective=None, mixe
         if inherited:
             label += " (inherited)"
         baselines[name] = read, read()
-        form.addRow(label, widget)
+        (forms[name] if tabs else form).addRow(label, widget)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     layout.addWidget(buttons)
     result = []
@@ -180,10 +193,84 @@ def pg_axis_values(widget, direction, current):
     major = axis.tickSpacing(low, high, max(1, axis.width() if direction == "x" else axis.height()))
     if current.logarithmic:
         low, high = 10 ** low, 10 ** high
-    return {"label": current.label or axis.labelText, "low": current.low if current.low is not None else low,
+    tick_font = axis.style.get("tickFont") or axis.font()
+    label_size = str(axis.labelStyle.get("font-size", "11pt")).removesuffix("pt")
+    try:
+        title_size = round(float(label_size))
+    except ValueError:
+        title_size = 11
+    return {"family": axis.labelStyle.get("font-family", tick_font.family()),
+            "title_size": title_size, "tick_size": max(6, round(tick_font.pointSizeF())),
+            "label": current.label or axis.labelText, "low": current.low if current.low is not None else low,
             "high": current.high if current.high is not None else high,
             "interval": current.interval or (major[0][0] if major and not current.logarithmic else None)}
 
+
+
+AXIS_VISIBILITY = (
+    ("show_title", "Axis title", {None: "Inherit", True: "Show", False: "Hide"}),
+    ("show_major", "Major ticks", {None: "Inherit", True: "Show", False: "Hide"}),
+    ("show_minor", "Minor ticks", {None: "Inherit", True: "Show", False: "Hide"}),
+    ("show_labels", "Tick labels", {None: "Inherit", True: "Show", False: "Hide"}),
+    ("show_spine", "Axis line", {None: "Inherit", True: "Show", False: "Hide"}),
+)
+
+
+def edit_interactive_axis(parent, plot, direction, current):
+    effective = pg_axis_values(plot, direction, current)
+    values = current.model_dump() | {"family": current.text_style.family, "title_size": current.text_style.size,
+                                    "tick_size": current.tick_style.size}
+    fonts = (("family", "Axis title font family", str), ("title_size", "Axis title size (pt)", int),
+             ("tick_size", "Tick label size (pt)", int))
+    def validate(changes):
+        if {"low", "high"} & changes.keys():
+            for key in ("low", "high"):
+                changes.setdefault(key, effective[key])
+            if changes["low"] is None or changes["high"] is None:
+                changes.update(low=None, high=None)
+        title = current.text_style.model_dump()
+        ticks = current.tick_style.model_dump()
+        if "family" in changes:
+            title["family"] = changes.pop("family")
+        if "title_size" in changes:
+            title["size"] = changes.pop("title_size")
+        if "tick_size" in changes:
+            ticks["size"] = changes.pop("tick_size")
+        return AxisOptions.model_validate(current.model_dump() | changes | {"text_style": title, "tick_style": ticks})
+    return edit_fields(parent, f"{direction.upper()} axis properties", (*AXIS_FIELDS, *fonts), values,
+                       validate, effective=effective, changed_only=True)
+
+
+def clicked_axis(plot, position):
+    if plot.getViewBox().sceneBoundingRect().contains(position):
+        return None
+    for side, key in (("bottom", "x"), ("left", "y"), ("top", "x"), ("right", "y")):
+        axis = plot.getAxis(side)
+        if axis.isVisible() and axis.sceneBoundingRect().contains(position):
+            return key
+    return None
+
+
+def plot_mouse_mode(plot, mode=None):
+    import pyqtgraph as pg
+
+    box = plot.getViewBox()
+    box.setMouseMode(pg.ViewBox.RectMode if mode == "zoom" else pg.ViewBox.PanMode)
+    plot.viewport().setCursor({"zoom": Qt.SizeAllCursor, "pan": Qt.OpenHandCursor}.get(mode, Qt.CrossCursor))
+
+
+def apply_axis_fonts(plot, side, options, appearance):
+    from . import theme
+
+    axis = plot.getAxis(side)
+    title, ticks = options.text_style, options.tick_style
+    family = title.family or appearance.font or theme.FAMILY
+    size = title.size or options.font_size or appearance.font_size or theme.TITLE_PT
+    axis.setLabel(text=axis.labelText, **(axis.labelStyle | {"font-family": family, "font-size": f"{size}pt"}))
+    font = theme.font(ticks.size or options.font_size or appearance.font_size or theme.TICK_PT)
+    if ticks.family:
+        font.setFamily(ticks.family)
+    axis.setTickFont(font)
 
 
 def choose_color(parent, field):

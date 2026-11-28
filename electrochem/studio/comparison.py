@@ -22,6 +22,8 @@ from .quantitative import (RateStage, extract, replicate_points, retention_refer
                            stage_rows)
 from .plot_edit import PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series, safe_spacing
 
+from .waterfall import Waterfall
+
 PLOTS = {
     "profiles": "Potential / voltage vs. capacity",
     "capacity": "Capacity vs. cycle",
@@ -32,6 +34,7 @@ PLOTS = {
     "hysteresis": "Voltage hysteresis vs. cycle",
     "voltage_time": "Potential / voltage vs. time",
     "current_time": "Current vs. time",
+    "waterfall": "dQ/dV waterfall",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
@@ -64,6 +67,7 @@ class ComparisonSettings:
     appearance: dict[str, PlotAppearance] = field(default_factory=dict)
 
     profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
+    waterfall: Waterfall = field(default_factory=Waterfall)
     replicate_statistics: bool = False
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
@@ -76,6 +80,7 @@ class ComparisonSettings:
     def to_dict(self):
         data = asdict(self)
         data["formats"] = list(self.formats)
+        data["waterfall"] = self.waterfall.model_dump()
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
@@ -85,6 +90,7 @@ class ComparisonSettings:
     @classmethod
     def from_dict(cls, data):
         fields = dict(data)
+        fields["waterfall"] = Waterfall.model_validate(fields.get("waterfall", {}))
         fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
@@ -127,6 +133,8 @@ class Series:
     apparent_content: np.ndarray | None = None
     composition: dict | None = None
     transform: Transform | None = None
+    raw_differential: np.ndarray | None = None
+    offset: float = 0.
 
     @property
     def key(self):
@@ -164,6 +172,7 @@ class ComparisonData:
     extraction_marker: tuple[str, float] | None = None
     profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
     secondary: Transform | None = None
+    waterfall: Waterfall | None = None
 
     @property
     def xlabel(self):
@@ -229,6 +238,9 @@ def _describe(items):
 
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
+    if options.plot == "waterfall":
+        from .waterfall import collect_waterfall
+        return collect_waterfall(records, options)
     plot, basis = options.plot, options.normalization
     axes = options.profile_axes if plot == "profiles" else ProfileAxes()
     compositional = axes.mode != "capacity"
@@ -544,7 +556,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
 
 
 def write_csv(path, data: ComparisonData, *, original=False):
-    capacity_unit = next((CAPACITY_UNITS[basis] for basis, unit in DQU.items() if unit == data.y_unit), "")
+    capacity_unit = next((CAPACITY_UNITS[basis] for basis, unit in DQU.items() if unit == (data.x_unit if data.waterfall and data.waterfall.vertical else data.y_unit)), "")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
@@ -556,7 +568,7 @@ def write_csv(path, data: ComparisonData, *, original=False):
                          "original_specific_capacity_mAh_g", "apparent_alkali_content", "alkali_ion",
                          "reference_molar_mass_g_mol", "anchor_x0", "electrons_per_ion",
                          "charge_reaction", "composition_reference", "composition_reference_cycle", "composition_anchor_branch",
-                         "effective_anchor_cycle"))
+                         "effective_anchor_cycle", "unshifted_differential", "waterfall_offset", "waterfall_orientation"))
         for trace in data.series:
             style = data.appearance.curves.get(trace.key)
             if not original and style is not None and not style.visible:
@@ -572,7 +584,7 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded, trace.group,
                                  trace.sd[index] if trace.sd is not None and np.isfinite(trace.sd[index]) else "",
                                  trace.contributors[index] if trace.contributors else "", trace.reference_capacity_mAh,
-                                 trace.interpolation is not None if trace.plot == "differential" else "",
+                                 trace.interpolation is not None if trace.plot in {"differential", "waterfall"} else "",
                                  interpolation.get("max_gap_mV", ""),
                                  interpolation.get("max_excluded", ""),
                                  bool(trace.reconstructed[index]) if trace.reconstructed is not None else "",
@@ -586,7 +598,11 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.transform.origin if trace.transform else "",
                                  *(material.get(key) for key in
                                    ("electrons", "charge_reaction", "reference", "reference_cycle", "start_branch")),
-                                 trace.transform.anchor_cycle if trace.transform else ""))
+                                 trace.transform.anchor_cycle if trace.transform else "",
+                                 trace.raw_differential[index] if trace.raw_differential is not None
+                                 and np.isfinite(trace.raw_differential[index]) else "",
+                                 trace.offset if data.waterfall else "",
+                                 ("horizontal" if data.waterfall.vertical else "vertical") if data.waterfall else ""))
 
 
 def write_tables(out, data, stem):
@@ -616,6 +632,24 @@ def _finite_tick(value):
         return isfinite(float(value))
     except ValueError:
         return False
+
+
+def draw_annotations(ax, notes):
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    for index, note in enumerate(notes):
+        if not note.visible:
+            continue
+        if note.kind == "vertical":
+            ax.axvline(note.x, color="gray", linestyle="--", gid=f"annotation:{index}")
+        elif note.kind == "horizontal":
+            ax.axhline(note.y, color="gray", linestyle="--", gid=f"annotation:{index}")
+        elif note.kind == "x-range":
+            ax.axvspan(note.x, note.end, color="gray", alpha=0.2, gid=f"annotation:{index}")
+        else:
+            label = ax.text(note.x, note.y, note.text, gid=f"annotation:{index}")
+            decorate(label, note.text, **note.style.model_dump())
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
 
 
 def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
@@ -654,13 +688,13 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
-    if data.plot == "differential":
+    if data.plot in {"differential", "waterfall"}:
         notes = {warning for warning in data.warnings if "reconstruct" in warning.lower() or "interpolat" in warning.lower()
                  or "resampl" in warning.lower()}
         notes.update("Uniform Q(V) resampling" for trace in data.series
                      if trace.interpolation is not None and "spacing" in trace.interpolation)
         fig._cyclara_processing = sorted(set(getattr(fig, "_cyclara_processing", ())) | notes)
-    if data.plot not in CURVES | TIME_PLOTS and not appearance.x.logarithmic:
+    if data.plot not in CURVES | TIME_PLOTS | {"waterfall"} and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     for axis, settings, scale, limits, current, side, opposite in (
         (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim, "bottom", "top"),
@@ -697,19 +731,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         ax.set_facecolor(appearance.background)
     if appearance.title:
         ax.set_title(appearance.title, parse_math=False)
+    draw_annotations(ax, appearance.annotations)
     xlim, ylim = ax.get_xlim(), ax.get_ylim()
-    for index, note in enumerate(appearance.annotations):
-        if not note.visible:
-            continue
-        if note.kind == "vertical":
-            ax.axvline(note.x, color="gray", linestyle="--")
-        elif note.kind == "horizontal":
-            ax.axhline(note.y, color="gray", linestyle="--")
-        elif note.kind == "x-range":
-            ax.axvspan(note.x, note.end, color="gray", alpha=0.2)
-        else:
-            label = ax.text(note.x, note.y, note.text, gid=f"annotation:{index}")
-            decorate(label, note.text, **note.style.model_dump())
     boundaries = set()
     for stage, label in data.stages:
         lo, hi = stage.start - .5, stage.end + .5
@@ -754,11 +777,19 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     if ax.get_legend() is not None and appearance.legend_font_size is not None:
         for label in ax.get_legend().get_texts():
             label.set_fontsize(appearance.legend_font_size)
+    if data.waterfall is not None and data.waterfall.labels:
+        from .waterfall import tick_labels
+        if ticks := tick_labels(data):
+            lim = ax.get_xlim() if data.waterfall.vertical else ax.get_ylim()
+            (ax.set_xticks if data.waterfall.vertical else ax.set_yticks)(*[list(part) for part in zip(*ticks)])
+            (ax.set_xlim if data.waterfall.vertical else ax.set_ylim)(lim)
     decorate(ax.title, appearance.title, **appearance.title_style.model_dump())
+    from .native_publication import axis_visibility
     if data.profile_axes.mode != "capacity":
         top = plotting.composition_axes(ax, data.profile_axes, data.secondary, appearance.x.label or data.xlabel)
         if top is not None:
             decorate(top.xaxis.label, top.get_xlabel())
+            axis_visibility(top, top.xaxis, appearance.top, "top")
     for axis, options in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
         style = {"family": options.font, "size": options.font_size}
         style.update({k: v for k, v in options.text_style.model_dump().items() if v not in ("", None)})
@@ -775,6 +806,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         for label in (axis.get_offset_text(), *axis.get_ticklabels(which="both")):
             decorate(label, **({"family": options.font, "size": options.font_size}
                               | {k: v for k, v in options.tick_style.model_dump().items() if v not in ("", None)}))
+    axis_visibility(ax, ax.xaxis, appearance.x, "bottom")
+    axis_visibility(ax, ax.yaxis, appearance.y, "left")
     if ax.get_legend() is not None:
         for label in (*ax.get_legend().get_texts(), ax.get_legend().get_title()):
             decorate(label, **appearance.legend_style.model_dump())

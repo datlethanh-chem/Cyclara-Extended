@@ -456,6 +456,7 @@ class ExportOptions:
     formats: tuple = ("pdf", "svg", "png")
     palette: str = "blues"
     ce_range: str = "auto"
+    show_ce: bool = True
     dqde_units: str = "au"
     origin: bool = True
     journal: str = "nature"
@@ -469,6 +470,8 @@ class ExportOptions:
     page_options: object = None
     publication_page: object = None
     publication_name: str | None = None
+    publication_source: object = None
+    origin_options: object = None
 
 
 def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: float = differential.PEAK_PAIR_WINDOW_MV,
@@ -564,7 +567,7 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
     if tab.e is not None:
         b["overview_time"] = lambda: plotting.overview_time(tab, s, journal=j)
     if any(c.complete for c in an.cycles):
-        b["capacity_efficiency"] = lambda: plotting.capacity_efficiency(an.cycles, s, ce_range=o.ce_range, journal=j)
+        b["capacity_efficiency"] = lambda: plotting.capacity_efficiency(an.cycles, s, ce_range=o.ce_range, journal=j, show_ce=o.show_ce)
         if s.energy_allowed and tab.e is not None:
             b["average_voltage"] = lambda: plotting.average_voltage(an.cycles, s, journal=j)
             b["summary"] = lambda: plotting.summary_figure(tab, seg, an, s, sel, run.dqde_mv, o.palette, o.ce_range, o.dqde_units, journal=j, processed=run.dqde_curves,
@@ -647,13 +650,23 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
                 from .studio.comparison import write_csv as write_panel_csv
                 from .studio.publication import build_page
 
-                figure = build_page(o.publication_page, o.journal)
+                if o.publication_source is not None:
+                    from .studio.native_publication import apply_overrides
+                    figure = apply_overrides(builders[name](), o.publication_source, o.publication_page)
+                else:
+                    figure = build_page(o.publication_page, o.journal)
                 for index, panel in enumerate(o.publication_page.panels, 1):
                     write_panel_csv(out / f"{FILE_STEMS[name]}_panel_{index}.csv", panel)
             else:
                 figure = builders[name]()
             fig = configure_figure(figure, o.annotation, size, page_options=o.page_options)
             checks[name] = [asdict(c) for c in plotting.check_figure(fig, o.journal)]
+            if o.origin and o.origin_options is not None and o.publication_name == name and o.publication_page is not None:
+                from .studio.publication import click_targets
+
+                origin_export.write_plot_package(out, o.publication_page.panels, o.origin_options,
+                                                 axes=[target[4] for target in click_targets(fig)],
+                                                 title=name, dual_ce=o.publication_page.dual_ce)
             figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats, dpi=o.page_options.dpi if o.page_options else None)
 
     record = {

@@ -433,6 +433,7 @@ def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
             missing |= entry[3] < len(q)
             ax.plot(q if axes.mode == "capacity_bottom" else content, tab.e[branch.rows], color=color,
                     linestyle="-" if branch.direction == "charge" else "--", lw=1.0,
+                    gid=f"profiles/{cycle}/{branch.direction}",
                     label=f"Cycle {cycle} {branch.direction}")
     title = primary_label(axes.mode, material.label if material else "Apparent alkali content x")
     box(ax, title, potential_label(tab, s))
@@ -470,7 +471,7 @@ def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", 
             q = capacity_basis(cumulative_charge(tab, seg, br, s.use_instrument_dq), s)
             xmax = max(xmax, float(q[-1]))
             ax.plot(q, tab.e[br.rows], color=color, lw=1.0, solid_capstyle="round", solid_joinstyle="round",
-                    zorder=3, label=f"Cycle {c}" if first else None)
+                    zorder=3, label=f"Cycle {c}" if first else None, gid=f"profiles/{c}/{br.direction}")
             first = False
     if ocv_marker and sel:
         first = sel[0][1].charge or sel[0][1].discharge
@@ -489,7 +490,7 @@ def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", 
     return fig
 
 
-def capacity_efficiency(cycles, s, ax=None, width=None, ce_range="auto", show_charge=True, journal="nature"):
+def capacity_efficiency(cycles, s, ax=None, width=None, ce_range="auto", show_charge=True, journal="nature", *, show_ce=True):
     """Discharge (filled) and charge (open) capacity with coulombic efficiency on the right axis."""
     apply_style(journal)
     fig, ax = _new(ax, width or col_width("single", journal), 0.80)
@@ -501,18 +502,21 @@ def capacity_efficiency(cycles, s, ax=None, width=None, ce_range="auto", show_ch
     ms = 3.2 if len(n) <= 60 else (2.5 if len(n) <= 200 else 1.8)
     if show_charge:
         ax.plot(n, qc, "o", color=BLUE, markerfacecolor="white", markeredgewidth=0.7, markersize=ms,
-                label="Charge", zorder=3, linestyle="none")
-    ax.plot(n, qd, "o", color=BLUE, markeredgewidth=0, markersize=ms, label="Discharge", zorder=4, linestyle="none")
+                label="Charge", zorder=3, linestyle="none", gid="capacity/0/charge")
+    ax.plot(n, qd, "o", color=BLUE, markeredgewidth=0, markersize=ms, label="Discharge", zorder=4, linestyle="none", gid="capacity/0/discharge")
     both = np.concatenate([qd, qc])
     top = float(np.nanmax(both)) if np.isfinite(both).any() else 1.0
     ax.set_ylim(0, top * 1.42)
     box(ax, "Cycle number", capacity_label(s))
     ax.xaxis.set_major_locator(MaxNLocator(integer=True, steps=[1, 2, 5, 10], nbins=6))
     ax.set_xlim(0, (n.max() + max(1, 0.02 * n.max())) if n.size else 2)
+    if not show_ce:
+        ax.legend(loc="lower right")
+        return fig
     ax2 = ax.twinx()
     ax2.plot(n, ce, "^", color=BLACK, markeredgewidth=0, markersize=ms * 1.05,
              label="Coulombic efficiency" if np.isfinite(ce).any() else "_nolegend_",     # none given: no entry
-             zorder=3, linestyle="none")
+             zorder=3, linestyle="none", gid="efficiency/0/")
     ax2.set_ylim(*ce_limits(ce, ce_range))
     ax2.set_ylabel("Coulombic efficiency (%)")
     ax2.yaxis.set_minor_locator(AutoMinorLocator(2))
@@ -552,9 +556,9 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         lab = f"Cycle {c}" if c not in seen else None
         seen.add(c)
         if orientation == "vertical":
-            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab)
+            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}")
         else:
-            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=0.9, zorder=3, label=lab)
+            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}")
     if units == "au":
         unit = "a.u."
     else:
@@ -625,8 +629,8 @@ def average_voltage(cycles, s, ax=None, width=None, journal="nature"):
     vc = np.array([c.average_charge_voltage_V for c in rows], float)
     vd = np.array([c.average_discharge_voltage_V for c in rows], float)
     ms = 3.2 if len(n) <= 60 else (2.5 if len(n) <= 200 else 1.8)
-    ax.plot(n, vc, "^", color=VERMILION, markeredgewidth=0, markersize=ms, label="Charge", zorder=3, linestyle="none")
-    ax.plot(n, vd, "v", color=BLUE, markeredgewidth=0, markersize=ms, label="Discharge", zorder=3, linestyle="none")
+    ax.plot(n, vc, "^", color=VERMILION, markeredgewidth=0, markersize=ms, label="Charge", zorder=3, linestyle="none", gid="average_voltage/0/charge")
+    ax.plot(n, vd, "v", color=BLUE, markeredgewidth=0, markersize=ms, label="Discharge", zorder=3, linestyle="none", gid="average_voltage/0/discharge")
     sym = "V" if s.terminal_voltage else "E"
     what = "cell voltage" if s.terminal_voltage else "potential"
     ref = f" vs. {reference_label(s.reference)}" if (not s.terminal_voltage and getattr(s, "reference", None)) else ""
@@ -643,7 +647,7 @@ def average_voltage(cycles, s, ax=None, width=None, journal="nature"):
                      for c in rows], float)
     ax2.plot(n, hyst, "s", color=BLACK, markeredgewidth=0, markersize=ms * 0.85,
              label=(f"Hysteresis, $\\Delta\\mathit{{{sym}}}$" if np.isfinite(hyst).any() else "_nolegend_"),
-             zorder=3, linestyle="none")
+             zorder=3, linestyle="none", gid="hysteresis/0/")
     ax2.set_ylabel(f"Hysteresis, $\\Delta\\mathit{{{sym}}}$ (V)")
     if np.isfinite(hyst).any():
         h_lo = min(0.0, float(np.nanmin(hyst)))
@@ -666,8 +670,8 @@ def overview_time(tab, s, width=None, journal="nature"):
     w = width or col_width("double", journal)
     fig, (a1, a2) = plt.subplots(2, 1, sharex=True, figsize=(w, w * 0.42), layout="constrained")
     th = tab.t / 3600.0
-    a1.plot(th, tab.e, color=BLUE, linewidth=0.6)
-    a2.plot(th, tab.i * 1e3, color=VERMILION, linewidth=0.6)
+    a1.plot(th, tab.e, color=BLUE, linewidth=0.6, gid="voltage_time/0/")
+    a2.plot(th, tab.i * 1e3, color=VERMILION, linewidth=0.6, gid="current_time/0/")
     a2.axhline(0, color=GREY, linewidth=0.45, zorder=0)
     box(a1, None, potential_label(tab, s))
     box(a2, "Time (h)", "Current (mA)")

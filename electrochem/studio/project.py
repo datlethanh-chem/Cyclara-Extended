@@ -23,6 +23,7 @@ from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
 from .plot_edit import PlotAppearance
 from .quantitative import RateStage, validate_stages
+from .waterfall import Waterfall
 
 SUFFIX = ".cyclara"
 MANIFEST = "project.json"
@@ -119,7 +120,7 @@ class MemberSettings(Model):
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -127,6 +128,7 @@ class Study(Model):
     appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
 
     profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
+    waterfall: Waterfall = Field(default_factory=Waterfall)
     replicate_statistics: bool = False
     extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
     extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None
@@ -147,6 +149,7 @@ class Appearance(Model):
     formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     palette: Literal["blues", "viridis", "okabe"] = "blues"
     ce_range: Literal["auto", "full"] = "auto"
+    show_ce: bool = True
     dqde_units: Literal["au", "real"] = "au"
     evolution_cycles: Literal["all", "selected"] = "all"
     origin: bool = True
@@ -155,6 +158,7 @@ class Appearance(Model):
     zoom: Literal["fit", "true", "x2"] = "fit"
     profile_axes: ProfileAxes | None = None
     plot_appearance: dict[str, PlotAppearance] | None = None
+    composition: Composition | None = None
     publication_styles: dict[str, PlotAppearance] = Field(default_factory=dict)
     publication_axes: dict[str, ProfileAxes] = Field(default_factory=dict)
     page: PageOptions = Field(default_factory=PageOptions)

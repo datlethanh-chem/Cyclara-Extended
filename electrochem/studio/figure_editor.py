@@ -3,7 +3,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_axis_options, edit_curves,
+from .plot_controls import (ANNOTATION_FIELDS, AXIS_VISIBILITY, GENERAL_FIELDS, TEXT_FIELDS, edit_axis_options, edit_curves,
                             edit_fields)
 from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, curve_effective, legend_groups
 from .publication import PageOptions, StylePreset
@@ -30,6 +30,9 @@ class FigureEditor(QObject):
             ("Curve properties…", lambda: self.curves(panel, target)),
             ("Horizontal axis…", lambda: self.axis("x", panel)),
             ("Vertical axis…", lambda: self.axis("y", panel)),
+            ("Horizontal axis visibility…", lambda: self.visibility("x", panel)),
+            ("Vertical axis visibility…", lambda: self.visibility("y", panel)),
+            ("Secondary horizontal axis visibility…", lambda: self.visibility("top", panel)),
             ("Plot and legend…", lambda: self.general(panel)),
             ("Title text and style…", lambda: self.edit_text_hit(panel, "title", None, {})),
             ("Legend text and style…", lambda: self.edit_text_hit(panel, "legend_title", None, {})),
@@ -67,9 +70,12 @@ class FigureEditor(QObject):
             return False
         if event.type() == QEvent.ContextMenu:
             hit = self.text_at(event.pos())
-            panel, curve, _ = self.at(event.pos())
+            panel, curve, side = self.at(event.pos())
             if hit:
                 panel, *hit = hit
+            if hit is None and side is not None and panel is not None:
+                self.axis(side, panel)
+                return True
             self.menu(panel, curve, hit).exec(event.globalPos())
             return True
         if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
@@ -165,8 +171,10 @@ class FigureEditor(QObject):
 
             mode = data.profile_axes.mode
             fields = [field for field in AXES_FIELDS if field[0] != "mode"]
-            changed = edit_fields(self.studio, "Figure composition axes", fields, data.profile_axes.model_dump(),
-                                  lambda values: ProfileAxes.model_validate(values | {"mode": mode}))
+            values = data.profile_axes.model_dump()
+            changed = edit_fields(self.studio, "Figure composition axes", fields, values,
+                                  lambda delta: ProfileAxes.model_validate(values | delta | {"mode": mode}),
+                                  changed_only=True)
             if changed is not None:
                 key = self.studio.editable_page().style_key(self.studio.current, index)
                 self.studio.publication_axes[key] = changed
@@ -180,11 +188,25 @@ class FigureEditor(QObject):
         if changed is not None:
             self.apply(index, data.appearance.model_copy(update={side: changed}))
 
+    def visibility(self, side, index):
+        if (chosen := self.panel(index)) is None:
+            return
+        index, data = chosen
+        if side == "top" and data.secondary is None:
+            self.studio.status.emit("This panel has no secondary horizontal scale.")
+            return
+        current = getattr(data.appearance, side)
+        changed = edit_fields(self.studio, "Axis visibility", AXIS_VISIBILITY, current.model_dump(),
+                              lambda delta: current.model_copy(update=delta),
+                              effective=self.axis_values(index, side), changed_only=True)
+        if changed is not None:
+            self.apply(index, data.appearance.model_copy(update={side: changed}))
+
     def general(self, index):
         if (chosen := self.panel(index)) is not None:
             index, data = chosen
             app = data.appearance
-            x_axis = self.axis_values(index, "x")
+            x_axis = self.axis_values(index, "x").get("text_style", {})
             effective = {"font": app.font or x_axis.get("family", ""),
                          "font_size": app.font_size or x_axis.get("size"),
                          "legend_font_size": app.legend_font_size or app.legend_style.size or x_axis.get("size"),
@@ -206,7 +228,7 @@ class FigureEditor(QObject):
             self.presets.edit_figure_cycles(index or 0)
 
     def axis_values(self, index, side):
-        return next((axes[side] for k, _, _, _, axes in self.targets if k == index), {})
+        return next((axes.get(side, {}) for k, _, _, _, axes in self.targets if k == index), {})
 
     def edit_text_hit(self, index, kind, key, effective):
         if kind == "annotation":
@@ -218,7 +240,7 @@ class FigureEditor(QObject):
         if not effective:
             effective = next((values for k, _, _, texts, _ in self.targets if k == index
                               for name, item, _, values in texts if name == kind and item == key),
-                             {name: value for name, value in self.axis_values(index, "x").items() if name in Typography.model_fields})
+                             {name: value for name, value in self.axis_values(index, "x").get("text_style", {}).items() if name in Typography.model_fields})
         app = data.appearance
         style_name = {"title": "title_style", "panel_label": "panel_style",
                       "legend_title": "legend_style", "legend_entry": "legend_style"}[kind]
@@ -265,12 +287,13 @@ class FigureEditor(QObject):
                 "tick_style": Typography.model_validate(field.model_dump() | changes),
                 "text_style": Typography.model_validate(axis_style | axis_updates), "tick_labels": labels,
             })
-        defaults = {k: v for k, v in self.axis_values(index, side).items() if k in Typography.model_fields}
+        settings = self.axis_values(index, side)
+        defaults = settings.get("tick_style", {})
         result = edit_fields(self.studio, f"{side.upper()} axis typography",
                              (("labels", "Tick text (value=label, separated by ;)", "scientific"), *TEXT_FIELDS,
                               *((f"axis_{key}", "Axis label " + label.lower(), dtype) for key, label, dtype in TEXT_FIELDS)),
                              {"labels": examples} | field.model_dump() | {f"axis_{k}": v for k, v in axis_style.items()},
-                             validate, effective=defaults | {f"axis_{k}": v for k, v in defaults.items()}, changed_only=True)
+                             validate, effective=defaults | {f"axis_{k}": v for k, v in settings.get("text_style", {}).items()}, changed_only=True)
         if result is not None:
             self.apply(index, data.appearance.model_copy(update={side: result}))
 
@@ -368,10 +391,14 @@ class FigureEditor(QObject):
         curves = dict(data.appearance.curves)
         updated = edit_curves(self.studio, "Figure curve properties",
                               [curves.get(trace.key, CurveOptions()) for trace in traces],
-                              [curve_effective(data, trace) for trace in traces])
+                              [curve_effective(data, trace) | self.curve_values(index, trace.key) for trace in traces])
         if updated is not None:
             curves.update({trace.key: style for trace, style in zip(traces, updated)})
             self.apply(index, data.appearance.model_copy(update={"curves": curves}))
+
+    def curve_values(self, index, key):
+        curves = self.axis_values(index, "curves")
+        return curves.get(key, curves.get(key.split("/", 1)[-1], {}))
 
     def apply_curves(self, index, data, traces, updated):
         curves = dict(data.appearance.curves)

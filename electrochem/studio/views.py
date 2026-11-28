@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QPointF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
-                               QCheckBox, QPushButton)
+                               QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider)
 
 from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
 from .composition_controls import CompositionTopAxis, configure_axes
@@ -26,6 +26,7 @@ from . import theme
 from .model import Record, reason_for
 from .motion import Motion, animate
 from .native_plot_tools import NativePlotTools
+from .plot_controls import plot_mouse_mode
 from .plot_cache import differential_curves
 
 pg.setConfigOptions(antialias=True, useOpenGL=False)
@@ -181,6 +182,7 @@ class View(QWidget):
 
     def new_plot(self, xlabel=None, ylabel=None, cycles_x=False, source=None) -> pg.PlotWidget:
         w = pg.PlotWidget(axisItems=theme.plain_axes(integer_bottom=cycles_x))
+        plot_mouse_mode(w)
         w.setFocusPolicy(Qt.ClickFocus)       # not a Tab stop: Tab goes from the questions to the cycle list
         w.setMinimumHeight(120)
         theme.style_plot(w, xlabel=xlabel, ylabel=ylabel)
@@ -930,7 +932,7 @@ class EvolutionView(View):
     dqde_map.csv use; the waterfall draws the selected cycles' own curves, the numbers of dqde_curves.csv.
     Nothing here is recalculated for display: the readout under the cursor gives the stored value."""
     title = "dQ/dE evolution"
-    WATERFALL_OFFSET = 0.7            # of the largest |dQ/dE| drawn
+    configurationChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -945,6 +947,44 @@ class EvolutionView(View):
             bar.addWidget(lab); bar.addWidget(combo); bar.addSpacing(12)
         bar.addStretch(1)
         lay.addLayout(bar)
+        settings = QHBoxLayout()
+        self.stack_options = QWidget()
+        self.stack_options.setLayout(settings)
+        settings.setContentsMargins(0, 0, 0, 0)
+        self.auto_spacing = QCheckBox("Auto spacing")
+        self.auto_spacing.setChecked(True)
+        self.spacing = QDoubleSpinBox()
+        self.spacing.setAccessibleName("Waterfall offset in displayed dQ/dV units")
+        self.spacing.setDecimals(6)
+        self.spacing.setRange(0., 1e12)
+        self.spacing.setValue(1.)
+        self.spacing_slider = QSlider(Qt.Horizontal)
+        self.spacing_slider.setAccessibleName("Waterfall offset")
+        self.spacing_slider.setToolTip("Offset from zero to twice the automatic spacing")
+        self.spacing_slider.setRange(0, 200)
+        self.spacing_slider.setMaximumWidth(110)
+        self.reverse_stack = QCheckBox("Reverse order")
+        self.cycle_labels = QCheckBox("Cycle labels")
+        self._cycle_labels = {}
+        label_button = QPushButton("Edit labels…")
+        label_button.clicked.connect(self._edit_cycle_labels)
+        bar.insertWidget(bar.count() - 1, label_button)
+        self._label_button = label_button
+        self.cycle_labels.setChecked(True)
+        self.orientation = QComboBox()
+        self.orientation.addItem("dQ/dV vertical", False)
+        self.orientation.addItem("dQ/dV horizontal", True)
+        for widget in (self.auto_spacing, self.spacing, self.spacing_slider, self.reverse_stack,
+                       self.cycle_labels, self.orientation):
+            settings.addWidget(widget)
+        settings.addStretch(1)
+        lay.addWidget(self.stack_options)
+        self.stack_options.hide()
+        self._auto_offset = 1.
+        self.spacing_slider.valueChanged.connect(lambda value: self.spacing.setValue(self._auto_offset * value / 100))
+        for signal in (self.auto_spacing.toggled, self.spacing.valueChanged, self.reverse_stack.toggled,
+                       self.cycle_labels.toggled, self.orientation.currentIndexChanged):
+            signal.connect(self._stack_changed)
         self.plot = self.new_plot()
         lay.addWidget(self.plot, 1)
         self.plot.scene().sigMouseClicked.connect(self._click)
@@ -956,6 +996,61 @@ class EvolutionView(View):
         self._curves = []
         self._grids = {}
         self._dirty = False
+        self.direction.currentIndexChanged.connect(self.configurationChanged)
+        self.mode.currentIndexChanged.connect(self.configurationChanged)
+
+    def _edit_cycle_labels(self):
+        initial = "\n".join(f"{cycle}={label}" for cycle, label in self._cycle_labels.items())
+        text, accepted = QInputDialog.getMultiLineText(self, "Waterfall cycle labels", "One cycle=label per line", initial)
+        if accepted:
+            try:
+                labels = {}
+                for line in text.splitlines():
+                    if line.strip():
+                        cycle, label = line.split("=", 1)
+                        labels[str(int(cycle))] = label.strip()
+            except ValueError:
+                QMessageBox.warning(self, "Check cycle labels", "Enter a cycle number and label on each line, for example 9=After formation.")
+                return
+            self._cycle_labels = labels
+            self._stack_changed()
+
+    def _stack_changed(self, *_):
+        if self.mode.currentData() == "waterfall":
+            self.redraw()
+            self.plot_tools.refresh()
+            self.configurationChanged.emit()
+
+    def waterfall_settings(self, *, preview=False):
+        from .comparison import ComparisonSettings, Member
+        from .plot_edit import CurveOptions, PlotAppearance
+        from .strip import compress
+        from .waterfall import Waterfall
+
+        rec = self.rec
+        run = rec.valid_run() if rec else None
+        if run is None:
+            return None
+        cycles = self.drawn() if preview else self.selected
+        branch = self.direction.currentData()
+        appearance = rec.plot_appearance.get("waterfall", PlotAppearance())
+        colors = self.colors()
+        styles = {}
+        for cycle in cycles:
+            key = self.plot_tools.key(rec, "waterfall", cycle, branch)
+            style = appearance.curves.get(key, CurveOptions())
+            styles[key] = style.model_copy(update={
+                "color": style.color or QColor(colors.get(cycle, theme.tokens().muted)).name(),
+                "width": style.width if key in appearance.curves else 2.4 if cycle == self.focus else 1.2,
+                "line": "--" if preview and self.preview(cycle) else style.line,
+            })
+        return ComparisonSettings({rec.dataset_id: Member(cycles=compress(sorted(set(cycles))))},
+                                  plot="waterfall", normalization=basis_of(run.settings),
+                                  appearance={"waterfall": appearance.model_copy(update={"curves": styles})},
+                                  waterfall=Waterfall(branch=branch, reverse=self.reverse_stack.isChecked(),
+                                                      spacing=None if self.auto_spacing.isChecked() else self.spacing.value(),
+                                                      vertical=self.orientation.currentData(), labels=self.cycle_labels.isChecked(),
+                                                      cycle_labels=self._cycle_labels.copy()))
 
     # the data: computed once per analysis, from the run, with the functions the figures use
     def curves_for(self, run):
@@ -1011,6 +1106,9 @@ class EvolutionView(View):
         t = theme.tokens()
         left = pi.getAxis("left")
         left.setTicks(None)
+        pi.getAxis("bottom").setTicks(None)
+        self.stack_options.setVisible(self.mode.currentData() == "waterfall")
+        self._label_button.setVisible(self.mode.currentData() == "waterfall")
         if self.mode.currentData() == "map":
             g = self.grid_for(run, direction)
             if g is None:
@@ -1058,36 +1156,39 @@ class EvolutionView(View):
                            "grid. The dashed line marks the focused cycle."])
         else:
             self._show_cbar(False)
-            curves = {c: cv for c, cv in self.curves_for(run) if cv.direction == direction}
-            cyc = [c for c in sorted(set(self.drawn())) if c in curves]
-            if not cyc:
+            from .comparison import collect
+            from .plot_edit import curve_presentation
+            from .waterfall import tick_labels
+
+            settings = self.waterfall_settings(preview=True)
+            data = collect([rec], settings) if settings else None
+            if data is None or not data.series:
                 self.set_note([])
-                self.set_empty(f"None of the selected cycles has a {direction} dQ/d{sym} curve.")
+                self.set_empty(f"None of the selected cycles has a current {direction} dQ/d{sym} curve.")
                 return
             self.set_empty(None)
-            theme.style_plot(self.plot, xlabel=potential_titles(tab, s),
-                             ylabel=("Cycle (curves offset, |dQ/d" + sym + "| upward)", "Cycle"))
-            top = max(float(np.nanmax(np.abs(curves[c].dqdv))) for c in cyc) or 1.0
-            off = self.WATERFALL_OFFSET * top
-            cols = self.colors()
-            ticks = []
-            for rank, c in enumerate(cyc):
-                cv = curves[c]
-                y = np.abs(cv.dqdv) + rank * off
-                focus = c == self.focus
-                item = pg.PlotDataItem(cv.voltage_V, y, pen=_pen(cols.get(c, t.muted), 2.4 if focus else 1.2,
-                                                                 Qt.DashLine if self.preview(c) else Qt.SolidLine))
-                item.setZValue(10 if focus else 1)
-                pi.addItem(self.keep(item, cv.voltage_V, y, plot=self.plot, kind="waterfall", cycle=c,
-                                     branch=direction, color=cols.get(c, t.muted)))
-                ticks.append((rank * off, str(c)))
-                self._points.append((self.plot, cv.voltage_V, y,
-                                     lambda k, c=c, cv=cv, o=rank * off: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} "
-                                                                       f"{unit} at {cv.voltage_V[k]:.4f} V ({cv.bin_mV:g} mV bins; "
-                                                                       f"drawn {o:.3g} higher)"))
-            left.setTicks([ticks, []])
-            self.set_note([f"The selected cycles' own dQ/d{sym} curves, |dQ/d{sym}| upward, each raised by "
-                           f"{self.WATERFALL_OFFSET:g} of the largest value drawn; the axis marks each curve's zero."])
+            theme.style_plot(self.plot, xlabel=data.xlabel, ylabel=data.ylabel)
+            config = data.waterfall
+            self.spacing.setEnabled(config.spacing is not None)
+            self.spacing_slider.setEnabled(config.spacing is not None)
+            self._auto_offset = .7 * max(float(np.nanmax(np.abs(trace.raw_differential))) for trace in data.series) or 1.
+            with QSignalBlocker(self.spacing), QSignalBlocker(self.spacing_slider):
+                if config.spacing is None:
+                    self.spacing.setValue(self._auto_offset)
+                self.spacing_slider.setValue(round(100 * self.spacing.value() / self._auto_offset))
+            for trace in data.series:
+                opts, color, line, *_ = curve_presentation(data, trace)
+                item = pg.PlotDataItem(trace.x, trace.plotted_y, connect="finite",
+                                       pen=_pen(QColor(color), opts.width, Qt.DashLine if line == "--" else Qt.SolidLine))
+                item.setZValue(10 if trace.cycle == self.focus else 1)
+                pi.addItem(self.keep(item, trace.x, trace.plotted_y, plot=self.plot, kind="waterfall",
+                                     cycle=trace.cycle, branch=trace.branch, color=color, label=trace.legend))
+                self._points.append((self.plot, trace.x, trace.plotted_y,
+                                     lambda k, t=trace: f"Cycle {t.cycle}, {t.branch}: dQ/d{sym} "
+                                                        f"{t.raw_differential[k]:.4g} {unit}, offset {t.offset:.4g}"))
+            if ticks := tick_labels(data):
+                pi.getAxis("bottom" if config.vertical else "left").setTicks([ticks])
+            self.set_note(data.warnings[:2])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
 

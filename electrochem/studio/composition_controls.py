@@ -29,21 +29,39 @@ AXES_FIELDS = (
 )
 
 
-def edit_material(parent, material, mass=None):
+def _material_values(material, mass):
     values = (material.model_dump() if material is not None else dict(
         ion="Na", formula="", molar_mass=mass, x0=1., electrons=1., charge_reaction="",
         reference="per_cycle", reference_cycle=1, start_branch="first", overrides=[]))
     values["overrides"] = ", ".join(f"{cycle}:{value:g}" for cycle, value in values["overrides"])
 
-    def validate(fields):
-        overrides = []
-        for item in fields["overrides"].split(","):
-            if item.strip():
-                cycle, value = item.split(":")
-                overrides.append((int(cycle), float(value)))
-        return Composition.model_validate(fields | {"overrides": overrides})
+    return values
 
-    return edit_fields(parent, "Composition parameters", MATERIAL_FIELDS, values, validate)
+
+def _material(fields):
+    overrides = []
+    for item in fields["overrides"].split(","):
+        if item.strip():
+            cycle, value = item.split(":")
+            overrides.append((int(cycle), float(value)))
+    return Composition.model_validate(fields | {"overrides": overrides})
+
+
+def edit_material(parent, material, mass=None):
+    return edit_fields(parent, "Composition parameters", MATERIAL_FIELDS, _material_values(material, mass), _material)
+
+
+def edit_profile(parent, axes, material, mass):
+    angles = axes.model_dump()
+    chemistry = _material_values(material, mass)
+    field_group = {"Horizontal axes": list(angles), "Composition parameters": list(chemistry)}
+    def validate(changes):
+        axis_updates = {key: val for key, val in changes.items() if key in angles}
+        material_updates = {key: val for key, val in changes.items() if key in chemistry}
+        return (ProfileAxes.model_validate(angles | axis_updates),
+                _material(chemistry | material_updates) if material_updates else material)
+    return edit_fields(parent, "Profile axes and composition", (*AXES_FIELDS, *MATERIAL_FIELDS),
+                       angles | chemistry, validate, changed_only=True, tabs=field_group)
 
 
 def edit_axes(parent, axes):

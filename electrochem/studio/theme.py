@@ -391,7 +391,7 @@ def style_plot(plot, t: Tokens | None = None, xlabel=None, ylabel=None):
         ax = pi.getAxis(name)
         ax.setPen(pen)
         ax.setTextPen(pg.mkPen(QColor(t.secondary)))
-        ax.setStyle(tickFont=font(8.5, tabular=True), tickLength=5, tickTextOffset=4, autoExpandTextSpace=True)
+        ax.setStyle(tickFont=font(TICK_PT, tabular=True), tickLength=5, tickTextOffset=4, autoExpandTextSpace=True)
     pi.showAxis("right"); pi.showAxis("top")
     for name in ("right", "top"):
         ax = pi.getAxis(name)
@@ -419,7 +419,8 @@ def style_plot(plot, t: Tokens | None = None, xlabel=None, ylabel=None):
         pi.getAxis(name).enableAutoSIPrefix(False)
 
 
-TITLE_PT = 9.0
+TITLE_PT = 11.25
+TICK_PT = 11.25
 TITLE_PAD = 12          # the label's own margins (4 + 4) and a little air at the ends of the axis
 
 

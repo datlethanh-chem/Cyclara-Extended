@@ -44,6 +44,11 @@ class AxisOptions(Options):
     text_style: Typography = Field(default_factory=Typography)
     tick_style: Typography = Field(default_factory=Typography)
     tick_labels: dict[str, str] = Field(default_factory=dict)
+    show_title: bool | None = None
+    show_major: bool | None = None
+    show_minor: bool | None = None
+    show_labels: bool | None = None
+    show_spine: bool | None = None
 
     @model_validator(mode="after")
     def limits(self):
@@ -91,6 +96,7 @@ class Annotation(Options):
 class PlotAppearance(Options):
     x: AxisOptions = Field(default_factory=AxisOptions)
     y: AxisOptions = Field(default_factory=AxisOptions)
+    top: AxisOptions = Field(default_factory=AxisOptions)
     curves: dict[str, CurveOptions] = Field(default_factory=dict)
     show_excluded: bool = False
     publication_guides: bool = False
@@ -114,7 +120,7 @@ class PlotAppearance(Options):
 def curve_presentation(data, trace):
     """Resolve inherited line/marker styles once for both backends."""
     options = data.appearance.curves.get(trace.key) or CurveOptions()
-    profile = data.plot in {"profiles", "differential", "voltage_time", "current_time"}
+    profile = data.plot in {"profiles", "differential", "waterfall", "voltage_time", "current_time"}
     marker = options.symbol
     if marker == "default":
         marker = ("none" if profile else "circle" if data.plot == "capacity" or trace.branch == "charge" else "square")
