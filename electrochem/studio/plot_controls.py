@@ -1,5 +1,5 @@
 """Compact property dialogs and undo for comparison plot editing."""
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QSettings
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QUndoCommand
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
@@ -60,7 +60,7 @@ class ReadableCombo(QComboBox):
                    min(max(popup.y(), available.top()), available.bottom() - popup.height() + 1))
 
 
-def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None):
+def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, extras=None):
     body = QWidget(dialog)
     layout = QVBoxLayout(body)
     layout.setContentsMargins(0, 0, 0, 0)
@@ -79,6 +79,13 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None):
             page, form = form_page()
             tab_widget.addTab(page, label)
             forms.update({field: form for field in group})
+            for widget in (extras or {}).get(label, ()):
+                form.addRow(widget)
+        settings = QSettings("Cyclara", "plot-properties")
+        key = f"{dialog.windowTitle()}/tab"
+        selected = settings.value(key, 0, type=int)
+        tab_widget.setCurrentIndex(max(0, min(len(tabs) - 1, selected)))
+        tab_widget.currentChanged.connect(lambda index: settings.setValue(key, index))
     elif len(fields) > 10:
         scroll, form = form_page()
         layout.addWidget(scroll)

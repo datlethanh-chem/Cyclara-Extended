@@ -6,6 +6,7 @@ import csv
 import json
 import hashlib
 from dataclasses import asdict, dataclass, field, replace
+from functools import cached_property
 from math import isfinite
 
 import numpy as np
@@ -20,13 +21,16 @@ from .views import ref_text
 from .plot_cache import differential_curves
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
-from .plot_edit import PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series, safe_spacing
+from .plot_edit import (PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
+                        safe_spacing, sd_bounds, visible_curve, visible_uncertainty)
 
 from .waterfall import Waterfall
+from .rate_plot import RateOptions, RatePoint, band_sections, connected_xy, connections, rate_series
 
 PLOTS = {
     "profiles": "Potential / voltage vs. capacity",
     "capacity": "Capacity vs. cycle",
+    "rate": "Rate capability — Capacity vs. cycle",
     "efficiency": "Coulombic efficiency vs. cycle",
     "retention": "Capacity retention vs. cycle",
     "differential": "Differential capacity vs. potential",
@@ -69,6 +73,7 @@ class ComparisonSettings:
     profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
     waterfall: Waterfall = field(default_factory=Waterfall)
     replicate_statistics: bool = False
+    rate: RateOptions = field(default_factory=RateOptions)
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
 
@@ -81,6 +86,7 @@ class ComparisonSettings:
         data = asdict(self)
         data["formats"] = list(self.formats)
         data["waterfall"] = self.waterfall.model_dump()
+        data["rate"] = self.rate.model_dump()
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
@@ -91,6 +97,7 @@ class ComparisonSettings:
     def from_dict(cls, data):
         fields = dict(data)
         fields["waterfall"] = Waterfall.model_validate(fields.get("waterfall", {}))
+        fields["rate"] = RateOptions.model_validate(fields.get("rate", {}))
         fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
@@ -135,6 +142,8 @@ class Series:
     transform: Transform | None = None
     raw_differential: np.ndarray | None = None
     offset: float = 0.
+    rate_points: tuple[RatePoint, ...] = ()
+    rate_summary: bool = False
 
     @property
     def key(self):
@@ -173,6 +182,11 @@ class ComparisonData:
     profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
     secondary: Transform | None = None
     waterfall: Waterfall | None = None
+    rate: RateOptions | None = None
+
+    @cached_property
+    def statistics_available(self):
+        return any(trace.sd is not None for trace in self.series)
 
     @property
     def xlabel(self):
@@ -247,7 +261,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     if compositional:
         basis = "specific"
     curves = plot in CURVES
-    needs_capacity = plot in {"profiles", "capacity", "differential"}
+    needs_capacity = plot in {"profiles", "capacity", "differential", "rate"}
     warnings, inputs, series = [], [], []
     potential = "Potential"
     counts = {}
@@ -321,6 +335,7 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
 
     stage_summary = []
     stage_markers = {}
+    rate_regions = ()
     if not blocked:
         for rec, member, label, run, settings, cycles in inputs:
             before = len(series)
@@ -333,20 +348,27 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
                 normalized = _capacity_settings(run.settings, basis)
                 if normalized is not None:
                     stage_summary.extend(stage_rows(run, normalized, label, rec.dataset_id, member.group.strip(),
-                                                     member.stages, BRANCHES[member.branch], CAPACITY_UNITS[basis]))
+                                                     member.stages, BRANCHES[member.branch], CAPACITY_UNITS[basis],
+                                                     cycles=set(cycles) if plot == "rate" else None))
                 else:
                     warnings.append(f"{label}: normalization metadata required for the stage summary.")
         if options.replicate_statistics and plot in {"capacity", "efficiency", "retention"}:
             series.extend(_group_curves(series, options, warnings))
         if plot == "retention" and series:
             warnings.append("Retention uses each cell’s own discharge reference. See the comparison warnings and CSV.")
-        if options.replicate_statistics:
+        if plot == "rate":
+            series, stage_summary, rate_regions = rate_series(series, inputs, stage_summary, options, warnings)
+            if options.replicate_statistics and options.rate.mode != "summary":
+                warnings.append("Rate replicates are aggregated from one stage result per cell in the stage summary mode.")
+        elif options.replicate_statistics:
             stage_summary.extend(tuple(stage_group_rows(stage_summary)))
 
     cap = CAPACITY_UNITS[basis]
     quantities = {
         "profiles": ("Capacity", cap, potential, "V"),
         "capacity": ("Cycle", "", "Capacity", cap),
+        "rate": ({"actual": "Cycle", "aligned": "Stage-aligned cycle position",
+                  "summary": "C-rate stage"}[options.rate.mode], "", "Capacity", cap),
         "efficiency": ("Cycle", "", "Coulombic efficiency", "%"),
         "retention": ("Cycle", "", "Capacity retention", "%"),
         "average_voltage": ("Cycle", "", f"Average {potential.lower()}", "V"),
@@ -392,11 +414,14 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         extracted = extract(series, *marker, qty[1], qty[3])
     stages = tuple((stage, stage.label if len(names) == len(inputs) else f"{stage.label} ({', '.join(names)})")
                    for stage, names in stage_markers.items())
-    if any(len(names) != len(inputs) for names in stage_markers.values()):
+    if plot == "rate" and options.rate.mode != "actual":
+        stages = rate_regions
+    if (plot != "rate" or options.rate.mode == "actual") and any(len(names) != len(inputs) for names in stage_markers.values()):
         warnings.append("Rate stage definitions vary by cell. The stage table lists each dataset’s definitions.")
     warnings.sort(key=lambda message: "Large cleaning gap reconstructed" not in message)
     return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
-                          stages, tuple(stage_summary), extracted, marker, axes, secondary)
+                          stages, tuple(stage_summary), extracted, marker, axes, secondary,
+                          rate=options.rate if plot == "rate" else None)
 
 
 def _compose_profiles(traces, rec, run, axes, warnings):
@@ -428,17 +453,21 @@ def _compose_profiles(traces, rec, run, axes, warnings):
         warnings.append(f"{rec.label}: composition withheld where charge history has no valid anchor: {_describe(missing)}.")
 
 
+def group_color(group, options):
+    colors = ("#117733", "#AA4499", "#332288", "#DDCC77", "#44AA99")
+    names = sorted({member.group.strip() for member in options.members.values()} - {""})
+    return colors[names.index(group) % len(colors)]
+
+
 def _group_curves(series, options, warnings):
     groups = {key: member.group.strip() for key, member in options.members.items()}
     results = replicate_points(series, groups, warnings)
-    colors = ("#117733", "#AA4499", "#332288", "#DDCC77", "#44AA99")
-    assigned = {name: colors[i % len(colors)] for i, name in enumerate(sorted(set(groups.values()) - {""}))}
     for (group, branch), cycles in results.items():
         xs = np.arange(min(cycles), max(cycles) + 1)
         means, sd, counts = zip(*(cycles.get(int(cycle), (None, None, 0)) for cycle in xs))
         y = np.asarray(means, dtype=float)
         if np.isfinite(y).any():
-            yield Series(f"group:{group}", f"{group} mean", assigned[group], "", "", None, branch, xs, y,
+            yield Series(f"group:{group}", f"{group} mean", group_color(group, options), "", "", None, branch, xs, y,
                          style="--" if branch == "discharge" else "-", plot=options.plot,
                          point_numbers=np.full(len(xs), -1), excluded=np.zeros(len(xs), dtype=bool),
                          group=group, sd=np.asarray(sd, dtype=float), contributors=counts)
@@ -526,7 +555,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                 field = f"average_{side}_voltage_V" if side else "average_voltage_hysteresis_V"
                 values = [getattr(rows[c], field) if c in rows and rows[c].complete else None for c in xs]
                 add(xs, np.array(values, dtype=float), branch=side)
-        elif plot == "capacity":
+        elif plot in {"capacity", "rate"}:
             for side in branches:
                 values = [cycle_capacity(rows[c], side, settings) if c in rows and rows[c].complete else None for c in xs]
                 add(xs, np.array(values, dtype=float), branch=side)
@@ -568,16 +597,19 @@ def write_csv(path, data: ComparisonData, *, original=False):
                          "original_specific_capacity_mAh_g", "apparent_alkali_content", "alkali_ion",
                          "reference_molar_mass_g_mol", "anchor_x0", "electrons_per_ion",
                          "charge_reaction", "composition_reference", "composition_reference_cycle", "composition_anchor_branch",
-                         "effective_anchor_cycle", "unshifted_differential", "waterfall_offset", "waterfall_orientation"))
+                         "effective_anchor_cycle", "unshifted_differential", "waterfall_offset", "waterfall_orientation",
+                         "rate_mode", "rate_stage", "rate_stage_id", "rate_label", "aligned_position",
+                         "stage_start_cycle", "stage_end_cycle", "stage_metric"))
         for trace in data.series:
-            style = data.appearance.curves.get(trace.key)
-            if not original and style is not None and not style.visible:
+            if not original and not (visible_curve(data, trace) or visible_uncertainty(data, trace)):
                 continue
             interpolation = trace.interpolation or {}
             material = trace.composition or {}
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
-                cycle = trace.cycle if trace.cycle is not None else "" if data.plot in TIME_PLOTS else int(x)
+                rate = trace.rate_points[index] if trace.rate_points else None
+                cycle = (rate.cycle if rate else trace.cycle if trace.cycle is not None
+                         else "" if data.plot in TIME_PLOTS else int(x))
                 writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
@@ -602,7 +634,11 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  trace.raw_differential[index] if trace.raw_differential is not None
                                  and np.isfinite(trace.raw_differential[index]) else "",
                                  trace.offset if data.waterfall else "",
-                                 ("horizontal" if data.waterfall.vertical else "vertical") if data.waterfall else ""))
+                                 ("horizontal" if data.waterfall.vertical else "vertical") if data.waterfall else "",
+                                 data.rate.mode if data.rate else "", rate.stage if rate else "",
+                                 rate.stage_id if rate else "", rate.label if rate else "",
+                                 rate.aligned_x if rate else "", rate.start if rate else "", rate.end if rate else "",
+                                 data.rate.metric if data.rate and data.rate.mode == "summary" else ""))
 
 
 def write_tables(out, data, stem):
@@ -673,18 +709,22 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
 
     appearance = data.appearance
     labels = {visible.key: label for label, group in legend_groups(data)
-              if (visible := next((trace for trace in group if curve_presentation(data, trace)[0].visible), None))}
+              if (visible := next((trace for trace in group if visible_curve(data, trace)
+                                   or visible_uncertainty(data, trace)), None))}
     for trace in legend_series(data):
         options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
-        if not options.visible:
+        visible = visible_curve(data, trace)
+        uncertainty = visible_uncertainty(data, trace)
+        if not (visible or uncertainty):
             continue
-        if options.draw == "column":
+        if visible and options.draw == "column":
             lane = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
             ax.bar(trace.x + lane, trace.plotted_y, width=.36, color=color, alpha=options.opacity,
                    edgecolor=options.edge_color or color, linewidth=options.edge_width, label=labels.get(trace.key))
             ax.plot(trace.x, trace.plotted_y, linestyle="None", marker="None", color=color, gid=trace.key)
-        else:
-            ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
+        elif visible:
+            x, y = connected_xy(trace.x, trace.plotted_y, connections(trace))
+            ax.plot(x, y, color=color, linestyle=line, linewidth=options.width,
                     marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                     markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                     markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)
@@ -693,8 +733,23 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
             if idx.any():
                 label = "Reconstructed" if "Reconstructed" not in ax.get_legend_handles_labels()[1] else None
                 ax.scatter(trace.x[idx], trace.plotted_y[idx], facecolors="none", edgecolors=color, s=12, label=label)
-        if trace.sd is not None:
-            ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=color, alpha=options.opacity)
+        if uncertainty:
+            stats = appearance.statistics
+            shade = stats.color or color
+            sd_label = labels.get(trace.key) if not visible else None
+            if stats.sd == "bars":
+                ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=shade,
+                            alpha=options.opacity, label=sd_label)
+            else:
+                lo, hi = sd_bounds(trace)
+                for section in band_sections(trace, trace.x, lo, hi):
+                    xx = trace.x[section]
+                    ax.fill_between(xx, lo[section], hi[section], facecolor=shade, alpha=stats.opacity, linewidth=0,
+                                    label=sd_label)
+                    sd_label = None
+                    if stats.boundaries:
+                        ax.plot(xx, lo[section], color=shade, linewidth=.6)
+                        ax.plot(xx, hi[section], color=shade, linewidth=.6)
         if appearance.publication_guides and trace.excluded.any():
             ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
@@ -706,7 +761,13 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         notes.update("Uniform Q(V) resampling" for trace in data.series
                      if trace.interpolation is not None and "spacing" in trace.interpolation)
         fig._cyclara_processing = sorted(set(getattr(fig, "_cyclara_processing", ())) | notes)
-    if data.plot not in CURVES | TIME_PLOTS | {"waterfall"} and not appearance.x.logarithmic:
+    if data.rate and data.rate.mode != "actual":
+        if data.stages:
+            xlim = (.5, len(data.stages) + .5)
+            if appearance.x.low is None:
+                ax.set_xlim(*xlim)
+            ax.set_xticks(range(1, len(data.stages) + 1))
+    elif data.plot not in CURVES | TIME_PLOTS | {"waterfall"} and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     for axis, settings, scale, limits, current, side, opposite in (
         (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim, "bottom", "top"),
@@ -758,7 +819,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         if stage.boundaries:
             boundaries.update((lo, hi))
         top = stage.position == "top"
-        ax.text((stage.start + stage.end) / 2, .96 if top else .04, label, ha="center",
+        ax.text(lo + (hi - lo) * stage.label_fraction, .96 if top else .04, label, ha="center",
                 va="top" if top else "bottom", color=stage.color or None,
                 transform=ax.get_xaxis_transform(), clip_on=True, parse_math=False)
     for value in sorted(boundaries):

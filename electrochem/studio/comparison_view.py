@@ -24,8 +24,10 @@ from .comparison import BASES, BRANCHES, CURVES, PLOTS, TIME_PLOTS, ComparisonSe
 from .quantitative import RateStage, validate_stages, write_rows
 from .strip import compress
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
-                        branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing)
+                        branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing,
+                        sd_bounds, visible_curve, visible_uncertainty)
 from .plot_clipboard import xy_columns
+from .rate_plot import RateOptions, band_sections, connections
 from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
                             edit_fields, plot_button)
 
@@ -192,15 +194,17 @@ class ComparisonView(QWidget):
                 self.plot_toolbar.addWidget(self.interaction.button(key, label, mode))
             else:
                 self.plot_toolbar.addWidget(plot_button(key, label, handler))
+        self.rate_picker = self._combo({"actual": "Actual cycles", "aligned": "Aligned stages", "summary": "Stage summary"})
+        self.rate_picker.setAccessibleName("Rate capability coordinate")
+        self.rate_metric = self._combo({"mean": "Mean capacity", "final": "Final-cycle capacity"})
+        self.rate_metric.setAccessibleName("Rate stage summary statistic")
+        self.plot_toolbar.addWidget(self.rate_picker)
+        self.plot_toolbar.addWidget(self.rate_metric)
         self.plot_toolbar.addStretch()
+        self.note = plot_button("info", "Processing details", self._show_processing)
+        self.plot_toolbar.addWidget(self.note)
         layout.addLayout(self.plot_toolbar)
 
-        self.note = QLabel()
-        self.note.setTextFormat(Qt.PlainText)
-        self.note.setWordWrap(True)
-        self.note.setProperty("role", "provisional")
-        self.note.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self.note)
         self.plot = pg.PlotWidget(axisItems=theme.plain_axes() | {"top": CompositionTopAxis()})
         self.plot.setAccessibleName("Comparison overlay")
         self.interaction.register(self.plot)
@@ -254,6 +258,10 @@ class ComparisonView(QWidget):
             self.plot_picker.setCurrentIndex(self.plot_picker.findData(settings.plot))
             self.basis.setCurrentIndex(self.basis.findData(settings.normalization))
             self.history.setChecked(settings.complete_history)
+        with QSignalBlocker(self.rate_picker), QSignalBlocker(self.rate_metric):
+            self.rate_picker.setCurrentIndex(self.rate_picker.findData(settings.rate.mode))
+            self.rate_metric.setCurrentIndex(self.rate_metric.findData(settings.rate.metric))
+        self._show_rate_controls()
         self._rows = ()
         self._options_changed()
         self.refresh(True)
@@ -291,10 +299,34 @@ class ComparisonView(QWidget):
         self.settings.plot = self.plot_picker.currentData()
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
+        if hasattr(self, "rate_picker"):
+            self.settings.rate = RateOptions(mode=self.rate_picker.currentData(), metric=self.rate_metric.currentData())
+            self._show_rate_controls()
         self.history.setEnabled(self.settings.plot not in CURVES | TIME_PLOTS)
         self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention", "average_voltage", "hysteresis"} | TIME_PLOTS and
                               not (self.settings.plot == "profiles" and self.settings.profile_axes.mode != "capacity"))
         self._timer.start(0)
+
+    def _show_rate_controls(self):
+        rate = self.settings.plot == "rate"
+        self.rate_picker.setVisible(rate)
+        self.rate_metric.setVisible(rate and self.settings.rate.mode == "summary")
+
+    def _show_processing(self):
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        data = self.data()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Processing details and warnings")
+        layout = QVBoxLayout(dialog)
+        info = QPlainTextEdit("\n\n".join(data.warnings) or "No processing messages.")
+        info.setReadOnly(True)
+        layout.addWidget(info)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(620, 330)
+        dialog.exec()
 
     def _update_table(self):
         records = self.records()
@@ -399,6 +431,7 @@ class ComparisonView(QWidget):
         self._items.clear()
         self.rectangle = self._selection_item = None
         appearance = data.appearance
+        self._show_rate_controls()
         with QSignalBlocker(self.show_excluded):
             self.show_excluded.setChecked(appearance.show_excluded)
         with QSignalBlocker(self.group_means):
@@ -432,38 +465,55 @@ class ComparisonView(QWidget):
             yy = trace.plotted_y
             edge = QColor(options.edge_color or color)
             edge.setAlphaF(options.opacity)
-            item = self.plot.plot(trace.x, yy, pen=pen, connect="finite",
+            connect = connections(trace)
+            if connect is not None:
+                connect &= np.isfinite(trace.x) & np.isfinite(yy)
+                connect[:-1] &= np.isfinite(trace.x[1:]) & np.isfinite(yy[1:])
+            visible = visible_curve(data, trace)
+            item = self.plot.plot(trace.x, yy, pen=pen, connect="finite" if connect is None else connect,
                                   symbol=symbols, symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=shade if filled else None,
                                   symbolSize=options.size)
-            if options.draw == "column" and options.visible:
+            if options.draw == "column" and visible:
                 good = np.isfinite(trace.x) & np.isfinite(yy)
                 offset = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
                 self.plot.addItem(pg.BarGraphItem(x=trace.x[good] + offset, height=yy[good], width=.36,
                                                   brush=shade, pen=pg.mkPen(edge, width=options.edge_width)))
             self._items[trace.key] = item
-            item.setVisible(options.visible)
+            item.setVisible(visible)
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
                 item.setDownsampling(auto=True, method="peak")
                 item.setClipToView(True)
-            if options.visible and trace.reconstructed is not None:
+            if visible and trace.reconstructed is not None:
                 mask = trace.reconstructed & np.isfinite(yy)
                 if mask.any():
                     self.plot.plot(trace.x[mask], yy[mask], pen=None, symbol="o", symbolSize=6,
                                    symbolBrush=None, symbolPen=shade)
-            if options.visible and trace.sd is not None:
+            if visible_uncertainty(data, trace):
+                stats = appearance.statistics
                 x = self._transform(trace.x, appearance.x)
                 y = self._transform(yy, appearance.y)
-                lo = self._transform(yy - trace.sd, appearance.y)
-                hi = self._transform(yy + trace.sd, appearance.y)
+                lo, hi = (self._transform(values, appearance.y) for values in sd_bounds(trace))
                 good = np.isfinite(x) & np.isfinite(y) & np.isfinite(lo) & np.isfinite(hi)
-                if good.any():
+                shade_color = QColor(stats.color or color)
+                if stats.sd == "bars" and good.any():
                     self.plot.addItem(pg.ErrorBarItem(x=x[good], y=y[good], bottom=y[good] - lo[good],
-                                                      top=hi[good] - y[good], pen=pg.mkPen(shade)))
-            if options.visible and appearance.show_excluded and trace.excluded.any():
+                                                      top=hi[good] - y[good], pen=pg.mkPen(shade_color)))
+                if stats.sd == "band":
+                    edge_pen = pg.mkPen(shade_color, width=.8) if stats.boundaries else None
+                    shade_color.setAlphaF(stats.opacity)
+                    for section in band_sections(trace, x, lo, hi):
+                        lower = pg.PlotCurveItem(x[section], lo[section], pen=edge_pen)
+                        upper = pg.PlotCurveItem(x[section], hi[section], pen=edge_pen)
+                        self.plot.addItem(lower)
+                        self.plot.addItem(upper)
+                        band = pg.FillBetweenItem(lower, upper, brush=pg.mkBrush(shade_color))
+                        band.setZValue(-5)
+                        self.plot.addItem(band)
+            if visible and appearance.show_excluded and trace.excluded.any():
                 self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
                                symbolPen="#888888", symbolSize=6)
         for label, group in legend_groups(data):
-            representative = next((t for t in group if self._curve_options(t.key).visible), group[0])
+            representative = next((t for t in group if visible_curve(data, t)), group[0])
             item = self._items[representative.key]
             self._add_legend_entry(item, label, group, appearance.font)
         if branch_legend(data):
@@ -511,7 +561,12 @@ class ComparisonView(QWidget):
                 old, new = getattr(previous.appearance, name), getattr(appearance, name)
                 if not auto_ranges[i] and (old.low, old.high, old.logarithmic) == (new.low, new.high, new.logarithmic):
                     (self.plot.setXRange if i == 0 else self.plot.setYRange)(*before_limits[i], padding=0)
-        if data.waterfall is not None:
+        if data.rate and data.rate.mode != "actual" and data.stages:
+            self.plot.getAxis("bottom").setTicks([[(i, str(i)) for i in range(1, len(data.stages) + 1)]])
+            if appearance.x.low is None and (previous is None or previous.xlabel != data.xlabel
+                                            or previous.stages != data.stages):
+                self.plot.setXRange(.5, len(data.stages) + .5, padding=0)
+        elif data.waterfall is not None:
             from .waterfall import tick_labels
             self.plot.getAxis("bottom" if data.waterfall.vertical else "left").setTicks(
                 [tick_labels(data)] if data.waterfall.labels else None)
@@ -519,12 +574,15 @@ class ComparisonView(QWidget):
                                             for trace in data.series for i in self._selected_indices(trace)})
         self._draw_selection()
         warnings = "\n".join(data.warnings)
-        if warnings:
-            self.note.setText("\n".join(data.warnings[:2]) + ("\nMore details in the tooltip." if len(data.warnings) > 2 else ""))
-        else:
-            self.note.setText("" if data.series else "Enable a dataset and select cycles with available results.")
-        self.note.setToolTip(warnings)
-        self.note.setVisible(bool(self.note.text()))
+        routine_prefixes = ("Open circles mark", "Fixed-point grids", "Scientific voltage exclusions are applied",
+                            "Retention uses", "Rate replicates are aggregated")
+        serious = any((not line.startswith(routine_prefixes) and "discharge reference cycle" not in line)
+                      or "invalid" in line.lower() for line in data.warnings)
+        self.note.setIcon(theme.icon("warn" if serious else "info"))
+        detail = warnings or ("No processing messages." if data.series else "Enable a dataset and select cycles with available results.")
+        self.note.setToolTip(detail)
+        self.note.setAccessibleDescription(detail)
+        self.note.setVisible(bool(warnings) or not data.series)
         self.csv.setEnabled(bool(data.series))
         self.figure.setEnabled(bool(data.series))
         configure_axes(self.plot, data.profile_axes, data.secondary, title=appearance.x.label or data.xlabel,
@@ -591,10 +649,12 @@ class ComparisonView(QWidget):
             return
         text, ok = QInputDialog.getMultiLineText(
             self, "Rate stages",
-            "One CSV row per stage: start,end,label[,shade,boundaries,position,color]. "
-            "Use 0 or 1, top or bottom, and an optional #RRGGBB color. Clear all rows to remove stages.",
+            "One CSV row per stage: start,end,label[,shade,boundaries,position,color,matching ID,label fraction]. "
+            "Use the same ID across cells for a corresponding stage. Blank IDs match by protocol position and rate label. "
+            "Label fraction ranges from 0 (left) to 1 (right); .5 centers it.",
             "\n".join(f"{stage.start},{stage.end},{self._csv_label(stage.label)},"
-                      f"{int(stage.shade)},{int(stage.boundaries)},{stage.position},{stage.color}" for stage in members[0].stages))
+                      f"{int(stage.shade)},{int(stage.boundaries)},{stage.position},{stage.color},"
+                      f"{stage.match_id},{stage.label_fraction:g}" for stage in members[0].stages))
         if not ok:
             return
         try:
@@ -602,11 +662,13 @@ class ComparisonView(QWidget):
             for row in csv.reader(text.splitlines(), skipinitialspace=True, strict=True):
                 if not row:
                     continue
-                if not 3 <= len(row) <= 7 or any(flag not in {"0", "1"} for flag in row[3:5]):
+                if not 3 <= len(row) <= 9 or any(flag not in {"0", "1"} for flag in row[3:5]):
                     raise ValueError("Each row needs start cycle, end cycle, label and valid optional settings.")
-                start, end, label, shade, boundaries, position, color = row + ["1", "1", "top", ""][len(row) - 3:]
+                start, end, label, shade, boundaries, position, color, match_id, fraction = (
+                    row + ["1", "1", "top", "", "", ".5"][len(row) - 3:])
                 stages.append(RateStage(start=int(start), end=int(end), label=label, shade=shade == "1",
-                                        boundaries=boundaries == "1", position=position, color=color))
+                                        boundaries=boundaries == "1", position=position, color=color,
+                                        match_id=match_id, label_fraction=float(fraction or ".5")))
             validate_stages(stages)
         except (ValueError, csv.Error) as exc:
             QMessageBox.warning(self, "Invalid rate stage", str(exc))
@@ -688,7 +750,7 @@ class ComparisonView(QWidget):
                 self.plot.addItem(area, ignoreBounds=True)
             if stage.boundaries:
                 boundaries.update((left, right))
-            x = float(self._transform((stage.start + stage.end) / 2, axes.x))
+            x = float(self._transform(stage.start - .5 + (stage.end - stage.start + 1) * stage.label_fraction, axes.x))
             item = pg.TextItem(label, color=stage.color or theme.tokens().ink, anchor=(.5, int(stage.position == "bottom")))
             item.setFont(QFont(axes.font or theme.FAMILY, axes.font_size or 9))
             self._stage_labels.append((item, x, stage.position))
@@ -791,10 +853,8 @@ class ComparisonView(QWidget):
         data = self.data()
         names = ["x", "y"] + (["top"] if data.secondary else [])
         axes = {name: getattr(data.appearance, name) for name in names}
-        updates = edit_axes(self, axes, {name: pg_axis_values(self.plot, name, value)
-                                         for name, value in axes.items()}, axis)
-        if updates:
-            self._change_appearance(**updates)
+        edit_axes(self, axes, {name: pg_axis_values(self.plot, name, value) for name, value in axes.items()},
+                  axis, preview=lambda updates: self._change_appearance(**updates))
 
     def _reset_limits(self):
         app = self.data().appearance
@@ -804,17 +864,20 @@ class ComparisonView(QWidget):
     def _edit_general(self):
         from .plot_properties import edit_appearance, interactive_appearance
         current = self.data().appearance
-        if value := edit_appearance(self, current, effective=interactive_appearance(self.plot, current)):
+        def apply(value):
             self.settings.appearance[self.settings.appearance_key] = value
             self.appearanceEdited.emit()
             self.refresh(True)
+
+        edit_appearance(self, current, effective=interactive_appearance(self.plot, current), preview=apply)
 
     def _add_legend_entry(self, item, label, traces, font=""):
         self.legend.addItem(item, qt_text(label))
         sample, caption = self.legend.items[-1]
         from .plot_properties import apply_legend_text
         apply_legend_text(self.legend, caption, label, self.data().appearance)
-        visible = any(self._curve_options(t.key).visible for t in traces)
+        data = self.data()
+        visible = any(visible_curve(data, t) or visible_uncertainty(data, t) for t in traces)
         for entry in (sample, caption):
             entry.setOpacity(1.0 if visible else 0.35)
             entry.mouseClickEvent = lambda ev, group=tuple(traces): self._legend_click(ev, group)
@@ -866,11 +929,16 @@ class ComparisonView(QWidget):
         data = self.data()
         objects = [DataObject(trace.key, trace.label, trace.cycle, trace.branch, trace.legend,
                               self._curve_options(trace.key), curve_effective(data, trace),
-                              data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention"})
+                              data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention", "rate"})
                    for trace in data.series]
-        updates = edit_data(self, objects, tuple(trace.key for trace in traces))
-        if updates:
-            self._change_appearance(curves=data.appearance.curves | updates)
+        def apply(updates, statistics):
+            fields = {"curves": data.appearance.curves | updates}
+            if statistics is not None:
+                fields["statistics"] = statistics
+            self._change_appearance(**fields)
+
+        edit_data(self, objects, tuple(trace.key for trace in traces), preview=apply,
+                  statistics=data.appearance.statistics if data.statistics_available else None)
 
     def _copy_xy(self, traces):
         data = self.data()
@@ -880,7 +948,8 @@ class ComparisonView(QWidget):
             self.status.emit("Copied plotted XY columns")
 
     def _copy_visible(self):
-        self._copy_xy([trace for trace in self.data().series if self._curve_options(trace.key).visible])
+        data = self.data()
+        self._copy_xy([trace for trace in data.series if visible_curve(data, trace) or visible_uncertainty(data, trace)])
 
     def _copy_plot_image(self):
         QApplication.clipboard().setPixmap(self.plot.grab())
@@ -950,12 +1019,11 @@ class ComparisonView(QWidget):
                        lambda notes: self._change_appearance(annotations=notes))
 
     def _visible_xy(self, data, trace, *, include_means=False):
-        options = data.appearance.curves.get(trace.key)
         eligible = np.isfinite(trace.x) & np.isfinite(trace.y)
         if not include_means or trace.sd is None:
             eligible &= trace.point_numbers >= 0
         item = self._items.get(trace.key)
-        if (options is not None and not options.visible) or (item is not None and not item.isVisible()):
+        if not visible_curve(data, trace) or (item is not None and not item.isVisible()):
             eligible[:] = False
         if not data.appearance.show_excluded:
             eligible &= ~trace.excluded
@@ -1018,10 +1086,18 @@ class ComparisonView(QWidget):
 
     def _point_text(self, trace, index):
         data = self.data()
-        cycle = trace.cycle if trace.cycle is not None else None if data.plot in TIME_PLOTS else int(trace.x[index])
+        rate = trace.rate_points[index] if trace.rate_points else None
+        cycle = (rate.cycle if rate else trace.cycle if trace.cycle is not None
+                 else None if data.plot in TIME_PLOTS else int(trace.x[index]))
         context = f" · cycle {cycle}" if cycle is not None else ""
         text = (f"{trace.label}{context} {trace.branch} · "
                 f"{trace.x[index]:.17g} {data.x_unit} · {trace.y[index]:.17g} {data.y_unit}")
+        if rate and rate.label:
+            text += f" · {rate.label} (stage {rate.stage or rate.stage_id})"
+            if data.rate.mode == "summary":
+                text += f" · {data.rate.metric} over cycles {rate.start}–{rate.end}" if rate.start is not None else " · replicate stage result"
+            elif rate.aligned_x is not None:
+                text += f" · aligned {rate.aligned_x:.5g}"
         if trace.sd is not None:
             sd = f"{trace.sd[index]:.6g} {data.y_unit}" if np.isfinite(trace.sd[index]) else "unavailable"
             text += f" · n = {trace.contributors[index]} · sample SD {sd}"

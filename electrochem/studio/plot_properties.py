@@ -2,25 +2,51 @@
 from dataclasses import dataclass
 from math import isfinite
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QMessageBox, QPushButton,
-                               QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QListWidget, QSplitter, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .palette_controls import PaletteCombo
 from .plot_controls import AXIS_FIELDS, AXIS_VISIBILITY, CURVE_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_fields, field_panel
-from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, Typography
+from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, StatisticsStyle, Typography
 
 
 def _size(dialog, width=660):
     room = dialog.screen().availableGeometry()
-    dialog.resize(min(width, room.width() - 34), min(540, room.height() - 60))
+    settings = QSettings("Cyclara", "plot-properties")
+    key = f"{dialog.windowTitle()}/size"
+    saved = settings.value(key)
+    dialog.resize(min(saved.width() if saved else width, room.width() - 34),
+                  min(saved.height() if saved else 390, room.height() - 60))
+    dialog.finished.connect(lambda: settings.setValue(key, dialog.size()))
 
 
-def _finish(dialog, layout, accept):
-    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+def _finish(dialog, layout, accept, preview=None):
+    roles = QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+    if preview is not None:
+        roles |= QDialogButtonBox.Apply
+    buttons = QDialogButtonBox(roles)
     buttons.accepted.connect(accept)
     buttons.rejected.connect(dialog.reject)
+    if preview is not None:
+        buttons.button(QDialogButtonBox.Apply).setToolTip("Apply changes and keep the editor open")
+        buttons.button(QDialogButtonBox.Apply).clicked.connect(preview)
     layout.addWidget(buttons)
+
+
+def _selector(layout, labels, *, multiple=False):
+    split = QSplitter(Qt.Horizontal)
+    listing = QListWidget()
+    listing.addItems(labels)
+    if multiple:
+        listing.setSelectionMode(QListWidget.ExtendedSelection)
+    split.addWidget(listing)
+    stack = QStackedWidget()
+    split.addWidget(stack)
+    split.setSizes([145, 520])
+    listing.currentRowChanged.connect(stack.setCurrentIndex)
+    layout.addWidget(split, 1)
+    return listing, stack
 
 
 def _text_fields(prefix, rows=TEXT_FIELDS):
@@ -38,13 +64,15 @@ def _pop_style(changes, prefix, original):
     })
 
 
-def edit_axes(parent, axes, effective, selected="x"):
+def edit_axes(parent, axes, effective, selected="x", *, preview=None):
     """A single dialog with independent, transactional edits to each axis."""
     dialog = QDialog(parent)
     dialog.setWindowTitle("Axis properties")
     layout = QVBoxLayout(dialog)
-    selector = QTabWidget()
-    layout.addWidget(selector, 1)
+    names = tuple(axes)
+    labels = {"x": "Bottom X", "y": "Left Y", "top": "Top X", "right": "Right Y"}
+    listing, selector = _selector(layout, [labels[side] for side in names], multiple=True)
+    listing.setToolTip("Ctrl-click to apply styling to multiple axes. Ranges and axis labels stay independent.")
     readers = {}
     axis_fields = {key: (key, label, kind) for key, label, kind in AXIS_FIELDS}
     for index, (side, current) in enumerate(axes.items()):
@@ -54,11 +82,12 @@ def edit_axes(parent, axes, effective, selected="x"):
         values |= _text_values("title_", current.text_style) | _text_values("tick_", current.tick_style)
         display = actual | _text_values("title_", actual.get("text_style", {})) | _text_values("tick_", actual.get("tick_style", {}))
         tabs = {
-            "Range and scale": (("automatic", "Automatic range", bool), axis_fields["low"], axis_fields["high"],
-                                axis_fields["logarithmic"], ("reversed", "Reverse direction", bool)),
+            "Scale": (("automatic", "Automatic range", bool), axis_fields["low"], axis_fields["high"],
+                      axis_fields["logarithmic"], ("reversed", "Reverse direction", bool),
+                      axis_fields["interval"], axis_fields["minor"], axis_fields["minor_interval"]),
             "Title": (axis_fields["label"], *_text_fields("title_")),
             "Line and ticks": (axis_fields["width"], ("line_color", "Axis line color", "color"),
-                               *(axis_fields[k] for k in ("interval", "minor", "minor_interval", "direction", "length")),
+                               *(axis_fields[k] for k in ("direction", "length")),
                                ("minor_length", "Minor tick length", int), ("minor_width", "Minor tick width", float)),
             "Tick labels": (*_text_fields("tick_"), axis_fields["precision"], ("scientific", "Scientific notation", bool),
                             ("tick_text", "Custom tick labels (value=label; …)", "scientific")),
@@ -68,22 +97,37 @@ def edit_axes(parent, axes, effective, selected="x"):
         widget, read = field_panel(dialog, fields, values, effective=display,
                                    tabs={name: [row[0] for row in group] for name, group in tabs.items()})
         readers[side] = read
-        selector.addTab(widget, {"x": "Bottom X", "y": "Left Y", "top": "Top X", "right": "Right Y"}[side])
-        if side == selected:
-            selector.setCurrentIndex(index)
+        selector.addWidget(widget)
+    listing.setCurrentRow(names.index(selected) if selected in names else 0)
     result = {}
-    def accept():
+    applied = {}
+
+    def submit(close):
         try:
+            deltas = {side: reader() for side, reader in readers.items()}
+            current = names[max(0, listing.currentRow())]
+            local = {"automatic", "low", "high", "label", "tick_text", "interval", "minor_interval",
+                     "logarithmic", "reversed"}
+            shared = {key: val for key, val in deltas[current].items() if key not in local}
+            for item in listing.selectedItems():
+                side = names[listing.row(item)]
+                if side != current:
+                    deltas[side] = shared | deltas[side]
             updates = {side: axis_delta(axes[side], effective.get(side, {}), delta)
-                       for side, read in readers.items() if (delta := read())}
+                       for side, delta in deltas.items() if delta or side in applied}
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check axis properties", str(exc))
             return
-        result.update(updates)
-        dialog.accept()
-    _finish(dialog, layout, accept)
+        if preview is not None and updates != applied and updates:
+            preview(updates)
+            applied.update(updates)
+        if close:
+            result.update(updates)
+            dialog.accept()
+
+    _finish(dialog, layout, lambda: submit(True), (lambda: submit(False)) if preview else None)
     _size(dialog)
-    return result if dialog.exec() else {}
+    return result if dialog.exec() and preview is None else {}
 
 
 def axis_delta(current, effective, delta):
@@ -111,24 +155,66 @@ def axis_delta(current, effective, delta):
     return AxisOptions.model_validate(current.model_dump() | delta | {"text_style": title, "tick_style": tick})
 
 
-def edit_appearance(parent, current, *, effective=None, publication=False):
-    effective = effective or {}
+def edit_appearance(parent, current, *, effective=None, publication=False, preview=None):
+    result = edit_plot_panels(parent, {0: ("Current plot", current, effective or {})}, 0,
+                              publication=publication, preview=(lambda _, app: preview(app)) if preview else None)
+    return result.get(0)
+
+
+def edit_plot_panels(parent, panels, selected, *, publication=False, preview=None, extras=None):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Plot appearance")
+    layout = QVBoxLayout(dialog)
+    names = tuple(panels)
+    listing, pages = _selector(layout, [panel[0] for panel in panels.values()])
+    readers, applied, result = {}, {}, {}
     core = {key: (key, label, kind) for key, label, kind in GENERAL_FIELDS}
-    plot = tuple(core[k] for k in ("font", "font_size", "background", "frame", "grid"))
+    general = tuple(core[k] for k in ("font", "font_size", "background", "frame", "grid"))
     if publication:
-        plot += (("publication_guides", "Show exclusion and reconstruction markers", bool),)
-    title = (core["title"], *_text_fields("title_"))
-    legend = (core["legend"], core["legend_title"], *_text_fields("legend_style_"))
-    values = current.model_dump() | _text_values("title_", current.title_style) | _text_values("legend_style_", current.legend_style)
-    def validate(changes):
-        title_style = _pop_style(changes, "title_", current.title_style)
-        legend_style = _pop_style(changes, "legend_style_", current.legend_style)
-        return PlotAppearance.model_validate(current.model_dump() | changes |
-                                             {"title_style": title_style, "legend_style": legend_style})
-    return edit_fields(parent, "Plot appearance", (*plot, *title, *legend), values, validate,
-                       effective=effective, changed_only=True, tabs={
-                           "Plot": [name for name, *_ in plot], "Title": [name for name, *_ in title],
-                           "Legend": [name for name, *_ in legend]})
+        general += (("publication_guides", "Show exclusion and reconstruction markers", bool),)
+    groups = {"General": general, "Legend": (core["legend"], core["legend_title"], *_text_fields("legend_style_")),
+              "Title": (core["title"], *_text_fields("title_"))}
+    for index, (_, current, effective) in panels.items():
+        widgets = {}
+        for tab, actions in (extras or {}).get(index, {}).items():
+            widgets[tab] = []
+            for label, handler in actions:
+                button = QPushButton(label)
+                button.clicked.connect(handler)
+                widgets[tab].append(button)
+        values = current.model_dump() | _text_values("title_", current.title_style) | _text_values("legend_style_", current.legend_style)
+        field_names = {name: [row[0] for row in rows] for name, rows in groups.items()}
+        widget, read = field_panel(dialog, tuple(row for rows in groups.values() for row in rows), values,
+                                   effective=effective, tabs=field_names | {name: [] for name in widgets}, extras=widgets)
+        pages.addWidget(widget)
+        readers[index] = read
+    listing.setCurrentRow(names.index(selected) if selected in names else 0)
+    def submit(close):
+        try:
+            updates = {}
+            for index, read in readers.items():
+                delta = read()
+                if not delta and index not in applied:
+                    continue
+                current = panels[index][1]
+                title = _pop_style(delta, "title_", current.title_style)
+                legend = _pop_style(delta, "legend_style_", current.legend_style)
+                updates[index] = PlotAppearance.model_validate(current.model_dump() | delta |
+                                                                {"title_style": title, "legend_style": legend})
+        except ValueError as exc:
+            QMessageBox.warning(dialog, "Check plot appearance", str(exc))
+            return
+        if preview:
+            for index, style in updates.items():
+                if applied.get(index) != style:
+                    preview(index, style)
+                    applied[index] = style
+        if close:
+            result.update(updates)
+            dialog.accept()
+    _finish(dialog, layout, lambda: submit(True), (lambda: submit(False)) if preview else None)
+    _size(dialog)
+    return result if dialog.exec() and preview is None else {}
 
 
 def interactive_text_options(style, appearance, default_size):
@@ -190,10 +276,18 @@ class DataObject:
     columns: bool = False
 
 
-def edit_data(parent, objects, selected=()):
+STATISTICS_FIELDS = (
+    ("individuals", "Show individual cells", bool), ("mean", "Show mean", bool),
+    ("sd", "Sample SD", {"none": "None", "bars": "Error bars", "band": "Shaded band"}),
+    ("color", "SD color (blank uses group color)", "color"), ("opacity", "Band opacity (0–1)", float),
+    ("boundaries", "Show band boundary lines", bool),
+)
+
+
+def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     """Stage edits per selection so changing the tree selection never writes the plot."""
     if not objects:
-        return {}
+        return ({}, statistics) if statistics is not None else {}
     dialog = QDialog(parent)
     dialog.setWindowTitle("Data properties")
     layout = QVBoxLayout(dialog)
@@ -228,14 +322,16 @@ def edit_data(parent, objects, selected=()):
     linked.setCheckable(True)
     linked.setChecked(True)
     form.addWidget(linked)
-    palette_row = QHBoxLayout()
+    palette_controls = QWidget()
+    palette_row = QHBoxLayout(palette_controls)
+    palette_row.setContentsMargins(0, 0, 0, 0)
     palette = PaletteCombo(parent, inherited=True)
     palette_row.addWidget(palette, 1)
     custom = QPushButton("Edit palette…")
     custom.clicked.connect(palette.customize)
     palette_row.addWidget(custom)
-    form.addLayout(palette_row)
     staged = {}
+    stat_style = statistics
     active = []
     fields_widget = None
     read = lambda: {}
@@ -250,10 +346,14 @@ def edit_data(parent, objects, selected=()):
             wanted |= {obj.key for obj in objects if (obj.key.split("/", 1)[0], obj.cycle) in pairs}
         return [obj for obj in objects if obj.key in wanted]
     def save_fields():
+        nonlocal stat_style
         from matplotlib.colors import to_hex
         from ..plotting import cycle_colors
 
         delta = read()
+        stat_edits = {key.removeprefix("stat_"): delta.pop(key) for key in list(delta) if key.startswith("stat_")}
+        if stat_edits and stat_style is not None:
+            stat_style = StatisticsStyle.model_validate(stat_style.model_dump() | stat_edits)
         value = palette.currentData()
         cycle_groups = list(dict.fromkeys((obj.key.split("/", 1)[0], obj.cycle) for obj in active))
         shades = {key: to_hex(color) for key, color in zip(cycle_groups, cycle_colors(len(cycle_groups), value))} if value else {}
@@ -278,6 +378,7 @@ def edit_data(parent, objects, selected=()):
             QMessageBox.warning(dialog, "Check data properties", str(exc))
             return
         if fields_widget is not None:
+            palette_controls.setParent(None)
             form.removeWidget(fields_widget)
             fields_widget.deleteLater()
         active = chosen()
@@ -291,9 +392,20 @@ def edit_data(parent, objects, selected=()):
         types = {"inherit": "Keep existing", "line": "Line", "symbol": "Symbol", "both": "Line + symbol"}
         if all(obj.columns for obj in active):
             types["column"] = "Column"
-        fields = (("draw", "Plot type", types), *(row for row in CURVE_FIELDS if len(active) == 1 or row[0] != "label"))
-        fields_widget, read = field_panel(dialog, fields, staged.get(active[0].key, active[0].style).model_dump(),
-                                           effective=baseline[0], mixed=mixed)
+        fields = {"draw": ("draw", "Plot type", types)} | {
+            row[0]: row for row in CURVE_FIELDS if len(active) == 1 or row[0] != "label"}
+        tabs = {"Line": ["draw", "width", "line", "opacity"],
+                "Symbol": ["symbol", "filled", "size", "every", "edge_color", "edge_width"],
+                "Color": ["color"], "Legend": [key for key in ("visible", "label", "legend_order") if key in fields]}
+        values = staged.get(active[0].key, active[0].style).model_dump()
+        if stat_style is not None:
+            stats = {f"stat_{key}": (f"stat_{key}", label, kind) for key, label, kind in STATISTICS_FIELDS}
+            fields.update(stats)
+            tabs["Statistics"] = list(stats)
+            values.update({f"stat_{key}": val for key, val in stat_style.model_dump().items()})
+        fields_widget, read = field_panel(dialog, fields.values(), values,
+                                           effective=baseline[0], mixed=mixed, tabs=tabs,
+                                           extras={"Color": (palette_controls,)})
         form.addWidget(fields_widget, 1)
     for key in selected:
         if key in leaves:
@@ -304,13 +416,26 @@ def edit_data(parent, objects, selected=()):
     tree.itemSelectionChanged.connect(refresh)
     linked.toggled.connect(refresh)
     refresh()
-    def accept():
+    last = ({}, statistics)
+    def submit(close):
+        nonlocal last
         try:
             save_fields()
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check data properties", str(exc))
             return
-        dialog.accept()
-    _finish(dialog, layout, accept)
+        state = (dict(staged), stat_style)
+        if preview and state != last:
+            preview(*state)
+            last = state
+        if close:
+            dialog.accept()
+        else:
+            refresh()
+
+    _finish(dialog, layout, lambda: submit(True), (lambda: submit(False)) if preview else None)
     _size(dialog, 780)
-    return staged if dialog.exec() else {}
+    ok = dialog.exec()
+    if statistics is not None:
+        return (staged, stat_style) if ok and preview is None else ({}, statistics)
+    return staged if ok and preview is None else {}

@@ -24,6 +24,7 @@ from .model import Answers, DifferentialSettings, Record
 from .plot_edit import PlotAppearance
 from .quantitative import RateStage, validate_stages
 from .waterfall import Waterfall
+from .rate_plot import RateOptions
 
 SUFFIX = ".cyclara"
 MANIFEST = "project.json"
@@ -120,7 +121,7 @@ class MemberSettings(Model):
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -130,6 +131,7 @@ class Study(Model):
     profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
     waterfall: Waterfall = Field(default_factory=Waterfall)
     replicate_statistics: bool = False
+    rate: RateOptions = Field(default_factory=RateOptions)
     extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
     extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None
 

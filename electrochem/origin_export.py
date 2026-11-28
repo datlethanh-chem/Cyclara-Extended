@@ -163,7 +163,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
     from shutil import copyfile
     from . import CREDIT
     from .composition import secondary_mapping
-    from .studio.plot_edit import curve_presentation, legend_groups
+    from .studio.plot_edit import curve_presentation, legend_groups, sd_bounds, visible_curve, visible_uncertainty
     from .studio.waterfall import tick_labels
 
     if not panels:
@@ -196,6 +196,8 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                  "annotations": [note.model_dump() for note in data.appearance.annotations if note.visible],
                  "stages": [stage.model_dump() | {"display": label} for stage, label in data.stages],
                  "waterfall": data.waterfall.model_dump() if data.waterfall else None,
+                 "rate": data.rate.model_dump() if data.rate else None,
+                 "statistics": data.appearance.statistics.model_dump(),
                  "waterfall_ticks": tick_labels(data), "make_graph": options.graphs,
                  "template": template, "background": data.appearance.background, "grid": data.appearance.grid}
 
@@ -234,13 +236,15 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
         for layer, panel in enumerate(entries):
             groups = {trace.key: label for label, group in legend_groups(panel) for trace in group}
             for trace in panel.series:
-                if not options.includes(trace, panel.appearance):
+                if (not options.includes(trace, panel.appearance)
+                        or options.scope == "visible" and not (visible_curve(panel, trace) or visible_uncertainty(panel, trace))):
                     continue
                 style, color, line, (_, marker), filled, _ = curve_presentation(panel, trace)
                 index = b if layer else a
                 artists = axes[index].get("curves", {}) if axes and index < len(axes) else {}
                 stroke = style.model_dump() | {"color": color, "line": line, "marker": marker, "filled": filled}
                 stroke.update(artists.get(trace.key, artists.get(trace.key.split("/", 1)[-1], {})))
+                stroke["visible"] = visible_curve(panel, trace)
                 label = groups.get(trace.key, trace.legend)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
@@ -255,7 +259,8 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                 for values, field, long_name, unit, designation in (
                     (trace.raw_differential, "raw", "Unshifted signed derivative",
                      panel.x_unit if panel.waterfall and panel.waterfall.vertical else panel.y_unit, "n"),
-                    (trace.sd, "error", "Sample standard deviation", panel.y_unit, "e"),
+                    (trace.sd, "error", "Sample standard deviation", panel.y_unit,
+                     "e" if panel.appearance.statistics.sd == "bars" else "n"),
                     (trace.contributors, "n", "Contributing cells", "", "n"),
                     (trace.reconstructed, "reconstructed", "Reconstructed point", "", "n"),
                     (trace.original_profile_capacity, "capacity", "Specific capacity", "mAh/g", "n"),
@@ -263,6 +268,17 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                 ):
                     if values is not None and len(values):
                         record[field] = column(values, long_name, unit, comment, designation)
+                if trace.rate_points:
+                    for attr, key, heading in (("cycle", "original_cycle", "Original cycle"),
+                                               ("aligned_x", "aligned_position", "Stage-aligned position"),
+                                               ("stage", "stage", "Protocol stage"),
+                                               ("stage_id", "stage_id", "Matching stage ID"),
+                                               ("label", "rate_label", "C-rate")):
+                        record[key] = column([getattr(point, attr) for point in trace.rate_points], heading, "", comment)
+                if trace.sd is not None and panel.appearance.statistics.sd == "band":
+                    lo, hi = sd_bounds(trace)
+                    record["band_low"] = column(lo, "Mean − sample SD", panel.y_unit, comment)
+                    record["band_high"] = column(hi, "Mean + sample SD", panel.y_unit, comment)
                 curves.append(record)
         if not curves:
             return
@@ -705,7 +721,7 @@ def custom_graph(graph):
         if marker and kind != "c":
             kind = "y" if line is not None else "s"
         plot = gl.add_plot(wks, colx=curve["x"], coly=curve["y"], type=kind,
-                           colyerr=curve.get("error", -1))
+                           colyerr=curve.get("error", -1) if graph.get("statistics", {}).get("sd", "bars") == "bars" else -1)
         if plot is None:
             log("Curve skipped by Origin:", curve["id"])
             continue
@@ -770,7 +786,7 @@ def custom_graph(graph):
     for index, stage in enumerate(graph["stages"]):
         name = f"cyclara_rate{index}"
         height = "to" if stage["position"] == "top" else "from"
-        number = (stage["start"] + stage["end"]) / 2
+        number = stage["start"] - .5 + (stage["end"] - stage["start"] + 1) * stage.get("label_fraction", .5)
         lt(primary, f'label -s -n {name} "{safe_text(stage["display"])}";',
            f"{name}.x={number};", f"{name}.y=layer.y.{height};")
         if stage["boundaries"]:

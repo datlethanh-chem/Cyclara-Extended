@@ -263,10 +263,8 @@ class NativePlotTools:
         if getattr(plot, "_trend_dual", False):
             names.append("right")
         axes = {name: getattr(current, name) for name in names}
-        updates = edit_axes(self.owner, axes, {name: pg_axis_values(plot, name, value)
-                                               for name, value in axes.items()}, direction)
-        if updates:
-            self.save(kind, **updates)
+        edit_axes(self.owner, axes, {name: pg_axis_values(plot, name, value) for name, value in axes.items()},
+                  direction, preview=lambda updates: self.save(kind, **updates))
 
     def copy(self, plot, traces):
         if traces:
@@ -285,11 +283,14 @@ class NativePlotTools:
                               trace.label or trace.branch or trace.kind, style, self._effective(trace, style),
                               trace.kind in {"capacity", "efficiency", "average_voltage", "hysteresis"})
                    for trace, style in zip(traces, options)]
-        if updates := edit_data(self.owner, objects, keys):
-            for target in dict.fromkeys(trace.kind for trace in traces if trace.key in updates):
-                appearance = self.appearance(target)
-                self.save(target, curves=appearance.curves | {t.key: updates[t.key] for t in traces
-                                                              if t.kind == target and t.key in updates})
+        original = {target: self.appearance(target).curves for target in dict.fromkeys(t.kind for t in traces)}
+        def apply(updates, _):
+            for target, curves in original.items():
+                changed = curves | {t.key: updates[t.key] for t in traces if t.kind == target and t.key in updates}
+                if self.appearance(target).curves != changed:
+                    self.save(target, curves=changed)
+
+        edit_data(self.owner, objects, keys, preview=apply)
 
     @staticmethod
     def _effective(trace, style):
@@ -390,8 +391,10 @@ class NativePlotTools:
         current = self.appearance(kind)
         from .plot_properties import edit_appearance, interactive_appearance
         plot = next((plot for plot in self.owner.plots if any(t.kind == kind for t in self.entries(plot))), None)
-        result = edit_appearance(self.owner, current, effective=interactive_appearance(plot, current) if plot else None)
-        if result is not None:
-            self.owner.rec.plot_appearance[self.appearance_key(kind)] = result
+        def apply(value):
+            self.owner.rec.plot_appearance[self.appearance_key(kind)] = value
             self.refresh()
             self.owner.plotAppearanceChanged.emit()
+
+        edit_appearance(self.owner, current, effective=interactive_appearance(plot, current) if plot else None,
+                        preview=apply)

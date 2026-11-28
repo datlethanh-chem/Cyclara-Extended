@@ -174,29 +174,47 @@ class FigureEditor(QObject):
             effective["right"] = self.axis_values(1, "y")
             if index == 1 and side == "y":
                 side = "right"
-        updates = edit_axes(self.studio, axes, effective, side)
-        if right := updates.pop("right", None):
-            self.apply(1, page.panels[1].appearance.model_copy(update={"y": right}))
-        if updates:
-            self.apply(panel, data.appearance.model_copy(update=updates))
+        def apply(updates):
+            left = {name: value for name, value in updates.items() if name != "right"}
+            if left:
+                self.change(panel, **left)
+            if "right" in updates:
+                self.change(1, y=updates["right"])
+
+        edit_axes(self.studio, axes, effective, side, preview=apply)
 
     def general(self, index):
-        from .plot_properties import edit_appearance
+        from .plot_properties import edit_plot_panels
 
-        if (chosen := self.panel(index)) is not None:
-            index, data = chosen
-            actual = self.axis_values(index, "x").get("text_style", {})
+        page = self.studio.editable_page()
+        if page is None or not page.panels:
+            self.panel(index)
+            return
+        panels, extras = {}, {}
+        for i, data in enumerate(page.panels):
+            actual = self.axis_values(i, "x").get("text_style", {})
             effective = {"font": data.appearance.font or actual.get("family", ""),
                          "font_size": data.appearance.font_size or actual.get("size"),
                          "background": data.appearance.background or "#ffffff"}
             for prefix, source in (("title_", "title"), ("legend_style_", "legend_title")):
-                style = next((item for k, _, _, texts, _ in self.targets if k == index
+                style = next((item for k, _, _, texts, _ in self.targets if k == i
                               for kind, _, _, item in texts if kind == source), actual)
                 effective.update({prefix + key: val for key, val in style.items() if key in Typography.model_fields})
                 if style.get("text"):
                     effective[source] = style["text"]
-            if changed := edit_appearance(self.studio, data.appearance, publication=True, effective=effective):
-                self.apply(index, changed)
+            panels[i] = (f"{i + 1}. {data.y_quantity}", data.appearance, effective)
+            extras[i] = {
+                "Annotations": [("Add annotation…", lambda _, panel=i: self.annotate(panel)),
+                                ("Edit annotations…", lambda _, panel=i: self.manage_annotations(panel))],
+                "Layout": [("Size and margins…", self.dimensions)],
+            }
+
+        def apply(panel, appearance):
+            keys = ("font", "font_size", "background", "frame", "grid", "title", "title_style",
+                    "legend", "legend_title", "legend_style", "publication_guides")
+            self.change(panel, **{name: getattr(appearance, name) for name in keys})
+
+        edit_plot_panels(self.studio, panels, index or 0, publication=True, preview=apply, extras=extras)
 
     def cycles(self, index):
         if self.presets is not None:
@@ -336,10 +354,16 @@ class FigureEditor(QObject):
         objects = [DataObject(trace.key, trace.label, trace.cycle, trace.branch, trace.legend,
                               curves.get(trace.key, CurveOptions()),
                               curve_effective(data, trace) | self.curve_values(index, trace.key),
-                              data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention"})
+                              data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention", "rate"})
                    for trace in data.series]
-        if updates := edit_data(self.studio, objects, (key,) if key else ()):
-            self.apply(index, data.appearance.model_copy(update={"curves": curves | updates}))
+        def apply(updates, statistics):
+            fields = {"curves": curves | updates}
+            if statistics is not None:
+                fields["statistics"] = statistics
+            self.change(index, **fields)
+
+        edit_data(self.studio, objects, (key,) if key else (), preview=apply,
+                  statistics=data.appearance.statistics if data.statistics_available else None)
 
     def curve_values(self, index, key):
         curves = self.axis_values(index, "curves")

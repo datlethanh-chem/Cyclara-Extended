@@ -101,12 +101,22 @@ class Annotation(Options):
         return self
 
 
+class StatisticsStyle(Options):
+    individuals: bool = True
+    mean: bool = True
+    sd: Literal["none", "bars", "band"] = "bars"
+    color: Color | Literal[""] = ""
+    opacity: float = Field(default=.22, ge=0, le=1, allow_inf_nan=False)
+    boundaries: bool = False
+
+
 class PlotAppearance(Options):
     x: AxisOptions = Field(default_factory=AxisOptions)
     y: AxisOptions = Field(default_factory=AxisOptions)
     top: AxisOptions = Field(default_factory=AxisOptions)
     right: AxisOptions = Field(default_factory=AxisOptions)
     trend_visibility: dict[str, bool] = Field(default_factory=dict)
+    statistics: StatisticsStyle = Field(default_factory=StatisticsStyle)
     curves: dict[str, CurveOptions] = Field(default_factory=dict)
     show_excluded: bool = False
     publication_guides: bool = False
@@ -133,7 +143,7 @@ def curve_presentation(data, trace):
     profile = data.plot in {"profiles", "differential", "waterfall", "voltage_time", "current_time"}
     marker = options.symbol
     if marker == "default":
-        marker = ("none" if profile else "circle" if data.plot == "capacity" or trace.branch == "charge" else "square")
+        marker = ("none" if profile else "circle" if data.plot in {"capacity", "rate"} or trace.branch == "charge" else "square")
     line = options.line
     if line == "default":
         line = trace.style if profile or trace.sd is not None else "none"
@@ -152,6 +162,28 @@ def drawing(options, line, marker):
     elif options.draw in {"symbol", "both"} and marker == "none":
         marker = "circle"
     return line, marker
+
+
+def visible_curve(data, trace):
+    style = data.appearance.curves.get(trace.key)
+    settings = data.appearance.statistics
+    has_statistics = data.statistics_available
+    return ((style is None or style.visible) and (not has_statistics or
+             (settings.mean if trace.sd is not None else settings.individuals)))
+
+
+def visible_uncertainty(data, trace):
+    style = data.appearance.curves.get(trace.key)
+    return trace.sd is not None and data.appearance.statistics.sd != "none" and (style is None or style.visible)
+
+
+def sd_bounds(trace):
+    """The band uses finite sample SD only. NaNs break unsupported intervals."""
+    import numpy as np
+
+    values = trace.plotted_y
+    return np.where(np.isfinite(trace.sd), values - trace.sd, np.nan), np.where(
+        np.isfinite(trace.sd), values + trace.sd, np.nan)
 
 
 def curve_effective(data, trace):
@@ -184,7 +216,7 @@ def legend_groups(data):
             key, label = trace.key, opts.label
         elif data.plot in {"profiles", "differential"}:
             key, label = (trace.dataset_id, trace.cycle), f"{trace.label} · cycle {trace.cycle}"
-        elif data.plot == "capacity" and trace.sd is None:
+        elif data.plot in {"capacity", "rate"} and trace.sd is None:
             key, label = (trace.dataset_id,), trace.label
         else:
             key, label = trace.key, trace.legend
@@ -194,4 +226,4 @@ def legend_groups(data):
 
 
 def branch_legend(data):
-    return data.plot == "capacity" and any(t.branch in {"charge", "discharge"} for t in data.series)
+    return data.plot in {"capacity", "rate"} and any(t.branch in {"charge", "discharge"} for t in data.series)

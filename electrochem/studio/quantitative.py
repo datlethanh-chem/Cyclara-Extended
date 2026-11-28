@@ -21,6 +21,8 @@ class RateStage(BaseModel):
     boundaries: bool = True
     position: Literal["top", "bottom"] = "top"
     color: str = Field(default="", pattern=r"^(#[0-9a-fA-F]{6})?$")
+    match_id: str = Field(default="", max_length=64, pattern=r"^[A-Za-z0-9_.-]*$")
+    label_fraction: float = Field(default=.5, ge=0, le=1, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def valid_range(self):
@@ -32,6 +34,9 @@ class RateStage(BaseModel):
 def validate_stages(stages):
     if any(a.end >= b.start for a, b in zip(stages, stages[1:])):
         raise ValueError("Rate stages must be in cycle order with no overlapping cycles.")
+    ids = [stage.match_id.casefold() for stage in stages if stage.match_id]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Each explicit stage ID must be unique within a cell.")
     return stages
 
 
@@ -80,29 +85,34 @@ def replicate_points(series, groups, warnings):
             for key, cycles in observations.items()}
 
 
-def stage_rows(run, settings, label, dataset_id, group, stages, branches, unit):
-    rows = {row.cycle: row for row in run.an.cycles}
+def stage_rows(run, settings, label, dataset_id, group, stages, branches, unit, *, cycles=None):
+    rows = {row.cycle: row for row in run.an.cycles if cycles is None or row.cycle in cycles}
     for index, stage in enumerate(stages, 1):
         for branch in branches:
             def capacity(row):
                 return cycle_capacity(row, branch, settings) if row is not None and row.complete else None
 
-            values = [capacity(row) for cycle, row in rows.items() if stage.start <= cycle <= stage.end]
+            observed = {cycle: capacity(row) for cycle, row in rows.items() if stage.start <= cycle <= stage.end}
+            values = list(observed.values())
             mean, _, n = summarize(values)
             final = capacity(rows.get(stage.end))
             yield {"dataset": label, "dataset_id": dataset_id, "source_sha256": run.tab.source_sha256,
                    "group": group, "stage": index, "start_cycle": stage.start, "end_cycle": stage.end,
-                   "rate": stage.label, "branch": branch, "unit": unit,
+                   "rate": stage.label, "stage_id": stage.match_id, "branch": branch, "unit": unit,
+                   "contributing_cycles": " ".join(str(cycle) for cycle, value in sorted(observed.items())
+                                                   if value is not None and np.isfinite(value)),
                    "mean_capacity": mean, "final_cycle_capacity": final, "n_cycles": n,
                    "n_cells": None, "mean_capacity_sd": None, "final_cycle_capacity_sd": None,
                    "n_final_cells": None}
 
 
-def stage_group_rows(rows):
+def stage_group_rows(rows, *, aligned=False):
     groups = defaultdict(dict)
     for row in rows:
-        if row["group"]:
-            key = tuple(row[k] for k in ("group", "start_cycle", "end_cycle", "rate", "branch", "unit"))
+        if row["group"] and (not aligned or row.get("aligned_stage") is not None):
+            fields = ("group", "aligned_stage", "branch", "unit") if aligned else (
+                "group", "start_cycle", "end_cycle", "rate", "branch", "unit")
+            key = tuple(row[k] for k in fields)
             groups[key].setdefault(row["source_sha256"], row)
     for group in groups.values():
         sample = next(iter(group.values()))
@@ -112,7 +122,8 @@ def stage_group_rows(rows):
         yield dict(sample, dataset="Group", dataset_id="", source_sha256="",
                    stage=sample["stage"] if len(stage_numbers) == 1 else None, mean_capacity=mean,
                    final_cycle_capacity=final, n_cycles=None, n_cells=n, mean_capacity_sd=sd,
-                   final_cycle_capacity_sd=final_sd, n_final_cells=final_n)
+                   final_cycle_capacity_sd=final_sd, n_final_cells=final_n,
+                   **({"start_cycle": None, "end_cycle": None, "contributing_cycles": ""} if aligned else {}))
 
 
 def crossings(x, y, target):
