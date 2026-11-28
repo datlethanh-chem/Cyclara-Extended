@@ -205,6 +205,23 @@ class CleaningView(QWidget):
         split = QSplitter(Qt.Vertical)
         self.graph = pg.PlotWidget(axisItems=theme.plain_axes())
         self.graph.setMinimumHeight(100)
+        from .plot_interaction import PlotInteraction
+        self.interaction = PlotInteraction(self, default="select")
+        self.interaction.register(self.graph)
+        self.interaction.changed.connect(self._mode_changed)
+        tools = QHBoxLayout()
+        for icon, label, mode in (("cursor", "Inspect measurements", "inspect"), ("select", "Select points", "select"),
+                                  ("pan", "Pan", "pan"), ("zoom", "Rectangle zoom", "zoom"),
+                                  ("crosshair", "Crosshair guides", "guides")):
+            tools.addWidget(self.interaction.button(icon, label, mode))
+        from .plot_controls import plot_button
+        tools.addWidget(plot_button("fit", "Fit measurements", self.graph.enableAutoRange))
+        clear = QPushButton("Clear selection")
+        clear.clicked.connect(lambda: self.select_rows(set()))
+        tools.addWidget(clear)
+        tools.addStretch(1)
+        layout.addLayout(tools)
+        self.graph.scene().sigMouseMoved.connect(self._inspect)
         self.graph.scene().sigMouseClicked.connect(self._click)
         split.addWidget(self.graph)
         self.table = QTableView()
@@ -393,9 +410,20 @@ class CleaningView(QWidget):
                                          symbolPen="#FF9800", symbolBrush=None)
         self.graph.addItem(self.highlight, ignoreBounds=True)
 
+    def _mode_changed(self):
+        if self.interaction.mode != "select" and self.rectangle is not None:
+            self.graph.removeItem(self.rectangle)
+            self.rectangle = None
+
+    def _inspect(self, scene):
+        box = self.graph.getViewBox()
+        if self.interaction.mode == "inspect" and box.sceneBoundingRect().contains(scene):
+            point = box.mapSceneToView(scene)
+            self.graph.setToolTip(f"X {point.x():.6g} · Y {point.y():.6g}")
+
     def _click(self, event):
         view = self.graph.getViewBox()
-        if (not self.model.arrays or event.button() != Qt.LeftButton or self.rectangle is not None
+        if (self.interaction.mode != "select" or not self.model.arrays or event.button() != Qt.LeftButton or self.rectangle is not None
                 or not view.sceneBoundingRect().contains(event.scenePos())):
             return
         rows = self.rendered_rows
@@ -411,6 +439,7 @@ class CleaningView(QWidget):
                 self.select_rows({int(rows[index])}, bool(event.modifiers() & Qt.ControlModifier))
 
     def _rectangle(self):
+        self.interaction.set_mode("select")
         if not self.model.arrays:
             return
         if self.rectangle is None:

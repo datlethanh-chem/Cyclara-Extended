@@ -26,7 +26,7 @@ from . import theme
 from .model import Record, reason_for
 from .motion import Motion, animate
 from .native_plot_tools import NativePlotTools
-from .plot_controls import plot_mouse_mode
+from .plot_controls import ReadableCombo
 from .plot_cache import differential_curves
 
 pg.setConfigOptions(antialias=True, useOpenGL=False)
@@ -177,12 +177,15 @@ class View(QWidget):
         self.plots: list[pg.PlotWidget] = []
         self.plot_sources = {}
         self.plot_tools = NativePlotTools(self)
+        from .plot_interaction import PlotInteraction
+        self.interaction = PlotInteraction(self)
+        self.interaction.changed.connect(lambda: self.readout.setVisible(self.interaction.mode == "inspect"))
         self._points: list = []            # (plot, x, y, label) for the readout
         self._drawn: list = []             # (item, x, y) for the first-reveal animation
 
     def new_plot(self, xlabel=None, ylabel=None, cycles_x=False, source=None) -> pg.PlotWidget:
         w = pg.PlotWidget(axisItems=theme.plain_axes(integer_bottom=cycles_x))
-        plot_mouse_mode(w)
+        self.interaction.register(w)
         w.setFocusPolicy(Qt.ClickFocus)       # not a Tab stop: Tab goes from the questions to the cycle list
         w.setMinimumHeight(120)
         theme.style_plot(w, xlabel=xlabel, ylabel=ylabel)
@@ -280,6 +283,8 @@ class View(QWidget):
 
     # nearest measured point under the cursor, in screen distance
     def _hover(self, w, pos):
+        if self.interaction.mode != "inspect":
+            return
         pi = w.getPlotItem()
         vb = pi.getViewBox()
         if not vb.sceneBoundingRect().contains(pos):
@@ -416,6 +421,11 @@ class CapacityView(View):
         super().__init__(parent)
         self.compact = compact
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
+        if not compact:
+            from .trend_plot import TrendPlot
+            self.flexible = TrendPlot(self, lay, "capacity", "efficiency", ('Show capacity', 'Charge', 'Discharge', 'Show coulombic efficiency'))
+            self.top = self.flexible.plot
+            return
         self.top = self.new_plot(cycles_x=True)
         self.bottom = self.new_plot(cycles_x=True)
         self.bottom.setXLink(self.top)
@@ -437,6 +447,9 @@ class CapacityView(View):
                 self.focusRequested.emit(c)
 
     def redraw(self):
+        if not self.compact:
+            self.flexible.redraw()
+            return
         for w in (self.top, self.bottom):
             w.getPlotItem().clear()
         self._points = []
@@ -590,6 +603,11 @@ class VoltageView(View):
         super().__init__(parent)
         self.compact = compact
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
+        if not compact:
+            from .trend_plot import TrendPlot
+            self.flexible = TrendPlot(self, lay, "average_voltage", "hysteresis", ('Show average potential', 'Charge', 'Discharge', 'Show voltage hysteresis'))
+            self.top = self.flexible.plot
+            return
         self.top = self.new_plot(cycles_x=True)
         self.bottom = self.new_plot(cycles_x=True)
         self.bottom.setXLink(self.top)
@@ -597,6 +615,9 @@ class VoltageView(View):
         lay.addWidget(self.bottom, 1 if compact else 2)
 
     def redraw(self):
+        if not self.compact:
+            self.flexible.redraw()
+            return
         for w in (self.top, self.bottom):
             w.getPlotItem().clear()
         self._points = []
@@ -938,7 +959,7 @@ class EvolutionView(View):
         super().__init__(parent)
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
-        self.mode = QComboBox(); self.mode.addItem("Colour map", "map"); self.mode.addItem("Waterfall", "waterfall")
+        self.mode = ReadableCombo(); self.mode.addItem("Colour map", "map"); self.mode.addItem("Waterfall", "waterfall")
         self.direction = QComboBox(); self.direction.addItem("Charge", "charge"); self.direction.addItem("Discharge", "discharge")
         for label, combo in (("Show", self.mode), ("Branch", self.direction)):
             lab = QLabel(label); lab.setBuddy(combo)
@@ -1237,6 +1258,8 @@ class EvolutionView(View):
                 f"(grid node, {g.bin_mV:g} mV bins{flag})")
 
     def _hover(self, w, pos):
+        if self.interaction.mode != "inspect":
+            return
         if self.mode.currentData() != "map" or self.grid is None:
             return super()._hover(w, pos)
         vb = w.getPlotItem().getViewBox()

@@ -1,6 +1,6 @@
 """Independent desktop windows backed by the same comparison renderer and runs."""
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QGuiApplication, QUndoStack
+from PySide6.QtGui import QAction, QGuiApplication, QShortcut, QUndoStack
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QToolBar
 
 from . import theme
@@ -28,6 +28,7 @@ class PlotWindow(QMainWindow):
             self.move(screens[0].availableGeometry().center() - self.rect().center())
         self.view = ComparisonView(studio.open_records, QUndoStack(self), lambda: studio.rec, detached=True)
         self.setCentralWidget(self.view)
+        QShortcut("Escape", self, activated=self.view.interaction.clear)
         self.view.status.connect(lambda message: self.statusBar().showMessage(message, 7000))
         self.view.publicationRequested.connect(self._export)
         self.view.focusRequested.connect(self._toggle_focus)

@@ -26,8 +26,8 @@ from .strip import compress
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
                         branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing)
 from .plot_clipboard import xy_columns
-from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, apply_axis_fonts, clicked_axis, edit_curves,
-                            edit_fields, edit_interactive_axis, plot_button, plot_mouse_mode)
+from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
+                            edit_fields, plot_button)
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
 
@@ -130,7 +130,7 @@ class ComparisonView(QWidget):
             ("Profile horizontal axes…", self._edit_profile_axes),
             ("Y axis…", lambda: self._edit_axis("y")),
             ("Reset axis limits to automatic", self._reset_limits),
-            ("Curve properties…", self._choose_curve),
+            ("Data properties…", self._choose_curve),
             ("Show all curves", lambda: self._legend_all(True)),
             ("Hide all curves", lambda: self._legend_all(False)),
             ("Plot appearance…", self._edit_general),
@@ -145,6 +145,7 @@ class ComparisonView(QWidget):
             entry = menu.addAction(title, action)
             if detached and title.startswith(("Exclude selected", "Restore", "Composition parameters", "dQ/dV processing")):
                 entry.setEnabled(False)
+        self._reference_menu(menu)
         self.show_excluded = menu.addAction("Show excluded points")
         self.show_excluded.setCheckable(True)
         self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
@@ -174,18 +175,23 @@ class ComparisonView(QWidget):
         self.tools_panel.setLayout(shortcut)
         self.analysis_panel = Panel(self.tools_panel, "Analysis and plot properties")
         layout.addWidget(self.analysis_panel)
+        from .plot_interaction import PlotInteraction
+        self.interaction = PlotInteraction(self)
         self.plot_toolbar = QHBoxLayout()
         for key, label, handler in (
-            ("fit", "Fit plot", self.fit), ("pan", "Pan", self._pan), ("zoom", "Zoom box", self._zoom_box),
-            ("select", "Selection rectangle", self._rectangle_selection),
-            ("cursor", "Toggle cursor readout", lambda: self.cursor.setVisible(self.cursor.isHidden())),
+            ("fit", "Fit plot", self.fit), ("pan", "Pan", None), ("zoom", "Rectangle zoom", None),
+            ("select", "Select points", None), ("cursor", "Inspect data", None), ("crosshair", "Crosshair guides", None),
             ("copy", "Copy visible curves as XY columns", self._copy_visible),
             ("detach", "Open in Separate Window", self.detachRequested),
             ("focus", "Focus Plot", self.focusRequested),
         ):
             if detached and key == "detach":
                 continue
-            self.plot_toolbar.addWidget(plot_button(key, label, handler))
+            if handler is None:
+                mode = {"cursor": "inspect", "crosshair": "guides"}.get(key, key)
+                self.plot_toolbar.addWidget(self.interaction.button(key, label, mode))
+            else:
+                self.plot_toolbar.addWidget(plot_button(key, label, handler))
         self.plot_toolbar.addStretch()
         layout.addLayout(self.plot_toolbar)
 
@@ -197,11 +203,12 @@ class ComparisonView(QWidget):
         layout.addWidget(self.note)
         self.plot = pg.PlotWidget(axisItems=theme.plain_axes() | {"top": CompositionTopAxis()})
         self.plot.setAccessibleName("Comparison overlay")
-        plot_mouse_mode(self.plot)
+        self.interaction.register(self.plot)
+        self.interaction.changed.connect(self._interaction_changed)
         self.legend = self.plot.addLegend(colCount=2)
         self.legend.setToolTip("Click to toggle, double-click to isolate or show all, right-click for properties")
         layout.addWidget(self.plot, 1)
-        self.cursor = QLabel("Click a point to select it. Use Plot tools to exclude or restore it.")
+        self.cursor = QLabel("Move over the plot to inspect data.")
         self.cursor.setTextFormat(Qt.PlainText)
         self.cursor.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.cursor)
@@ -234,7 +241,7 @@ class ComparisonView(QWidget):
         self.analysis_panel.setVisible(not focused)
 
     def _combo(self, values):
-        box = QComboBox()
+        box = ReadableCombo()
         for value, label in values.items():
             box.addItem(label, value)
         box.currentIndexChanged.connect(self._options_changed)
@@ -380,6 +387,8 @@ class ComparisonView(QWidget):
     def redraw(self):
         self._update_table()
         previous = getattr(self, "_drawn", None)
+        before_limits = self.plot.viewRange()
+        auto_ranges = tuple(self.plot.getViewBox().autoRangeEnabled())
         data = self.data()
         if previous is data:
             return
@@ -396,7 +405,8 @@ class ComparisonView(QWidget):
             self.group_means.setChecked(self.settings.replicate_statistics)
         theme.style_plot(self.plot, xlabel=appearance.x.label or data.xlabel, ylabel=appearance.y.label or data.ylabel)
         self.plot.setLogMode(x=appearance.x.logarithmic, y=appearance.y.logarithmic)
-        self.plot.setTitle(qt_text(appearance.title))
+        from .plot_properties import draw_legend_title, draw_plot_title
+        draw_plot_title(self.plot, appearance)
         if appearance.background:
             self.plot.setBackground(appearance.background)
         if appearance.grid is not None:
@@ -406,6 +416,7 @@ class ComparisonView(QWidget):
         self.legend.setPen(pg.mkPen(theme.tokens().line))
         self.legend.setLabelTextColor(theme.tokens().ink)
         self.legend.setLabelTextSize(f"{appearance.legend_font_size or appearance.font_size or 9}pt")
+        draw_legend_title(self.legend, appearance)
         right = appearance.legend.endswith("right")
         lower = appearance.legend.startswith("lower")
         corner = (int(right), int(lower))
@@ -424,6 +435,11 @@ class ComparisonView(QWidget):
             item = self.plot.plot(trace.x, yy, pen=pen, connect="finite",
                                   symbol=symbols, symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=shade if filled else None,
                                   symbolSize=options.size)
+            if options.draw == "column" and options.visible:
+                good = np.isfinite(trace.x) & np.isfinite(yy)
+                offset = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
+                self.plot.addItem(pg.BarGraphItem(x=trace.x[good] + offset, height=yy[good], width=.36,
+                                                  brush=shade, pen=pg.mkPen(edge, width=options.edge_width)))
             self._items[trace.key] = item
             item.setVisible(options.visible)
             if marker is None and trace.x.size > 5000 and np.isfinite(trace.x).all() and np.isfinite(yy).all():
@@ -461,7 +477,11 @@ class ComparisonView(QWidget):
         self._draw_annotations(appearance)
         self._draw_analysis(data)
         if (previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel
-                or previous.ylabel != data.ylabel or previous.appearance != appearance):
+                or previous.ylabel != data.ylabel or any(
+                    getattr(previous.appearance, side).low != getattr(appearance, side).low
+                    or getattr(previous.appearance, side).high != getattr(appearance, side).high
+                    or getattr(previous.appearance, side).logarithmic != getattr(appearance, side).logarithmic
+                    for side in ("x", "y"))):
             self.fit()
         self._position_stage_labels()
         ranges = self.plot.getViewBox().viewRange()
@@ -483,7 +503,14 @@ class ComparisonView(QWidget):
             opposite.setStyle(tickLength=axis_settings.length * (-1 if axis_settings.direction == "in" else 1))
             self.plot.getPlotItem().showAxis(("top", "right")[index], appearance.frame == "full")
             axis.picture = None
-            apply_axis_fonts(self.plot, name, axis_settings, appearance)
+            apply_pg_axis(self.plot, "x" if index == 0 else "y", axis_settings, appearance)
+        if data.secondary:
+            apply_pg_axis(self.plot, "top", appearance.top, appearance)
+        if previous and previous.plot == data.plot:
+            for i, name in enumerate(("x", "y")):
+                old, new = getattr(previous.appearance, name), getattr(appearance, name)
+                if not auto_ranges[i] and (old.low, old.high, old.logarithmic) == (new.low, new.high, new.logarithmic):
+                    (self.plot.setXRange if i == 0 else self.plot.setYRange)(*before_limits[i], padding=0)
         if data.waterfall is not None:
             from .waterfall import tick_labels
             self.plot.getAxis("bottom" if data.waterfall.vertical else "left").setTicks(
@@ -701,11 +728,11 @@ class ComparisonView(QWidget):
             self.settings.profile_axes = axes
             self._options_changed()
 
-    def _pan(self):
-        plot_mouse_mode(self.plot, "pan")
-
-    def _zoom_box(self):
-        plot_mouse_mode(self.plot, "zoom")
+    def _interaction_changed(self):
+        if self.rectangle is not None and self.interaction.mode != "select":
+            self.plot.removeItem(self.rectangle)
+            self.rectangle = None
+        self.cursor.setVisible(self.interaction.mode in {"inspect", "select"})
 
     def fit(self):
         self.plot.enableAutoRange()
@@ -758,12 +785,16 @@ class ComparisonView(QWidget):
         self.refresh(True)
 
     def _edit_axis(self, axis):
-        if axis == "x" and self.data().profile_axes.mode != "capacity":
-            return self._edit_profile_axes()
-        options = getattr(self.data().appearance, axis)
-        value = edit_interactive_axis(self, self.plot, axis, options)
-        if value is not None:
-            self._change_appearance(**{axis: value})
+        from .plot_controls import pg_axis_values
+        from .plot_properties import edit_axes
+
+        data = self.data()
+        names = ["x", "y"] + (["top"] if data.secondary else [])
+        axes = {name: getattr(data.appearance, name) for name in names}
+        updates = edit_axes(self, axes, {name: pg_axis_values(self.plot, name, value)
+                                         for name, value in axes.items()}, axis)
+        if updates:
+            self._change_appearance(**updates)
 
     def _reset_limits(self):
         app = self.data().appearance
@@ -771,10 +802,9 @@ class ComparisonView(QWidget):
                                 y=app.y.model_copy(update={"low": None, "high": None}))
 
     def _edit_general(self):
-        app = self.data().appearance
-        value = edit_fields(self, "Plot appearance", GENERAL_FIELDS, app.model_dump(),
-                            lambda fields: PlotAppearance.model_validate(app.model_dump() | fields), changed_only=True)
-        if value is not None:
+        from .plot_properties import edit_appearance, interactive_appearance
+        current = self.data().appearance
+        if value := edit_appearance(self, current, effective=interactive_appearance(self.plot, current)):
             self.settings.appearance[self.settings.appearance_key] = value
             self.appearanceEdited.emit()
             self.refresh(True)
@@ -782,8 +812,8 @@ class ComparisonView(QWidget):
     def _add_legend_entry(self, item, label, traces, font=""):
         self.legend.addItem(item, qt_text(label))
         sample, caption = self.legend.items[-1]
-        if font:
-            caption.setText(qt_text(label), family=font)
+        from .plot_properties import apply_legend_text
+        apply_legend_text(self.legend, caption, label, self.data().appearance)
         visible = any(self._curve_options(t.key).visible for t in traces)
         for entry in (sample, caption):
             entry.setOpacity(1.0 if visible else 0.35)
@@ -828,34 +858,19 @@ class ComparisonView(QWidget):
         self._set_visibility({k: restore or k in selected for k in keys})
 
     def _choose_curve(self):
-        traces = self.data().series
-        if not traces:
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Style one or more curves")
-        layout = QVBoxLayout(dialog)
-        rows = QListWidget()
-        rows.setSelectionMode(QListWidget.ExtendedSelection)
-        for trace in traces:
-            rows.addItem(QListWidgetItem(trace.legend))
-        layout.addWidget(rows)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec():
-            chosen = [traces[rows.row(item)] for item in rows.selectedItems()]
-            if chosen:
-                self._edit_curve(*chosen)
+        self._edit_curve()
 
     def _edit_curve(self, *traces):
-        curves = dict(self.data().appearance.curves)
-        updated = edit_curves(self, traces[0].legend if len(traces) == 1 else "Selected curves",
-                              [self._curve_options(trace.key) for trace in traces],
-                              [curve_effective(self.data(), trace) for trace in traces])
-        if updated is not None:
-            curves.update({trace.key: style for trace, style in zip(traces, updated)})
-            self._change_appearance(curves=curves)
+        from .plot_properties import DataObject, edit_data
+
+        data = self.data()
+        objects = [DataObject(trace.key, trace.label, trace.cycle, trace.branch, trace.legend,
+                              self._curve_options(trace.key), curve_effective(data, trace),
+                              data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention"})
+                   for trace in data.series]
+        updates = edit_data(self, objects, tuple(trace.key for trace in traces))
+        if updates:
+            self._change_appearance(curves=data.appearance.curves | updates)
 
     def _copy_xy(self, traces):
         data = self.data()
@@ -876,7 +891,7 @@ class ComparisonView(QWidget):
         cycle = tuple(t for t in self.data().series if t.dataset_id == first.dataset_id
                       and t.cycle == first.cycle) if first.cycle is not None else ()
         menu = QMenu(self)
-        menu.addAction("Curve properties…", lambda: self._edit_curve(*traces))
+        menu.addAction("Data properties…", lambda: self._edit_curve(*traces))
         if len(cycle) > 1 and cycle != traces:
             menu.addAction("Style both branches…", lambda: self._edit_curve(*cycle))
         menu.addAction("Copy curve as XY columns", lambda: self._copy_xy(traces))
@@ -926,24 +941,13 @@ class ComparisonView(QWidget):
         return values
 
     def _draw_annotations(self, app):
-        for note in app.annotations:
-            if not note.visible:
-                continue
-            x = self._transform(note.x, app.x)
-            y = self._transform(note.y, app.y)
-            if note.kind == "vertical" and np.isfinite(x):
-                item = pg.InfiniteLine(x, angle=90, pen=pg.mkPen("gray", style=Qt.DashLine))
-            elif note.kind == "horizontal" and np.isfinite(y):
-                item = pg.InfiniteLine(y, angle=0, pen=pg.mkPen("gray", style=Qt.DashLine))
-            elif note.kind == "x-range" and np.isfinite(x):
-                end = self._transform(note.end, app.x)
-                item = pg.LinearRegionItem((x, end), movable=False, brush=(128, 128, 128, 45))
-            elif note.kind == "text" and np.isfinite(x) and np.isfinite(y):
-                item = pg.TextItem(html=qt_text(note.text), color=note.style.color or theme.tokens().ink)
-                item.setPos(x, y)
-            else:
-                continue
-            self.plot.addItem(item, ignoreBounds=True)
+        from .reference_lines import draw_pg_annotations
+        draw_pg_annotations(self.plot, app, lambda notes: self._change_appearance(annotations=notes))
+
+    def _reference_menu(self, menu):
+        from .reference_lines import reference_menu
+        reference_menu(menu, self, lambda: self.plot, lambda: self.data().appearance,
+                       lambda notes: self._change_appearance(annotations=notes))
 
     def _visible_xy(self, data, trace, *, include_means=False):
         options = data.appearance.curves.get(trace.key)
@@ -994,12 +998,17 @@ class ComparisonView(QWidget):
             if event.button() == Qt.RightButton:
                 event.accept()
                 self._curve_menu((trace,), event.screenPos())
-            else:
+            elif self.interaction.mode == "select":
                 key = (trace.dataset_id, trace.point_id(index))
                 self.selection.symmetric_difference_update({key})
                 self._draw_selection()
         elif event.button() == Qt.RightButton:
             menu = QMenu(self)
+            menu.addAction("Data properties…", self._choose_curve)
+            menu.addAction("Axis properties…", lambda: self._edit_axis("x"))
+            menu.addAction("Plot appearance…", self._edit_general)
+            menu.addAction("Clear selection", self._clear_selection)
+            self._reference_menu(menu)
             if not self.detached:
                 menu.addAction("Open in Separate Window", self.detachRequested.emit)
             menu.addAction("Copy visible curves as XY columns", self._copy_visible)
@@ -1019,6 +1028,8 @@ class ComparisonView(QWidget):
         return text
 
     def _hover(self, event):
+        if self.interaction.mode != "inspect":
+            return
         point = self._nearest(event[0], include_means=True)
         if point:
             self.cursor.setText(self._point_text(*point))
@@ -1044,6 +1055,7 @@ class ComparisonView(QWidget):
             self._select_where(lambda trace, x, y: (trace.x >= lo) & (trace.x <= hi))
 
     def _rectangle_selection(self):
+        self.interaction.set_mode("select")
         if self.rectangle is None:
             (x0, x1), (y0, y1) = self.plot.getViewBox().viewRange()
             width, height = (x1 - x0) / 2, (y1 - y0) / 2

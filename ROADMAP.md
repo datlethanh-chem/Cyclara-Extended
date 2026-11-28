@@ -18,6 +18,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 6.1 | Advanced Figures | Curve and axis editing, plot appearance transfer, project style presets, regular multi-panel layouts and matching numerical exports. |
 | 6.1.1 | Figure and GUI refinement | Arrow-only panel folds, compact plot controls, effective-value property editors, scientific typography, and clean publication defaults. |
 | 6.2 | GUI corrections, Evolution and Origin | Preserve figure appearance, transfer waterfall views and export editable Origin worksheets and graphs, including batch packages. |
+| 6.3 | Unified plot properties and interactions | Grouped data and palette editing, shared axis and plot properties, flexible cycling plots, and persistent reference lines. |
 | 7 | Advanced electrochemical analysis | Peak tracking, capacity contributions, voltage hysteresis and scientific summary tables. |
 | 8 | Research workflow automation | Analysis templates, batch processing, metadata editing and project recovery. |
 | 9 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |

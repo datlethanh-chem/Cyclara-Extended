@@ -227,6 +227,13 @@ def ce_limits(ce, ce_range="auto"):
 
 def cycle_colors(n, palette="blues"):
     """First cycle darkest, last cycle lightest; every step at least 3:1 on white."""
+    from .palettes import custom_colors
+
+    if colors := custom_colors(palette):
+        return [colors[i % len(colors)] for i in range(n)]
+    if palette in {"cividis", "blue", "warm", "gray"}:
+        names = {"cividis": "cividis", "blue": "Blues_r", "warm": "afmhot", "gray": "Greys_r"}
+        return [plt.get_cmap(names[palette])(x) for x in np.linspace(.12, .58, n)]
     if palette == "okabe" and n <= 7:
         return [c for c in OKABE_ITO if c not in ("#F0E442", "#56B4E9")][:n] if n <= 6 else OKABE_ITO[:n]
     cmap = RAMP if palette != "viridis" else RAMP_VIRIDIS

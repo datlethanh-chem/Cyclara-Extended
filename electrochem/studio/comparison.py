@@ -639,10 +639,16 @@ def draw_annotations(ax, notes):
     for index, note in enumerate(notes):
         if not note.visible:
             continue
-        if note.kind == "vertical":
-            ax.axvline(note.x, color="gray", linestyle="--", gid=f"annotation:{index}")
-        elif note.kind == "horizontal":
-            ax.axhline(note.y, color="gray", linestyle="--", gid=f"annotation:{index}")
+        if note.kind in {"vertical", "horizontal"}:
+            vertical = note.kind == "vertical"
+            (ax.axvline if vertical else ax.axhline)(note.x if vertical else note.y, color=note.color or "gray",
+                                                     linewidth=note.width, linestyle=note.line,
+                                                     gid=f"annotation:{index}")
+            if note.text:
+                text = ax.annotate("", (note.x, .97) if vertical else (.97, note.y),
+                                   xycoords=("data", "axes fraction") if vertical else ("axes fraction", "data"),
+                                   ha="right", va="bottom", gid=f"annotation:{index}")
+                decorate(text, note.text, **note.style.model_dump())
         elif note.kind == "x-range":
             ax.axvspan(note.x, note.end, color="gray", alpha=0.2, gid=f"annotation:{index}")
         else:
@@ -672,10 +678,16 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
         if not options.visible:
             continue
-        ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
-                marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
-                markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
-                markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)
+        if options.draw == "column":
+            lane = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
+            ax.bar(trace.x + lane, trace.plotted_y, width=.36, color=color, alpha=options.opacity,
+                   edgecolor=options.edge_color or color, linewidth=options.edge_width, label=labels.get(trace.key))
+            ax.plot(trace.x, trace.plotted_y, linestyle="None", marker="None", color=color, gid=trace.key)
+        else:
+            ax.plot(trace.x, trace.plotted_y, color=color, linestyle=line, linewidth=options.width,
+                    marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
+                    markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
+                    markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)
         if appearance.publication_guides and trace.reconstructed is not None:
             idx = trace.reconstructed & np.isfinite(trace.plotted_y)
             if idx.any():
@@ -702,15 +714,20 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     ):
         ax.spines[side].set_linewidth(settings.width)
         ax.spines[opposite].set_linewidth(settings.width)
+        if settings.line_color:
+            ax.spines[side].set_color(settings.line_color)
+            axis.set_tick_params(which="both", color=settings.line_color)
         ax.spines[opposite].set_visible(appearance.frame == "full")
         axis.set_tick_params(which="major", length=settings.length * 0.6, width=settings.width,
                              direction=settings.direction, **{opposite: appearance.frame == "full"})
-        axis.set_tick_params(which="minor", length=settings.length * 0.35, width=settings.width,
+        axis.set_tick_params(which="minor", length=settings.minor_length or settings.length * 0.35, width=settings.minor_width or settings.width,
                              direction=settings.direction, **{opposite: appearance.frame == "full"})
         if settings.logarithmic:
             scale("log", nonpositive="mask")
         if settings.low is not None:
             limits(settings.low, settings.high)
+        if settings.reversed and current()[0] < current()[1]:
+            limits(*reversed(current()))
         if spacing := safe_spacing(settings, *sorted(current())):
             axis.set_major_locator(MultipleLocator(spacing))
         if settings.minor and not settings.logarithmic:
@@ -784,12 +801,13 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
             (ax.set_xticks if data.waterfall.vertical else ax.set_yticks)(*[list(part) for part in zip(*ticks)])
             (ax.set_xlim if data.waterfall.vertical else ax.set_ylim)(lim)
     decorate(ax.title, appearance.title, **appearance.title_style.model_dump())
-    from .native_publication import axis_visibility
+    from .native_publication import axis_visibility, secondary_delta
+    from .plot_edit import AxisOptions
     if data.profile_axes.mode != "capacity":
         top = plotting.composition_axes(ax, data.profile_axes, data.secondary, appearance.x.label or data.xlabel)
         if top is not None:
             decorate(top.xaxis.label, top.get_xlabel())
-            axis_visibility(top, top.xaxis, appearance.top, "top")
+            secondary_delta(ax, top, data, AxisOptions(), appearance.top)
     for axis, options in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
         style = {"family": options.font, "size": options.font_size}
         style.update({k: v for k, v in options.text_style.model_dump().items() if v not in ("", None)})

@@ -21,7 +21,8 @@ from .. import plotting, workflow
 from . import theme, worker
 from .figure_editor import FigureEditor
 from .panels import Panel
-from .plot_controls import plot_button
+from .palette_controls import PaletteCombo
+from .plot_controls import ReadableCombo, plot_button
 from .publication import Page, PageOptions, build_page, click_targets
 
 RENDER_LOCK = threading.Lock()
@@ -165,7 +166,7 @@ class FigureStudio(QWidget):
 
         def combo(label, items, attr):
             l = QLabel(label); l.setProperty("role", "section")
-            c = QComboBox()
+            c = ReadableCombo()
             for text, data in items:
                 c.addItem(text, data)
             c.currentIndexChanged.connect(self._changed)
@@ -177,8 +178,15 @@ class FigureStudio(QWidget):
 
         combo("Journal rules", [(f"{j.name} ({', '.join(f'{v:g}' for v in j.widths_mm.values())} mm)", k)
                                 for k, j in plotting.JOURNALS.items()], "journal")
-        combo("Cycle colours", [("Violet to teal (default)", "blues"), ("Viridis, dark end", "viridis"),
-                                ("Okabe and Ito, up to seven cycles", "okabe")], "palette")
+        palette_label = QLabel("Cycle colours")
+        self._option_labels["palette"] = palette_label
+        sl.addWidget(palette_label)
+        self.palette = PaletteCombo(self)
+        self.palette.currentIndexChanged.connect(self._changed)
+        self.edit_palette = QPushButton("Edit color palette…")
+        self.edit_palette.clicked.connect(self.palette.customize)
+        sl.addWidget(self.palette)
+        sl.addWidget(self.edit_palette)
         combo("Coulombic efficiency axis", [("Zoomed to the data", "auto"), ("0 to 100 %", "full")], "ce")
         combo("Differential capacity", [("Normalised (a.u.)", "au"), ("Real units", "real")], "dq")
         combo("dQ/dE map and surface", [("Every cycle", "all"), ("Selected cycles", "selected")], "evo")
@@ -340,7 +348,10 @@ class FigureStudio(QWidget):
         for widget, value in ((self.palette, appearance.palette), (self.ce, appearance.ce_range),
                               (self.dq, appearance.dqde_units), (self.evo, appearance.evolution_cycles)):
             with QSignalBlocker(widget):
-                widget.setCurrentIndex(widget.findData(value))
+                if widget is self.palette:
+                    widget.select(value)
+                else:
+                    widget.setCurrentIndex(widget.findData(value))
         with QSignalBlocker(self.origin), QSignalBlocker(self.show_ce):
             self.origin.setChecked(appearance.origin)
             self.show_ce.setChecked(appearance.show_ce)
@@ -395,6 +406,7 @@ class FigureStudio(QWidget):
             getattr(self, key).setVisible(visible)
             self._option_labels[key].setVisible(visible)
         self.show_ce.setVisible(flags["ce"])
+        self.edit_palette.setVisible(flags["palette"])
         self.processing_btn.setVisible(flags["dq"] or choice in {"differential", "waterfall"})
         self.profile_axes_button.setVisible(plot == "potential_capacity")
 

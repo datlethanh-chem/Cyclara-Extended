@@ -209,7 +209,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
             effective = axes[index].get(side, {}) if axes and index < len(axes) else {}
             return options.model_dump() | effective | {
                 "label": _origin_text(effective.get("label") or options.label or (panel.xlabel if side == "x" else panel.ylabel)),
-                "reverse": panel.profile_axes.reverse if side == "x" else False}
+                "reverse": options.reversed or (panel.profile_axes.reverse if side == "x" else False)}
         graph["x"] = axis_config(data, "x", a)
         graph["y"] = axis_config(data, "y", a)
         if b is not None:
@@ -701,8 +701,8 @@ def custom_graph(graph):
         style = curve["style"]
         marker = markers.get(style["marker"], 0)
         line = lines.get(style["line"])
-        kind = "l"
-        if marker:
+        kind = "c" if style.get("draw") == "column" else "l"
+        if marker and kind != "c":
             kind = "y" if line is not None else "s"
         plot = gl.add_plot(wks, colx=curve["x"], coly=curve["y"], type=kind,
                            colyerr=curve.get("error", -1))
@@ -759,6 +759,14 @@ def custom_graph(graph):
         elif note["kind"] in {"horizontal", "vertical"}:
             direction, key = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             lt(primary, f"draw -n {name} -l -{direction} {note[key]};")
+            lt(primary, f"{name}.width={note.get('width', 1)};",
+               f"{name}.style={lines.get(note.get('line'), 1)};")
+            if color := rgb(note.get("color")):
+                lt(primary, f"{name}.color={color};")
+            if note.get("text"):
+                x, y = ("layer.x.to", note["y"]) if direction == "h" else (note["x"], "layer.y.to")
+                lt(primary, f'label -s -n {name}_label "{safe_text(note["text"])}";',
+                   f"{name}_label.x={x};", f"{name}_label.y={y};")
     for index, stage in enumerate(graph["stages"]):
         name = f"cyclara_rate{index}"
         height = "to" if stage["position"] == "top" else "from"

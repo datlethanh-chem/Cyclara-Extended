@@ -48,10 +48,22 @@ def style_icon(field, value):
     return QIcon(tile)
 
 
-def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False, tabs=None):
-    dialog = QDialog(parent)
-    dialog.setWindowTitle(title)
-    layout = QVBoxLayout(dialog)
+class ReadableCombo(QComboBox):
+    def showPopup(self):
+        super().showPopup()
+        popup = self.view().window()
+        available = self.screen().availableGeometry()
+        width = max(self.width(), self.view().sizeHintForColumn(0) + 32)
+        height = sum(max(20, self.view().sizeHintForRow(row)) for row in range(min(self.count(), 12))) + 8
+        popup.resize(min(max(width, popup.width()), available.width()), min(max(height, popup.height()), available.height() - 25))
+        popup.move(min(max(popup.x(), available.left()), available.right() - popup.width() + 1),
+                   min(max(popup.y(), available.top()), available.bottom() - popup.height() + 1))
+
+
+def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None):
+    body = QWidget(dialog)
+    layout = QVBoxLayout(body)
+    layout.setContentsMargins(0, 0, 0, 0)
     def form_page():
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -73,9 +85,6 @@ def edit_fields(parent, title, fields, values, validate, *, effective=None, mixe
     else:
         form = QFormLayout()
         layout.addLayout(form)
-    if tabs or len(fields) > 10:
-        room = dialog.screen().availableGeometry()
-        dialog.resize(min(600, room.width() - 50), min(560, room.height() - 70))
     readers, baselines = {}, {}
     effective = effective or {}
     for name, label, kind in fields:
@@ -92,7 +101,7 @@ def edit_fields(parent, title, fields, values, validate, *, effective=None, mixe
             read = widget.checkState
             readers[name] = widget.isChecked
         elif isinstance(kind, dict):
-            widget = QComboBox()
+            widget = ReadableCombo()
             if name in ("symbol", "line", "filled"):
                 widget.setIconSize(QSize(40, 18))
             for key, text in kind.items():
@@ -135,19 +144,32 @@ def edit_fields(parent, title, fields, values, validate, *, effective=None, mixe
             label += " (inherited)"
         baselines[name] = read, read()
         (forms[name] if tabs else form).addRow(label, widget)
+    def changes():
+        return {key: read() for key, read in readers.items() if baselines[key][0]() != baselines[key][1]}
+
+    return body, changes
+
+
+def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False, tabs=None):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    panel, read = field_panel(dialog, fields, values, effective=effective, mixed=mixed, tabs=tabs)
+    layout.addWidget(panel)
+    if tabs or len(fields) > 10:
+        room = dialog.screen().availableGeometry()
+        dialog.resize(min(600, room.width() - 50), min(560, room.height() - 70))
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     layout.addWidget(buttons)
     result = []
 
     def accept():
         try:
-            changed = {key: read() for key, read in readers.items()
-                       if baselines[key][0]() != baselines[key][1]}
+            changed = read()
             if changed_only and not changed:
                 dialog.accept()
                 return
-            result.append(validate(changed if changed_only else {
-                key: changed.get(key, values.get(key)) for key in readers}))
+            result.append(validate(changed if changed_only else {key: changed.get(key, values.get(key)) for key, *_ in fields}))
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check the plot properties", str(exc))
             return
@@ -187,23 +209,39 @@ def edit_axis_options(parent, title, settings, effective, extra=()):
 
 
 def pg_axis_values(widget, direction, current):
-    name = "bottom" if direction == "x" else "left"
+    name = {"x": "bottom", "y": "left", "top": "top", "right": "right"}[direction]
     axis = widget.getAxis(name)
-    low, high = widget.viewRange()[0 if direction == "x" else 1]
-    major = axis.tickSpacing(low, high, max(1, axis.width() if direction == "x" else axis.height()))
+    box = axis.linkedView() or widget.getViewBox()
+    horizontal = direction in {"x", "top"}
+    low, high = box.viewRange()[not horizontal]
+    if direction == "top" and getattr(axis, "mapping", None):
+        low, high = sorted(map(float, axis.mapping[1]([low, high])))
+    intervals = axis.tickSpacing(low, high, max(1, axis.width() if horizontal else axis.height()))
     if current.logarithmic:
         low, high = 10 ** low, 10 ** high
     tick_font = axis.style.get("tickFont") or axis.font()
-    label_size = str(axis.labelStyle.get("font-size", "11pt")).removesuffix("pt")
+    size = str(axis.labelStyle.get("font-size", "11pt")).removesuffix("pt")
     try:
-        title_size = round(float(label_size))
+        title_size = round(float(size))
     except ValueError:
         title_size = 11
+    tick_size = max(6, round(tick_font.pointSizeF()))
     return {"family": axis.labelStyle.get("font-family", tick_font.family()),
-            "title_size": title_size, "tick_size": max(6, round(tick_font.pointSizeF())),
-            "label": current.label or axis.labelText, "low": current.low if current.low is not None else low,
-            "high": current.high if current.high is not None else high,
-            "interval": current.interval or (major[0][0] if major and not current.logarithmic else None)}
+            "title_size": title_size, "tick_size": tick_size,
+            "text_style": {"family": axis.labelStyle.get("font-family", tick_font.family()), "size": title_size,
+                           "bold": axis.labelStyle.get("font-weight") == "bold"},
+            "tick_style": {"family": tick_font.family(), "size": tick_size, "bold": tick_font.bold(),
+                           "color": axis.textPen().color().name()},
+            "label": current.label or axis.labelText, "low": current.low if current.low is not None else float(low),
+            "high": current.high if current.high is not None else float(high),
+            "width": axis.pen().widthF(), "line_color": axis.pen().color().name(),
+            "interval": current.interval or (intervals[0][0] if intervals and not current.logarithmic else None),
+            "minor_interval": current.minor_interval or (intervals[1][0] if len(intervals) > 1 and not current.logarithmic else None),
+            "reversed": box.state["xInverted" if horizontal else "yInverted"],
+            "show_title": axis.label.isVisible(), "show_labels": axis.style["showValues"],
+            "show_spine": current.show_spine if current.show_spine is not None else True,
+            "show_major": current.show_major if current.show_major is not None else True,
+            "show_minor": current.show_minor if current.show_minor is not None else axis.style["maxTickLevel"] > 0}
 
 
 
@@ -244,7 +282,7 @@ def edit_interactive_axis(parent, plot, direction, current):
 def clicked_axis(plot, position):
     if plot.getViewBox().sceneBoundingRect().contains(position):
         return None
-    for side, key in (("bottom", "x"), ("left", "y"), ("top", "x"), ("right", "y")):
+    for side, key in (("bottom", "x"), ("left", "y"), ("top", "top"), ("right", "right")):
         axis = plot.getAxis(side)
         if axis.isVisible() and axis.sceneBoundingRect().contains(position):
             return key
@@ -260,17 +298,87 @@ def plot_mouse_mode(plot, mode=None):
 
 
 def apply_axis_fonts(plot, side, options, appearance):
+    import pyqtgraph as pg
     from . import theme
 
     axis = plot.getAxis(side)
     title, ticks = options.text_style, options.tick_style
     family = title.family or appearance.font or theme.FAMILY
     size = title.size or options.font_size or appearance.font_size or theme.TITLE_PT
-    axis.setLabel(text=axis.labelText, **(axis.labelStyle | {"font-family": family, "font-size": f"{size}pt"}))
+    style = axis.labelStyle | {"font-family": family, "font-size": f"{size}pt"}
+    if title.color:
+        style["color"] = title.color
+    if title.bold is not None:
+        style["font-weight"] = "bold" if title.bold else "normal"
+    if title.italic is not None:
+        style["font-style"] = "italic" if title.italic else "normal"
+    axis.setLabel(text=axis.labelText, **style)
+    axis.__dict__["_cyclara_style"] = style
     font = theme.font(ticks.size or options.font_size or appearance.font_size or theme.TICK_PT)
     if ticks.family:
         font.setFamily(ticks.family)
+    if ticks.bold is not None:
+        font.setBold(ticks.bold)
+    if ticks.italic is not None:
+        font.setItalic(ticks.italic)
     axis.setTickFont(font)
+    if ticks.color:
+        axis.setTextPen(pg.mkPen(ticks.color))
+
+
+def apply_pg_axis(plot, side, options, appearance):
+    import pyqtgraph as pg
+    from . import theme
+    from .plot_edit import safe_spacing
+    from ..scientific_text import qt_text
+
+    name = {"x": "bottom", "y": "left", "top": "top", "right": "right"}[side]
+    axis = plot.getAxis(name)
+    box = axis.linkedView() or plot.getViewBox()
+    horizontal = side in {"x", "top"}
+    if options.label:
+        plot.setLabel(name, qt_text(options.label))
+    apply_axis_fonts(plot, name, options, appearance)
+    color = options.line_color or theme.tokens().muted
+    axis.setPen(pg.mkPen(color if options.show_spine is not False else "transparent", width=options.width))
+    axis.setTickPen(pg.mkPen(color, width=options.width))
+    axis._cyclara_axis_options = options
+    axis.tick_precision = options.precision
+    axis.tick_labels = options.tick_labels
+    axis.scientific_notation = options.scientific
+    axis.setStyle(tickLength=options.length * (-1 if options.direction == "in" else 1))
+    if options.show_title is not None:
+        axis.showLabel(options.show_title)
+    if options.show_labels is not None:
+        axis.setStyle(showValues=options.show_labels)
+    if options.show_minor is not None or options.minor:
+        axis.setStyle(maxTickLevel=0 if options.show_minor is False else 2)
+    bounds = box.viewRange()[not horizontal]
+    if spacing := safe_spacing(options, *sorted(bounds)):
+        levels = [(spacing, 0)]
+        minor = options.minor_interval or spacing / 2
+        if options.minor and options.show_minor is not False and abs(bounds[1] - bounds[0]) <= 500 * minor:
+            levels.append((minor, 0))
+        axis.setTickSpacing(levels=levels)
+    if side == "top" and getattr(axis, "mapping", None):
+        previous = axis.intervals or (None, None)
+        if options.interval is not None or options.minor_interval is not None:
+            axis.intervals = (options.interval or previous[0], options.minor_interval or previous[1])
+        if options.low is not None:
+            mapped = axis.mapping[2]([options.low, options.high])
+            box.setXRange(*sorted(mapped), padding=0)
+        if options.reversed:
+            box.invertX(True)
+    elif side != "top":
+        if options.reversed or getattr(axis, "_cyclara_reverse", False):
+            (box.invertX if horizontal else box.invertY)(options.reversed)
+            axis._cyclara_reverse = options.reversed
+        if options.low is not None:
+            import numpy as np
+            limits = np.log10([options.low, options.high]) if options.logarithmic else (options.low, options.high)
+            (box.setXRange if horizontal else box.setYRange)(*limits, padding=0)
+    axis.picture = None
+    axis.update()
 
 
 def choose_color(parent, field):

@@ -3,7 +3,8 @@ from dataclasses import replace
 
 from ..cycling import capacity_basis
 from ..composition import ProfileAxes
-from .comparison import ComparisonSettings, Member, build_figure, collect
+from .comparison import ComparisonSettings, Member, collect
+from .plot_edit import AxisOptions
 from .strip import compress
 
 
@@ -67,6 +68,10 @@ def single_panels(run, options, name):
             data = native_differential(data, options.dqde_units)
             if initial is not None:
                 data = replace(data, appearance=initial)
+        if kind in {"efficiency", "hysteresis"} and panels:
+            right = panels[0].appearance.right
+            if right != AxisOptions():
+                data = replace(data, appearance=data.appearance.model_copy(update={"y": right}))
         if kind == "efficiency" and options.ce_range == "full":
             app = data.appearance
             if app.y.low is None:
@@ -78,51 +83,21 @@ def single_panels(run, options, name):
 
 def figure_builders(run, options, native):
     rec = options.studio_plot_record
-    axes = options.profile_axes or ProfileAxes()
-    groups = {
-        "potential_capacity": ("profiles",),
-        "dqde": ("differential",),
-        "capacity_efficiency": ("capacity", "efficiency"),
-        "average_voltage": ("average_voltage", "hysteresis"),
-        "overview_time": ("voltage_time", "current_time"),
-    }
     if rec is None or not rec.plot_appearance:
         return native
-
-    def data(kind):
-        settings = ComparisonSettings({rec.dataset_id: Member(cycles=compress(run.selected) or "1")},
-                                      plot=kind, normalization=capacity_basis(run.settings),
-                                      profile_axes=axes if kind == "profiles" else ProfileAxes())
-        app = rec.plot_appearance.get(settings.appearance_key)
-        if app is not None:
-            settings.appearance[settings.appearance_key] = comparison_appearance(app, kind)
-        borrowed = replace(rec, run=run)
-        data = collect([borrowed], settings)
-        if kind == "differential":
-            # Render the native figure with precisely the native orientation and axis tools.
-            series = tuple(replace(trace, x=trace.y, y=trace.x) for trace in data.series)
-            return replace(data, series=series, x_quantity=data.y_quantity, y_quantity=data.x_quantity,
-                           x_unit=data.y_unit, y_unit=data.x_unit, appearance=app or data.appearance)
-        return data
-
-    def render(kinds):
-        kinds = tuple(kind for kind in kinds if kind != "efficiency" or options.show_ce)
-        first = data(kinds[0])
-        if len(kinds) == 1:
-            return build_figure(first, options.journal)
-        from matplotlib import pyplot as plt
-        from .. import plotting
-        plotting.apply_style(options.journal)
-        width = plotting.col_width("double", options.journal)
-        fig, panels = plt.subplots(2, 1, figsize=(width, .8 * width), layout="constrained")
-        for axis, series in zip(panels, (first, data(kinds[1]))):
-            build_figure(series, options.journal, ax=axis)
-        return fig
-
+    axes = options.profile_axes or ProfileAxes()
+    base_options = replace(options, studio_plot_record=replace(rec, plot_appearance={}))
     profile = f"profiles:{axes.mode}" if axes.mode != "capacity" else "profiles"
-    for figure, kinds in groups.items():
-        if figure in native and any((profile if k == "profiles" else k) in rec.plot_appearance for k in kinds):
-            native[figure] = lambda kinds=kinds: render(kinds)
+
+    def render(name, build):
+        before = single_panels(run, base_options, name)
+        edited = single_panels(run, options, name)
+        return apply_overrides(build(), before, edited)
+
+    for name, kinds in GROUPS.items():
+        if name in native and any((profile if k == "profiles" else k) in rec.plot_appearance for k in kinds):
+            build = native[name]
+            native[name] = lambda name=name, build=build: render(name, build)
     return native
 
 
@@ -163,6 +138,16 @@ def _axis_delta(ax, dimension, source, edited):
             axis.set_tick_params(which="minor", **{side: False})
     if "width" in changes:
         ax.spines[side].set_linewidth(edited.width)
+    if "line_color" in changes and edited.line_color:
+        ax.spines[side].set_color(edited.line_color)
+        axis.set_tick_params(which="both", color=edited.line_color)
+    if "reversed" in changes:
+        current = getattr(ax, f"get_{dimension}lim")()
+        setattr_axis = getattr(ax, f"set_{dimension}lim")
+        setattr_axis(*sorted(current, reverse=edited.reversed))
+    if {"minor_length", "minor_width"} & changes:
+        axis.set_tick_params(which="minor", length=edited.minor_length or edited.length * .35,
+                             width=edited.minor_width or edited.width)
     if touches := changes & {"width", "length", "direction"}:
         axis.set_tick_params(which="major", **{key: getattr(edited, key) for key in touches})
     if "scientific" in changes and edited.scientific:
@@ -186,10 +171,24 @@ def _axis_delta(ax, dimension, source, edited):
     axis_visibility(ax, axis, edited, side)
 
 
+def secondary_delta(ax, top, panel, before, edited):
+    from ..composition import secondary_mapping
+
+    if before == edited:
+        return
+    if panel.secondary is not None and (before.low, before.high) != (edited.low, edited.high) and edited.low is not None:
+        _, _, inverse = secondary_mapping(panel.secondary, panel.profile_axes.mode)
+        limits = inverse([edited.low, edited.high])
+        ax.set_xlim(*sorted(limits, reverse=ax.xaxis_inverted()))
+    if before.reversed != edited.reversed and ax.xaxis_inverted() != edited.reversed:
+        ax.invert_xaxis()
+    _axis_delta(top, "x", before, edited.model_copy(update={"low": before.low, "high": before.high,
+                                                           "reversed": before.reversed}))
+
 def apply_overrides(fig, base, page):
     """Modify the existing publication artists, leaving all untouched properties alone."""
     from ..scientific_text import decorate
-    from .plot_edit import CurveOptions, SYMBOLS
+    from .plot_edit import CurveOptions, SYMBOLS, drawing
 
     # A source convention may already attach complete IDs to its lines.
     by_key = {line.get_gid(): line for ax in fig.axes for line in ax.lines if line.get_gid()}
@@ -214,6 +213,19 @@ def apply_overrides(fig, base, page):
                 edits["marker"] = SYMBOLS[new.symbol][1]
             if old.filled != new.filled and new.filled is not None:
                 edits["markerfacecolor"] = (new.color or line.get_color()) if new.filled else "none"
+            if old.draw != new.draw:
+                current_line = edits.get("linestyle", line.get_linestyle().lower())
+                marker = edits.get("marker", line.get_marker())
+                shape = next((key for key, value in SYMBOLS.items() if value[1] == marker), "none")
+                stroke, shape = drawing(new, current_line, shape)
+                edits.update(linestyle=stroke, marker=SYMBOLS[shape][1])
+                if new.draw == "column" and new.visible:
+                    limits = ax.get_xlim(), ax.get_ylim()
+                    offset = {"charge": -.19, "discharge": .19}.get(trace.branch, 0)
+                    ax.bar(trace.x + offset, trace.plotted_y, width=.36, color=new.color or line.get_color(),
+                           edgecolor=new.edge_color or new.color or line.get_color(), alpha=new.opacity)
+                    ax.set_xlim(*limits[0])
+                    ax.set_ylim(*limits[1])
             line.set(**edits)
             if legend := ax.get_legend():
                 for sample, text in zip(legend.legend_handles, legend.get_texts()):
@@ -222,11 +234,13 @@ def apply_overrides(fig, base, page):
                         if old.label != new.label:
                             decorate(text, new.label or line.get_label())
                         break
+            if old.label != new.label and new.label:
+                line.set_label(new.label)
         for dimension in ("x", "y"):
             _axis_delta(ax, dimension, getattr(before, dimension), getattr(after, dimension))
         for top in ax.child_axes:
             if hasattr(top, "xaxis"):
-                _axis_delta(top, "x", before.top, after.top)
+                secondary_delta(ax, top, panel, before.top, after.top)
         if before.frame != after.frame:
             for side in ("top", "right"):
                 ax.spines[side].set_visible(after.frame == "full")

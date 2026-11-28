@@ -10,8 +10,8 @@ from PySide6.QtWidgets import QApplication, QMenu
 from ..scientific_text import qt_text
 from . import theme
 from .plot_clipboard import xy_columns
-from .plot_controls import GENERAL_FIELDS, apply_axis_fonts, clicked_axis, edit_curves, edit_fields, edit_interactive_axis
-from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, safe_spacing
+from .plot_controls import apply_pg_axis, clicked_axis
+from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, drawing, safe_spacing
 
 PENS = {"-": Qt.SolidLine, "--": Qt.DashLine, "-.": Qt.DashDotLine, ":": Qt.DotLine}
 
@@ -70,11 +70,15 @@ class NativePlotTools:
 
     def save(self, kind, **changes):
         self.owner.rec.plot_appearance[self.appearance_key(kind)] = self.appearance(kind).model_copy(update=changes)
+        if hasattr(self.owner, "flexible") and ("curves" in changes or "trend_visibility" in changes):
+            self.owner.flexible.redraw()
         self.refresh()
         self.owner.plotAppearanceChanged.emit()
 
     def entries(self, plot):
         drawn = plot.getPlotItem().items
+        if right := getattr(plot, "_trend_right_view", None):
+            drawn = [*drawn, *right.addedItems]
         entries = self.traces.get(plot, {})
         stale = [key for key, trace in entries.items() if trace.item not in drawn]
         for key in stale:
@@ -91,10 +95,13 @@ class NativePlotTools:
                 if legend is not None:
                     legend.clear()
                 continue
-            appearance = self.appearance(traces[0].kind)
+            appearance = self.appearance(getattr(plot, "_trend_primary_kind", traces[0].kind))
             for trace in traces:
-                self._apply(trace, appearance.curves.get(trace.key))
+                self._apply(trace, self.options(trace) if trace.key in self.appearance(trace.kind).curves else None)
             self._decorate(plot, traces, appearance)
+            from .reference_lines import draw_pg_annotations
+            kind = getattr(plot, "_trend_primary_kind", traces[0].kind)
+            draw_pg_annotations(plot, appearance, lambda notes, kind=kind: self.save(kind, annotations=notes))
 
     def _apply(self, trace, options):
         if trace.applied == options:
@@ -107,31 +114,48 @@ class NativePlotTools:
             edge = QColor(options.edge_color or options.color or trace.color)
             edge.setAlphaF(options.opacity)
             default = trace.defaults["pen"]
-            line = options.line
-            if line == "none":
-                attrs["pen"] = None
-            elif line != "default" or default is not None:
-                style = PENS.get(line, pg.mkPen(default).style() if default is not None else Qt.SolidLine)
-                attrs["pen"] = pg.mkPen(color, width=options.width, style=style)
-            marker = trace.defaults["symbol"] if options.symbol == "default" else SYMBOLS[options.symbol][0]
-            attrs["symbol"] = marker
-            if marker and options.every > 1:
-                attrs["symbol"] = [marker if i % options.every == 0 else None for i in range(len(trace.x))]
-            filled = options.filled if options.filled is not None else trace.branch != "charge"
-            attrs.update(symbolPen=pg.mkPen(edge, width=options.edge_width),
-                         symbolBrush=color if filled else None, symbolSize=options.size)
+            inherited_line = next((key for key, value in PENS.items() if default is not None
+                                   and value == pg.mkPen(default).style()), "none")
+            marker = next((key for key, value in SYMBOLS.items() if trace.defaults["symbol"] == value[0]), "none")
+            line, marker = drawing(options, inherited_line if options.line == "default" else options.line,
+                                   marker if options.symbol == "default" else options.symbol)
+            width = options.width if options.width != CurveOptions().width or default is None else pg.mkPen(default).widthF()
+            attrs["pen"] = None if line == "none" else pg.mkPen(color, width=width, style=PENS[line])
+            pg_marker = SYMBOLS[marker][0]
+            attrs["symbol"] = ([pg_marker if i % options.every == 0 else None for i in range(len(trace.x))]
+                               if pg_marker and options.every > 1 else pg_marker)
+            filled = options.filled
+            if filled is None:
+                brush = trace.defaults["symbolBrush"]
+                filled = brush is not None and pg.mkBrush(brush).style() != Qt.NoBrush
+            attrs.update(symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=color if filled else None,
+                         symbolSize=options.size if options.size != CurveOptions().size else trace.defaults["symbolSize"])
         trace.item.setData(trace.x, trace.y, connect="finite", **attrs)
-        visible = options is None or options.visible
+        visible = getattr(trace.item, "_cyclara_enabled", True) and (options is None or options.visible)
         trace.item.setVisible(visible)
+        target = getattr(trace.item, "_cyclara_target", None)
+        if target is not None:
+            if bar := getattr(trace.item, "_cyclara_bar", None):
+                target.removeItem(bar)
+                trace.item._cyclara_bar = None
+            if visible and options is not None and options.draw == "column":
+                good = np.isfinite(trace.x) & np.isfinite(trace.y)
+                offset = {"charge": -.19, "discharge": .19}.get(trace.branch, 0)
+                bar = pg.BarGraphItem(x=trace.x[good] + offset, height=trace.y[good],
+                                      width=.36, brush=color, pen=pg.mkPen(edge, width=options.edge_width))
+                target.addItem(bar)
+                trace.item._cyclara_bar = bar
         for companion in getattr(trace.item, "_cyclara_companions", ()):
             companion.setVisible(visible)
 
     def _decorate(self, plot, traces, appearance):
+        from .plot_properties import apply_legend_text, draw_legend_title, draw_plot_title
         legend = plot.getPlotItem().legend or plot.addLegend(colCount=2)
         legend.setVisible(appearance.legend != "hidden")
         legend.clear()
         legend.setLabelTextColor(theme.tokens().ink)
         legend.setLabelTextSize(f"{appearance.legend_font_size or appearance.font_size or 9}pt")
+        draw_legend_title(legend, appearance)
         legend.setBrush(pg.mkBrush(QColor(appearance.background or theme.tokens().view)))
         right, lower = appearance.legend.endswith("right"), appearance.legend.startswith("lower")
         legend.anchor((int(right), int(lower)), (int(right), int(lower)),
@@ -146,12 +170,11 @@ class NativePlotTools:
             visible = any(t.item.isVisible() for t in group)
             representative = next((t.item for t in group if t.item.isVisible()), group[0].item)
             legend.addItem(representative, qt_text(label))
+            apply_legend_text(legend, legend.items[-1][1], label, appearance)
             for entry in legend.items[-1]:
                 entry.setOpacity(1 if visible else .35)
                 entry.mouseClickEvent = lambda e, group=group: self._legend_click(e, plot, group)
-        if appearance.title or getattr(plot, "_styled_title", False):
-            plot.setTitle(qt_text(appearance.title) or None)
-            plot._styled_title = bool(appearance.title)
+        draw_plot_title(plot, appearance)
         if appearance.background or getattr(plot, "_styled_background", False):
             plot.setBackground(appearance.background or theme.tokens().view)
             plot._styled_background = bool(appearance.background)
@@ -160,25 +183,10 @@ class NativePlotTools:
         if appearance.x.logarithmic or appearance.y.logarithmic or getattr(plot, "_custom_log", False):
             plot.setLogMode(x=appearance.x.logarithmic, y=appearance.y.logarithmic)
             plot._custom_log = appearance.x.logarithmic or appearance.y.logarithmic
-        for name, direction, options in (("bottom", "x", appearance.x), ("left", "y", appearance.y)):
-            if options == AxisOptions() and not appearance.font and appearance.font_size is None:
-                continue
-            axis = plot.getAxis(name)
-            axis.tick_precision = options.precision
-            axis.setStyle(tickLength=options.length * (-1 if options.direction == "in" else 1))
-            axis.setPen(pg.mkPen(theme.tokens().muted, width=options.width))
-            if options.label or appearance.font or appearance.font_size is not None:
-                font = {"font-family": appearance.font or theme.FAMILY,
-                        "font-size": f"{appearance.font_size or 9}pt"}
-                plot.setLabel(name, qt_text(options.label) if options.label else axis.labelText, **font)
-            apply_axis_fonts(plot, name, options, appearance)
-            span = plot.viewRange()[0 if direction == "x" else 1]
-            step = safe_spacing(options, *sorted(span))
-            axis.setTickSpacing(levels=([(step, 0)] + ([(options.minor_interval or step / 2, 0)]
-                                                      if options.minor else [])) if step else None)
-            if options.low is not None:
-                bounds = np.log10([options.low, options.high]) if options.logarithmic else (options.low, options.high)
-                (plot.setXRange if direction == "x" else plot.setYRange)(*bounds, padding=0)
+        for side in ("x", "y", "top", "right"):
+            settings = getattr(appearance, side)
+            if settings != AxisOptions() or appearance.font or appearance.font_size is not None:
+                apply_pg_axis(plot, side, settings, appearance)
         if appearance.frame == "left-bottom":
             plot.getPlotItem().showAxis("right", False)
             if not getattr(plot.getAxis("top"), "mapping", None):
@@ -244,14 +252,21 @@ class NativePlotTools:
         traces = self.entries(plot)
         if not traces:
             return
-        kind = traces[0].kind
-        if direction == "x" and kind == "profiles" and self.owner.rec.profile_axes.mode != "capacity":
-            self.owner.profileAxesRequested.emit()
-            return
-        current = getattr(self.appearance(kind), direction)
-        options = edit_interactive_axis(self.owner, plot, direction, current)
-        if options is not None:
-            self.save(kind, **{direction: options})
+        kind = getattr(plot, "_trend_primary_kind", traces[0].kind)
+        from .plot_controls import pg_axis_values
+        from .plot_properties import edit_axes
+
+        current = self.appearance(kind)
+        names = ["x", "y"]
+        if getattr(plot.getAxis("top"), "mapping", None) is not None:
+            names.append("top")
+        if getattr(plot, "_trend_dual", False):
+            names.append("right")
+        axes = {name: getattr(current, name) for name in names}
+        updates = edit_axes(self.owner, axes, {name: pg_axis_values(plot, name, value)
+                                               for name, value in axes.items()}, direction)
+        if updates:
+            self.save(kind, **updates)
 
     def copy(self, plot, traces):
         if traces:
@@ -261,15 +276,20 @@ class NativePlotTools:
             QApplication.clipboard().setText(text)
 
     def edit(self, kind, keys):
-        appearance = self.appearance(kind)
-        traces = [trace for entries in self.traces.values() for key, trace in entries.items() if key in keys]
-        if not traces:
-            return
+        from .plot_properties import DataObject, edit_data
+
+        traces = [trace for entries in self.traces.values() for trace in entries.values()
+                  if trace.kind == kind or trace.key in keys or hasattr(self.owner, "flexible")]
         options = [self.options(trace) for trace in traces]
-        effective = [self._effective(trace, style) for trace, style in zip(traces, options)]
-        updated = edit_curves(self.owner, "Curve properties", options, effective)
-        if updated is not None:
-            self.save(kind, curves=appearance.curves | {trace.key: style for trace, style in zip(traces, updated)})
+        objects = [DataObject(trace.key, self.owner.rec.label, trace.cycle, trace.branch,
+                              trace.label or trace.branch or trace.kind, style, self._effective(trace, style),
+                              trace.kind in {"capacity", "efficiency", "average_voltage", "hysteresis"})
+                   for trace, style in zip(traces, options)]
+        if updates := edit_data(self.owner, objects, keys):
+            for target in dict.fromkeys(trace.kind for trace in traces if trace.key in updates):
+                appearance = self.appearance(target)
+                self.save(target, curves=appearance.curves | {t.key: updates[t.key] for t in traces
+                                                              if t.kind == target and t.key in updates})
 
     @staticmethod
     def _effective(trace, style):
@@ -327,11 +347,14 @@ class NativePlotTools:
     def menu(self, plot, traces, screen):
         menu = QMenu(self.owner)
         entries = self.entries(plot)
+        if entries:
+            menu.addAction("Data properties…", lambda: self.edit(entries[0].kind,
+                           [t.key for t in traces] if traces else [t.key for t in entries]))
+            menu.addAction("Axis properties…", lambda: self.edit_axis(plot, "x"))
         if traces:
             first = traces[0]
             keys = [t.key for t in traces]
             kind = first.kind
-            menu.addAction("Curve properties…", lambda: self.edit(kind, keys))
             partner = [t for t in entries if t.cycle is not None and t.cycle == first.cycle]
             if len(partner) > 1:
                 menu.addAction("Style both branches…", lambda: self.edit(kind, [t.key for t in partner]))
@@ -347,9 +370,14 @@ class NativePlotTools:
             menu.addAction("Copy all visible curves as XY columns",
                            lambda: self.copy(plot, [t for t in entries if t.item.isVisible()]))
             menu.addAction("Plot appearance…", lambda: self.edit_general(kind))
+        if entries:
+            from .reference_lines import reference_menu
+            kind = getattr(plot, "_trend_primary_kind", entries[0].kind)
+            reference_menu(menu, self.owner, plot, lambda: self.appearance(kind),
+                           lambda notes: self.save(kind, annotations=notes))
         menu.addAction("Copy plot image", lambda: QApplication.clipboard().setPixmap(plot.grab()))
-        menu.addAction("Pan", lambda: plot.getViewBox().setMouseMode(pg.ViewBox.PanMode))
-        menu.addAction("Rectangle zoom", lambda: plot.getViewBox().setMouseMode(pg.ViewBox.RectMode))
+        menu.addAction("Pan", lambda: self.owner.interaction.toggle("pan"))
+        menu.addAction("Rectangle zoom", lambda: self.owner.interaction.toggle("zoom"))
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
         if source in {"profiles", "differential", "waterfall", "capacity", "efficiency", "average_voltage",
@@ -360,8 +388,9 @@ class NativePlotTools:
 
     def edit_general(self, kind):
         current = self.appearance(kind)
-        result = edit_fields(self.owner, "Plot appearance", GENERAL_FIELDS, current.model_dump(),
-                             lambda fields: PlotAppearance.model_validate(current.model_dump() | fields), changed_only=True)
+        from .plot_properties import edit_appearance, interactive_appearance
+        plot = next((plot for plot in self.owner.plots if any(t.kind == kind for t in self.entries(plot))), None)
+        result = edit_appearance(self.owner, current, effective=interactive_appearance(plot, current) if plot else None)
         if result is not None:
             self.owner.rec.plot_appearance[self.appearance_key(kind)] = result
             self.refresh()

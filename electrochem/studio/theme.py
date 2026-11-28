@@ -12,6 +12,7 @@ identity when the theme changes and every step keeps 3:1 against the plot.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -341,11 +342,38 @@ def plain_axes(integer_bottom: bool = False) -> dict:
             self.autoSIPrefix = False
 
         tick_precision = None
+        tick_labels = {}
+        scientific_notation = False
+
+        def generateDrawSpecs(self, painter):
+            specs = super().generateDrawSpecs(painter)
+            options = getattr(self, "_cyclara_axis_options", None)
+            if specs is None or options is None or self.grid is not False:
+                return specs
+            line, ticks, text = specs
+            result = []
+            for pen, start, end in ticks:
+                span = end - start
+                length = abs(span.x()) + abs(span.y())
+                major = abs(length - options.length) < .1
+                if (options.show_major if major else options.show_minor) is False:
+                    continue
+                if not major and options.minor_width:
+                    pen = pg.mkPen(pen)
+                    pen.setWidthF(options.minor_width)
+                if not major and options.minor_length and length:
+                    end = start + span * (options.minor_length / length)
+                result.append((pen, start, end))
+            return line, result, text
 
         def tickStrings(self, values, scale, spacing):
-            if self.tick_precision is not None and not self.logMode:
-                return [f"{v * scale:.{self.tick_precision}f}" for v in values]
-            return super().tickStrings(values, scale, spacing)
+            if self.scientific_notation and not self.logMode:
+                labels = [f"{v * scale:.{self.tick_precision or 2}e}" for v in values]
+            elif self.tick_precision is not None and not self.logMode:
+                labels = [f"{v * scale:.{self.tick_precision}f}" for v in values]
+            else:
+                labels = super().tickStrings(values, scale, spacing)
+            return [self.tick_labels.get(str(float(v)), label) for v, label in zip(values, labels)]
 
         def updateAutoSIPrefix(self):
             self.autoSIPrefixScale = 1.0
@@ -366,12 +394,19 @@ def plain_axes(integer_bottom: bool = False) -> dict:
             return levels
 
         def tickStrings(self, values, scale, spacing):
-            return [str(int(round(v))) for v in values]
+            return [self.tick_labels.get(str(float(v)), str(int(round(v)))) for v in values]
 
     axes = {k: PlainAxis(k) for k in ("left", "bottom", "right", "top")}
     if integer_bottom:
         axes["bottom"] = IntegerAxis("bottom")
     return axes
+
+
+@lru_cache(maxsize=1)
+def publication_axis_defaults():
+    from ..plotting import JOURNALS, style
+
+    return style(JOURNALS["nature"])
 
 
 def style_plot(plot, t: Tokens | None = None, xlabel=None, ylabel=None):
@@ -386,16 +421,20 @@ def style_plot(plot, t: Tokens | None = None, xlabel=None, ylabel=None):
     pi = plot.getPlotItem() if hasattr(plot, "getPlotItem") else plot
     if hasattr(plot, "setBackground"):
         plot.setBackground(t.view)
-    pen = pg.mkPen(QColor(t.muted), width=1)
+    rules = publication_axis_defaults()
+    length = round(rules["xtick.major.size"] * 1.6)
+    length *= -1 if rules["xtick.direction"] == "in" else 1
+    pen = pg.mkPen(QColor(t.muted), width=rules["axes.linewidth"] * 1.6)
     for name in ("left", "bottom", "right", "top"):
         ax = pi.getAxis(name)
         ax.setPen(pen)
         ax.setTextPen(pg.mkPen(QColor(t.secondary)))
-        ax.setStyle(tickFont=font(TICK_PT, tabular=True), tickLength=5, tickTextOffset=4, autoExpandTextSpace=True)
-    pi.showAxis("right"); pi.showAxis("top")
+        ax.setStyle(tickFont=font(rules["xtick.labelsize"] * 1.6, tabular=True), tickLength=length,
+                    tickTextOffset=4, autoExpandTextSpace=True)
+    pi.showAxis("right", rules["axes.spines.right"]); pi.showAxis("top", rules["axes.spines.top"])
     for name in ("right", "top"):
         ax = pi.getAxis(name)
-        ax.setStyle(showValues=False, tickLength=5)
+        ax.setStyle(showValues=False, tickLength=length)
     pi.showGrid(x=True, y=True, alpha=0.10 if t.name == "light" else 0.14)
     lab = {"color": t.secondary, "font-size": f"{TITLE_PT * scale():.2f}pt", "font-family": FAMILY}
     titles = pi.__dict__.setdefault("_cyclara_titles", {})
@@ -539,7 +578,7 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
             path.moveTo(4, y); path.lineTo(20, y)
             x = 9 if y == 12 else 15
             path.moveTo(x, y - 2); path.lineTo(x, y + 2)
-    elif name in ("annotation", "cursor"):
+    elif name in ("annotation", "cursor", "crosshair"):
         path.moveTo(4, 6 if name == "annotation" else 12); path.lineTo(20, 6 if name == "annotation" else 12)
         path.moveTo(12, 6 if name == "annotation" else 4); path.lineTo(12, 20)
     elif name == "copy":

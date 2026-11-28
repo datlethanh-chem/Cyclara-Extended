@@ -38,6 +38,10 @@ class AxisOptions(Options):
     precision: int | None = Field(default=None, ge=0, le=12)
     logarithmic: bool = False
     scientific: bool = False
+    reversed: bool = False
+    line_color: Color | Literal[""] = ""
+    minor_length: int | None = Field(default=None, ge=1, le=20)
+    minor_width: float | None = Field(default=None, gt=0, le=5)
     font: str = ""
     font_size: int | None = Field(default=None, ge=6, le=36)
 
@@ -62,6 +66,7 @@ class AxisOptions(Options):
 
 
 class CurveOptions(Options):
+    draw: Literal["inherit", "line", "symbol", "both", "column"] = "inherit"
     color: Color | Literal[""] = ""
     width: float = Field(default=1.4, gt=0, le=20)
     line: Literal["default", "-", "--", ":", "-.", "none"] = "default"
@@ -85,6 +90,9 @@ class Annotation(Options):
     text: str = ""
     visible: bool = True
     style: Typography = Field(default_factory=Typography)
+    color: Color | Literal[""] = ""
+    line: Literal["-", "--", ":", "-."] = "--"
+    width: float = Field(default=1.0, gt=0, le=20)
 
     @model_validator(mode="after")
     def range_order(self):
@@ -97,6 +105,8 @@ class PlotAppearance(Options):
     x: AxisOptions = Field(default_factory=AxisOptions)
     y: AxisOptions = Field(default_factory=AxisOptions)
     top: AxisOptions = Field(default_factory=AxisOptions)
+    right: AxisOptions = Field(default_factory=AxisOptions)
+    trend_visibility: dict[str, bool] = Field(default_factory=dict)
     curves: dict[str, CurveOptions] = Field(default_factory=dict)
     show_excluded: bool = False
     publication_guides: bool = False
@@ -128,7 +138,20 @@ def curve_presentation(data, trace):
     if line == "default":
         line = trace.style if profile or trace.sd is not None else "none"
     filled = options.filled if options.filled is not None else (profile or trace.branch != "charge")
+    line, marker = drawing(options, line, marker)
     return options, options.color or trace.color, line, SYMBOLS[marker], filled, options.label or trace.legend
+
+
+def drawing(options, line, marker):
+    if options.draw in {"line", "both"} and line == "none":
+        line = "-"
+    elif options.draw in {"symbol", "column"}:
+        line = "none"
+    if options.draw in {"line", "column"}:
+        marker = "none"
+    elif options.draw in {"symbol", "both"} and marker == "none":
+        marker = "circle"
+    return line, marker
 
 
 def curve_effective(data, trace):

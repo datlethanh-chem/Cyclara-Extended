@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog
                                QWidget)
 
 from .panels import CompactLabel, Panel
-from .plot_controls import plot_button, plot_mouse_mode
+from .plot_controls import plot_button
 from .. import __author__, __url__, __version__, methods_text, origin_export, workflow
 from ..cycling import cycle_capacity
 from ..metadata import _raw_header, exported_from
@@ -716,11 +716,14 @@ class MainWindow(QMainWindow):
         head.addWidget(self.detach_button)
         head.addWidget(plot_button("focus", "Focus Plot", lambda: self.act["focus_plot"].trigger()))
         head.addWidget(plot_button("fit", "Fit plot", self.fit_view))
-        for icon, label, action in (("zoom", "Rectangle zoom", lambda: self._mouse_mode("zoom")),
-                                    ("pan", "Pan plots", lambda: self._mouse_mode("pan")),
-                                    ("cursor", "Inspect data", lambda: self._mouse_mode(None)),
-                                    ("properties", "Plot properties", self._plot_properties)):
-            head.addWidget(plot_button(icon, label, action))
+        self.interaction_buttons = {}
+        for icon, label, mode in (("zoom", "Rectangle zoom", "zoom"), ("pan", "Pan plots", "pan"),
+                                  ("cursor", "Inspect data", "inspect"), ("crosshair", "Crosshair guides", "guides")):
+            button = plot_button(icon, label, lambda _=False, mode=mode: self._mouse_mode(mode))
+            button.setCheckable(True)
+            self.interaction_buttons[mode] = button
+            head.addWidget(button)
+        head.addWidget(plot_button("properties", "Plot properties", self._plot_properties))
         self.stale = QLabel("Updating for your last answer: until it is done, plots and tables show your previous answers")
         self.stale.setProperty("role", "provisional")
         self.stale.setWordWrap(True)
@@ -740,6 +743,7 @@ class MainWindow(QMainWindow):
             w.detachRequested.connect(lambda kind: self.open_plot_window(kind or None))
             w.publicationRequested.connect(self.open_native_publication)
             w.plotAppearanceChanged.connect(self.update_plot_appearance)
+            w.interaction.changed.connect(self._sync_modes)
             if isinstance(w, EvolutionView):
                 w.configurationChanged.connect(self._refresh_plot_windows)
             if hasattr(w, "compositionRequested"):
@@ -967,6 +971,7 @@ class MainWindow(QMainWindow):
         for panel, title in self.PLOT_PANELS.items():
             act(f"panel_{panel}", title, "", lambda on, p=panel: self._set_panel(p, on), checkable=True)
         act("fit", "Fit the data in view", "A", lambda: self.fit_view())
+        act("end_interaction", "Exit plot interaction", "Esc", self._exit_plot_mode, palette=False)
         act("plot_origin", "Export plot to Origin…", "", lambda: self.export_plot_origin())
         act("tables", "Show the tables", "Ctrl+J", lambda on: self.toggle_tables(on), checkable=True)
         A["tables"].setChecked(True)
@@ -2178,6 +2183,7 @@ class MainWindow(QMainWindow):
             if self.stack.currentWidget() is self.studio and self.rec:
                 self.studio.show_record(self.rec)
         self._update_chrome()
+        self._sync_modes()
         self.project.changed()
 
     def _edit_composition(self, record=None):
@@ -2268,12 +2274,32 @@ class MainWindow(QMainWindow):
             self.comparison.settings.formats = formats or ("pdf",)
         self.project.changed()
 
+    def _sync_modes(self):
+        view = self.stack.currentWidget()
+        show = view in self.views
+        tools = getattr(view, "interaction", None)
+        for mode, button in self.interaction_buttons.items():
+            button.setVisible(show)
+            button.setChecked(bool(tools and (tools.guides if mode == "guides" else tools.mode == mode)))
+
     def _mouse_mode(self, mode):
         view = self.stack.currentWidget()
-        plots = (view.plot,) if view is self.comparison else getattr(view, "plots", ())
-        for plot in plots:
-            if plot.isVisible():
-                plot_mouse_mode(plot, mode)
+        if tools := getattr(view, "interaction", None):
+            if mode == "guides":
+                tools.set_guides(not tools.guides)
+            else:
+                tools.toggle(mode)
+            for child in (*getattr(view, "children_views", ()),
+                          *([view.raw] if hasattr(view, "raw") else [])):
+                child.interaction.set_mode(tools.mode)
+                child.interaction.set_guides(tools.guides)
+            self._sync_modes()
+
+    def _exit_plot_mode(self):
+        view = self.stack.currentWidget()
+        for item in (view, *getattr(view, "children_views", ()), *([view.raw] if hasattr(view, "raw") else [])):
+            if tools := getattr(item, "interaction", None):
+                tools.clear()
 
     def _plot_properties(self):
         view = self.stack.currentWidget()

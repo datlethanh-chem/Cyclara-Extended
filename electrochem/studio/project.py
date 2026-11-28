@@ -147,7 +147,7 @@ class Study(Model):
 class Appearance(Model):
     journal: str = "nature"
     formats: list[Format] = Field(default_factory=lambda: ["pdf", "svg", "png"])
-    palette: Literal["blues", "viridis", "okabe"] = "blues"
+    palette: str = "blues"
     ce_range: Literal["auto", "full"] = "auto"
     show_ce: bool = True
     dqde_units: Literal["au", "real"] = "au"
@@ -162,6 +162,15 @@ class Appearance(Model):
     publication_styles: dict[str, PlotAppearance] = Field(default_factory=dict)
     publication_axes: dict[str, ProfileAxes] = Field(default_factory=dict)
     page: PageOptions = Field(default_factory=PageOptions)
+
+    @field_validator("palette")
+    @classmethod
+    def known_palette(cls, key):
+        from ..palettes import PRESETS, custom_colors
+
+        if key not in PRESETS and not custom_colors(key):
+            raise ValueError("Unknown publication palette")
+        return key
 
     _journal = field_validator("journal")(Study.known_journal.__func__)
 
