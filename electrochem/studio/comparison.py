@@ -21,7 +21,7 @@ from .views import ref_text
 from .plot_cache import differential_curves
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
-from .plot_edit import (PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
+from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
                         safe_spacing, sd_bounds, visible_curve, visible_uncertainty)
 
 from .waterfall import Waterfall
@@ -41,6 +41,7 @@ PLOTS = {
     "waterfall": "dQ/dV waterfall",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
+REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate"}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
 BRANCHES = {"both": ("charge", "discharge"), "charge": ("charge",), "discharge": ("discharge",)}
 CURVES = {"profiles", "differential"}
@@ -73,6 +74,7 @@ class ComparisonSettings:
     profile_axes: ProfileAxes = field(default_factory=ProfileAxes)
     waterfall: Waterfall = field(default_factory=Waterfall)
     replicate_statistics: bool = False
+    group_styles: dict[str, CurveOptions] = field(default_factory=dict)
     rate: RateOptions = field(default_factory=RateOptions)
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
@@ -90,6 +92,7 @@ class ComparisonSettings:
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
+        data["group_styles"] = {key: value.model_dump(mode="json") for key, value in self.group_styles.items()}
         data["appearance"] = {key: value.model_dump(mode="json") for key, value in self.appearance.items()}
         return data
 
@@ -103,6 +106,8 @@ class ComparisonSettings:
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
             for key, member in fields.get("members", {}).items()
         }
+        fields["group_styles"] = {key: CurveOptions.model_validate(value)
+                                  for key, value in fields.get("group_styles", {}).items()}
         fields["appearance"] = {key: PlotAppearance.model_validate(value)
                                 for key, value in fields.get("appearance", {}).items()}
         if "formats" in fields:
@@ -144,6 +149,7 @@ class Series:
     offset: float = 0.
     rate_points: tuple[RatePoint, ...] = ()
     rate_summary: bool = False
+    default_symbol: str = "default"
 
     @property
     def key(self):
@@ -358,7 +364,8 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
             warnings.append("Retention uses each cell’s own discharge reference. See the comparison warnings and CSV.")
         if plot == "rate":
             series, stage_summary, rate_regions = rate_series(series, inputs, stage_summary, options, warnings)
-            if options.replicate_statistics and options.rate.mode != "summary":
+            if (options.replicate_statistics and options.rate.mode != "summary"
+                    and any(member.group.strip() for _, member, *_ in inputs)):
                 warnings.append("Rate replicates are aggregated from one stage result per cell in the stage summary mode.")
         elif options.replicate_statistics:
             stage_summary.extend(tuple(stage_group_rows(stage_summary)))
@@ -454,6 +461,9 @@ def _compose_profiles(traces, rec, run, axes, warnings):
 
 
 def group_color(group, options):
+    style = options.group_styles.get(group)
+    if style is not None and style.color:
+        return style.color
     colors = ("#117733", "#AA4499", "#332288", "#DDCC77", "#44AA99")
     names = sorted({member.group.strip() for member in options.members.values()} - {""})
     return colors[names.index(group) % len(colors)]
@@ -467,10 +477,11 @@ def _group_curves(series, options, warnings):
         means, sd, counts = zip(*(cycles.get(int(cycle), (None, None, 0)) for cycle in xs))
         y = np.asarray(means, dtype=float)
         if np.isfinite(y).any():
-            yield Series(f"group:{group}", f"{group} mean", group_color(group, options), "", "", None, branch, xs, y,
-                         style="--" if branch == "discharge" else "-", plot=options.plot,
+            style = options.group_styles.get(group, CurveOptions())
+            yield Series(f"group:{group}", style.label or f"{group} mean", group_color(group, options),
+                         "", "", None, branch, xs, y, style="--" if branch == "discharge" else "-", plot=options.plot,
                          point_numbers=np.full(len(xs), -1), excluded=np.zeros(len(xs), dtype=bool),
-                         group=group, sd=np.asarray(sd, dtype=float), contributors=counts)
+                         group=group, sd=np.asarray(sd, dtype=float), contributors=counts, default_symbol=style.symbol)
 
 
 def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settings, cycles):

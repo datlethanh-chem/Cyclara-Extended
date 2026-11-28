@@ -128,7 +128,8 @@ class PlotWindow(QMainWindow):
                 self._source_settings = current
                 self.view.set_settings(ComparisonSettings.from_dict(current))
         self.view.table.setEnabled(not self.linked)
-        for widget in (self.view.plot_picker, self.view.shared_cycles, self.view.apply_all_button, self.view.analysis_button):
+        for widget in (self.view.plot_picker, self.view.shared_cycles, self.view.apply_all_button,
+                       self.view.analysis_button, self.view.replicate_button, self.view.rate_setup_button):
             widget.setEnabled(not self.linked)
         if self.linked:
             self.view.basis.setEnabled(False)

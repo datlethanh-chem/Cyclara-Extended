@@ -21,7 +21,7 @@ from ..readers.profile import ImportProfile
 from .publication import GridOptions, PageOptions, StylePreset
 from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
-from .plot_edit import PlotAppearance
+from .plot_edit import CurveOptions, PlotAppearance
 from .quantitative import RateStage, validate_stages
 from .waterfall import Waterfall
 from .rate_plot import RateOptions
@@ -131,6 +131,7 @@ class Study(Model):
     profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
     waterfall: Waterfall = Field(default_factory=Waterfall)
     replicate_statistics: bool = False
+    group_styles: dict[str, CurveOptions] = Field(default_factory=dict)
     rate: RateOptions = Field(default_factory=RateOptions)
     extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
     extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None

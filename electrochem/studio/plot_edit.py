@@ -141,7 +141,7 @@ def curve_presentation(data, trace):
     """Resolve inherited line/marker styles once for both backends."""
     options = data.appearance.curves.get(trace.key) or CurveOptions()
     profile = data.plot in {"profiles", "differential", "waterfall", "voltage_time", "current_time"}
-    marker = options.symbol
+    marker = trace.default_symbol if options.symbol == "default" else options.symbol
     if marker == "default":
         marker = ("none" if profile else "circle" if data.plot in {"capacity", "rate"} or trace.branch == "charge" else "square")
     line = options.line

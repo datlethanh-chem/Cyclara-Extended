@@ -1,6 +1,5 @@
 """The interactive comparison tab."""
 
-import csv
 from dataclasses import replace
 from pathlib import Path
 from math import isfinite
@@ -20,15 +19,17 @@ from .panels import Panel
 from . import theme
 from .composition_controls import CompositionTopAxis, configure_axes, edit_axes
 from .differential_controls import edit_differential
-from .comparison import BASES, BRANCHES, CURVES, PLOTS, TIME_PLOTS, ComparisonSettings, Member, collect, write_csv
-from .quantitative import RateStage, validate_stages, write_rows
+from .comparison import (BASES, BRANCHES, CURVES, PLOTS, REPLICATE_PLOTS, TIME_PLOTS,
+                         ComparisonSettings, Member, collect, write_csv)
+from .comparison_setup import RateStageDialog, ReplicateDialog
+from .quantitative import write_rows
 from .strip import compress
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
                         branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing,
                         sd_bounds, visible_curve, visible_uncertainty)
 from .plot_clipboard import xy_columns
 from .rate_plot import RateOptions, band_sections, connections
-from .plot_controls import (ANNOTATION_FIELDS, GENERAL_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
+from .plot_controls import (ANNOTATION_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
                             edit_fields, plot_button)
 
 PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
@@ -160,10 +161,10 @@ class ComparisonView(QWidget):
         self.group_means.setCheckable(True)
         self.group_means.toggled.connect(self._set_group_means)
         for title, action in (
-            ("Assign cell to replicate group…", self._edit_group),
+            ("Replicate groups…", self._edit_group),
             ("Cell retention reference…", self._edit_reference),
             ("Common retention reference…", self._common_reference),
-            ("Rate stages…", self._edit_stages),
+            ("Configure rate stages…", self._edit_stages),
             ("Rate-stage summary…", lambda: self._results("Rate-stage summary", self.data().stage_summary)),
             ("Measure voltage or capacity…", self._edit_measurement),
             ("Measurement results…", lambda: self._results("Measurement results", self.data().extraction)),
@@ -198,12 +199,28 @@ class ComparisonView(QWidget):
         self.rate_picker.setAccessibleName("Rate capability coordinate")
         self.rate_metric = self._combo({"mean": "Mean capacity", "final": "Final-cycle capacity"})
         self.rate_metric.setAccessibleName("Rate stage summary statistic")
-        self.plot_toolbar.addWidget(self.rate_picker)
-        self.plot_toolbar.addWidget(self.rate_metric)
         self.plot_toolbar.addStretch()
         self.note = plot_button("info", "Processing details", self._show_processing)
         self.plot_toolbar.addWidget(self.note)
         layout.addLayout(self.plot_toolbar)
+
+        setup = QHBoxLayout()
+        self.replicate_button = QPushButton("Replicate groups…")
+        self.replicate_button.clicked.connect(self._edit_group)
+        self.rate_setup_button = QPushButton("Configure rate stages…")
+        self.rate_setup_button.clicked.connect(self._edit_stages)
+        for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric):
+            setup.addWidget(widget)
+        setup.addStretch()
+        self.setup_panel = QWidget()
+        self.setup_panel.setLayout(setup)
+        setup.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.setup_panel)
+        self.rate_hint = QLabel()
+        self.rate_hint.setTextFormat(Qt.PlainText)
+        self.rate_hint.setWordWrap(True)
+        self.rate_hint.hide()
+        layout.addWidget(self.rate_hint)
 
         self.plot = pg.PlotWidget(axisItems=theme.plain_axes() | {"top": CompositionTopAxis()})
         self.plot.setAccessibleName("Comparison overlay")
@@ -309,8 +326,14 @@ class ComparisonView(QWidget):
 
     def _show_rate_controls(self):
         rate = self.settings.plot == "rate"
+        supported = self.settings.plot in REPLICATE_PLOTS
+        self.setup_panel.setVisible(supported)
+        self.replicate_button.setVisible(supported)
+        self.rate_setup_button.setVisible(rate)
         self.rate_picker.setVisible(rate)
         self.rate_metric.setVisible(rate and self.settings.rate.mode == "summary")
+        if not rate:
+            self.rate_hint.hide()
 
     def _show_processing(self):
         from PySide6.QtWidgets import QPlainTextEdit
@@ -583,11 +606,29 @@ class ComparisonView(QWidget):
         self.note.setToolTip(detail)
         self.note.setAccessibleDescription(detail)
         self.note.setVisible(bool(warnings) or not data.series)
-        self.csv.setEnabled(bool(data.series))
-        self.figure.setEnabled(bool(data.series))
+        has_data = bool(data.series)
+        if data.rate is not None:
+            has_data = any(np.isfinite(trace.plotted_y).any() for trace in data.series)
+            self._show_rate_hint(data, has_data)
+        self.csv.setEnabled(has_data)
+        self.figure.setEnabled(has_data)
         configure_axes(self.plot, data.profile_axes, data.secondary, title=appearance.x.label or data.xlabel,
                        frame=appearance.frame == "full", fit=previous is None or previous.profile_axes != data.profile_axes)
         self.dataChanged.emit(data)
+
+    def _show_rate_hint(self, data, has_data):
+        members = [member for member in self.settings.members.values() if member.enabled]
+        if not members:
+            hint = "Enable a dataset to plot rate capability."
+        elif data.rate.mode != "actual" and not any(member.stages for member in members):
+            hint = "Add the experimental protocol with Configure rate stages to use this view."
+        elif not data.series and data.warnings:
+            hint = f"No rate data to plot. {data.warnings[0]}"
+        else:
+            hint = ("No measured capacity for the selected branches and cycles. Check the rate ranges, "
+                    "normalization, or Complete cycling history.")
+        self.rate_hint.setText(hint)
+        self.rate_hint.setVisible(not has_data)
 
     def _set_group_means(self, enabled):
         self.settings.replicate_statistics = enabled
@@ -623,12 +664,39 @@ class ComparisonView(QWidget):
         return None
 
     def _edit_group(self):
-        members = self._choose_members()
-        if members:
-            group, ok = QInputDialog.getText(self, "Replicate group", "Group name (empty for none)", text=members[0].group)
-            if ok:
-                members[0].group = group.strip()[:120]
-                self.redraw()
+        records = list(self.records())
+        if not records:
+            self.status.emit("Open a dataset first.")
+            return
+        current = self.data().appearance
+        dialog = ReplicateDialog(self, records, self.settings, current)
+        if not dialog.exec():
+            return
+        previous = {member.group.strip() for member in self.settings.members.values()} | self.settings.group_styles.keys()
+        names = {original: name for name, original in dialog.original.items() if original is not None}
+        for key, group in dialog.assignments.items():
+            self.settings.members[key].group = group
+        self.settings.group_styles = dialog.styles
+        self.settings.replicate_statistics = dialog.enabled.isChecked()
+        if edits := dialog.display_changes():
+            for key in sorted(REPLICATE_PLOTS):
+                appearance = self.settings.appearance.get(key, PlotAppearance())
+                statistics = appearance.statistics.model_copy(update=edits)
+                if statistics != appearance.statistics:
+                    self.settings.appearance[key] = appearance.model_copy(update={"statistics": statistics})
+        for key, appearance in self.settings.appearance.items():
+            curves = {}
+            for trace, style in appearance.curves.items():
+                dataset, *parts = trace.rsplit("/", 3)
+                group = dataset.removeprefix("group:")
+                if dataset.startswith("group:") and group in previous and group:
+                    if group not in names:
+                        continue
+                    trace = "/".join((f"group:{names[group]}", *parts))
+                curves[trace] = style
+            if curves != appearance.curves:
+                self.settings.appearance[key] = appearance.model_copy(update={"curves": curves})
+        self.redraw()
 
     def _edit_reference(self):
         members = self._choose_members()
@@ -644,42 +712,17 @@ class ComparisonView(QWidget):
             self.redraw()
 
     def _edit_stages(self):
-        members = self._choose_members(shared=True)
-        if not members:
+        records = list(self.records())
+        if not records:
+            self.status.emit("Open a dataset first.")
             return
-        text, ok = QInputDialog.getMultiLineText(
-            self, "Rate stages",
-            "One CSV row per stage: start,end,label[,shade,boundaries,position,color,matching ID,label fraction]. "
-            "Use the same ID across cells for a corresponding stage. Blank IDs match by protocol position and rate label. "
-            "Label fraction ranges from 0 (left) to 1 (right); .5 centers it.",
-            "\n".join(f"{stage.start},{stage.end},{self._csv_label(stage.label)},"
-                      f"{int(stage.shade)},{int(stage.boundaries)},{stage.position},{stage.color},"
-                      f"{stage.match_id},{stage.label_fraction:g}" for stage in members[0].stages))
-        if not ok:
-            return
-        try:
-            stages = []
-            for row in csv.reader(text.splitlines(), skipinitialspace=True, strict=True):
-                if not row:
-                    continue
-                if not 3 <= len(row) <= 9 or any(flag not in {"0", "1"} for flag in row[3:5]):
-                    raise ValueError("Each row needs start cycle, end cycle, label and valid optional settings.")
-                start, end, label, shade, boundaries, position, color, match_id, fraction = (
-                    row + ["1", "1", "top", "", "", ".5"][len(row) - 3:])
-                stages.append(RateStage(start=int(start), end=int(end), label=label, shade=shade == "1",
-                                        boundaries=boundaries == "1", position=position, color=color,
-                                        match_id=match_id, label_fraction=float(fraction or ".5")))
-            validate_stages(stages)
-        except (ValueError, csv.Error) as exc:
-            QMessageBox.warning(self, "Invalid rate stage", str(exc))
-            return
-        for member in members:
-            member.stages = list(stages)
-        self.redraw()
 
-    @staticmethod
-    def _csv_label(label):
-        return '"' + label.replace('"', '""') + '"'
+        def apply(changes):
+            for key, stages in changes.items():
+                self.settings.members[key].stages = stages
+            self.redraw()
+
+        RateStageDialog(self, records, self.settings.members, apply).exec()
 
     def _edit_measurement(self):
         self.plot_picker.setCurrentIndex(self.plot_picker.findData("profiles"))
@@ -938,7 +981,7 @@ class ComparisonView(QWidget):
             self._change_appearance(**fields)
 
         edit_data(self, objects, tuple(trace.key for trace in traces), preview=apply,
-                  statistics=data.appearance.statistics if data.statistics_available else None)
+                  statistics=data.appearance.statistics if data.plot in REPLICATE_PLOTS else None)
 
     def _copy_xy(self, traces):
         data = self.data()

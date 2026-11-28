@@ -4,7 +4,7 @@ from typing import Literal
 
 import numpy as np
 
-from .plot_edit import Options
+from .plot_edit import CurveOptions, Options
 from .quantitative import stage_group_rows
 
 
@@ -31,7 +31,7 @@ def stage_matches(inputs, warnings):
 
     reference = next(((label, member.stages) for _, member, label, *_ in inputs if member.stages), None)
     if reference is None:
-        warnings.append("Define rate stages under Analysis to use stage alignment or the stage summary.")
+        warnings.append("Use Configure rate stages to define the protocol for stage alignment or the stage summary.")
         return {}, ()
     name, stages = reference
     reference_keys = {key(i, stage): (i, stage) for i, stage in enumerate(stages, 1)}
@@ -73,7 +73,9 @@ def rate_series(series, inputs, summaries, options, warnings):
     from .comparison import Series, group_color
 
     mode = options.rate.mode
-    matched, stages = stage_matches(inputs, warnings)
+    matched, stages = {}, ()
+    if mode != "actual" or any(member.stages for _, member, *_ in inputs):
+        matched, stages = stage_matches(inputs, warnings)
     by_dataset = {rec.dataset_id: member.stages for rec, member, *_ in inputs}
     summaries = [dict(row, aligned_stage=matched.get((row["dataset_id"], row["stage"]))) for row in summaries]
     cells = {}
@@ -113,7 +115,8 @@ def rate_series(series, inputs, summaries, options, warnings):
             sd = np.array([row[f"{metric}_sd"] for row in values], dtype=float) if mean else None
             count = "n_cells" if options.rate.metric == "mean" else "n_final_cells"
             group = values[0]["group"]
-            label = f"{group} mean" if mean else source.label
+            style = options.group_styles.get(group, CurveOptions()) if mean else CurveOptions()
+            label = (style.label or f"{group} mean") if mean else source.label
             color = group_color(group, options) if mean else source.color
             points = tuple(RatePoint(row["end_cycle"] if not mean and options.rate.metric == "final" else None,
                                      row["stage"], stages[row["aligned_stage"] - 1].match_id or str(row["aligned_stage"]),
@@ -122,7 +125,8 @@ def rate_series(series, inputs, summaries, options, warnings):
             traces.append(Series(identity, label, color, "" if mean else source.source, "" if mean else source.sha256,
                                  None, branch, xs, y, plot="rate", excluded=np.zeros(len(xs), dtype=bool),
                                  point_numbers=np.full(len(xs), -1), group=group, sd=sd, rate_points=points, rate_summary=True,
-                                 contributors=tuple(row[count] for row in values) if mean else ()))
+                                 contributors=tuple(row[count] for row in values) if mean else (),
+                                 default_symbol=style.symbol))
     regions = tuple((stage.model_copy(update={"start": index, "end": index}), stage.label)
                     for index, stage in enumerate(stages, 1))
     return traces, summaries, regions
