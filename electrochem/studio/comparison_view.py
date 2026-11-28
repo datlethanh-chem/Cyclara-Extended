@@ -27,7 +27,7 @@ from .strip import compress
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
                         branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing,
                         sd_bounds, visible_curve, visible_uncertainty)
-from .plot_clipboard import xy_columns
+from .plot_clipboard import comparison_columns
 from .rate_plot import RateOptions, band_sections, connections
 from .plot_controls import (ANNOTATION_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
                             edit_fields, plot_button)
@@ -984,11 +984,9 @@ class ComparisonView(QWidget):
                   statistics=data.appearance.statistics if data.plot in REPLICATE_PLOTS else None)
 
     def _copy_xy(self, traces):
-        data = self.data()
-        curves = [(trace.legend, trace.x, trace.plotted_y) for trace in traces]
-        if curves:
-            QApplication.clipboard().setText(xy_columns(curves, data.xlabel, data.ylabel))
-            self.status.emit("Copied plotted XY columns")
+        if text := comparison_columns(self.data(), traces):
+            QApplication.clipboard().setText(text)
+            self.status.emit("Copied plotted columns")
 
     def _copy_visible(self):
         data = self.data()
