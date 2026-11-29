@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from ..scientific_text import qt_text
 from .capacity_regions import REGION_METRICS, stacks
 from .panels import Panel
 from . import theme
@@ -210,8 +209,9 @@ class ComparisonView(QWidget):
         self.plot.setAccessibleName("Comparison overlay")
         self.interaction.register(self.plot)
         self.interaction.changed.connect(self._interaction_changed)
-        self.legend = self.plot.addLegend(colCount=2)
-        self.legend.setToolTip("Click to toggle, double-click to isolate or show all, right-click for properties")
+        from .legend_item import plot_legend
+        self.legend = plot_legend(self.plot)
+        self.legend.setToolTip("Click an entry to toggle a curve. Drag the box or its corner, and right-click the frame for legend properties.")
         layout.addWidget(self.plot, 1)
         self.cursor = QLabel("Move over the plot to inspect data.")
         self.cursor.setTextFormat(Qt.PlainText)
@@ -550,16 +550,9 @@ class ComparisonView(QWidget):
             self.plot.setBackground(appearance.background)
         if appearance.grid is not None:
             self.plot.showGrid(x=appearance.grid, y=appearance.grid, alpha=0.15)
-        self.legend.setVisible(appearance.legend != "hidden")
-        self.legend.setBrush(pg.mkBrush(QColor(appearance.background or theme.tokens().view)))
-        self.legend.setPen(pg.mkPen(theme.tokens().line))
         self.legend.setLabelTextColor(theme.tokens().ink)
         self.legend.setLabelTextSize(f"{appearance.legend_font_size or appearance.font_size or 9}pt")
         draw_legend_title(self.legend, appearance)
-        right = appearance.legend.endswith("right")
-        lower = appearance.legend.startswith("lower")
-        corner = (int(right), int(lower))
-        self.legend.anchor(corner, corner, (-10 if right else 10, -10 if lower else 10))
         self._stacks = stacked = stacks(data) if data.stack_regions else {}
         for trace in legend_series(data):
             options, color, line, (marker, _), filled, label = curve_presentation(data, trace)
@@ -644,6 +637,8 @@ class ComparisonView(QWidget):
                     sample = pg.PlotDataItem([], [], pen=None, symbol="o", symbolPen=pg.mkPen(shade),
                                              symbolBrush=shade if branch == "discharge" else None)
                     self._add_legend_entry(sample, branch.capitalize(), group, appearance.font)
+        self.legend.configure(appearance, lambda value: self._change_appearance(legend_layout=value),
+                              lambda: self._edit_general("Legend"))
         self._draw_annotations(appearance)
         self._draw_analysis(data)
         if (previous is None or previous.plot != data.plot or previous.xlabel != data.xlabel
@@ -1014,7 +1009,7 @@ class ComparisonView(QWidget):
         self._change_appearance(x=app.x.model_copy(update={"low": None, "high": None}),
                                 y=app.y.model_copy(update={"low": None, "high": None}))
 
-    def _edit_general(self):
+    def _edit_general(self, tab=None):
         from .plot_properties import edit_appearance, interactive_appearance
         current = self.data().appearance
         def apply(value):
@@ -1022,10 +1017,11 @@ class ComparisonView(QWidget):
             self.appearanceEdited.emit()
             self.refresh(True)
 
-        edit_appearance(self, current, effective=interactive_appearance(self.plot, current), preview=apply)
+        edit_appearance(self, current, effective=interactive_appearance(self.plot, current), preview=apply,
+                        entries=self.legend.entry_names, tab=tab)
 
     def _add_legend_entry(self, item, label, traces, font=""):
-        self.legend.addItem(item, qt_text(label))
+        self.legend.add_entry(item, label)
         sample, caption = self.legend.items[-1]
         from .plot_properties import apply_legend_text
         apply_legend_text(self.legend, caption, label, self.data().appearance)

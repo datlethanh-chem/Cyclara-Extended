@@ -109,7 +109,9 @@ def build_page(page, journal):
     panels = list(axes.flat)
     if page.dual_ce:
         panels.append(panels[0].twinx())
-    legend_entries = {}
+    from .legend_layout import legend_entries, mpl_legend
+
+    shared = {}
     for i, (axis, data) in enumerate(zip(panels, page.panels)):
         build_figure(data, journal, ax=axis, panel=True)
         axis._cyclara_panel = i
@@ -123,13 +125,13 @@ def build_page(page, journal):
             decorate(title, label, **data.appearance.panel_style.model_dump())
         if layout.shared_legend or page.dual_ce:
             if axis.get_legend() is not None:
-                for handle, label in zip(*axis.get_legend_handles_labels()):
+                for handle, label in legend_entries(axis.get_legend()):
                     # Same label with a different marker or color still needs its own key.
                     key = (label, str(getattr(handle, "get_color", lambda: None)()),
                            str(getattr(handle, "get_marker", lambda: None)()),
                            str(getattr(handle, "get_linestyle", lambda: None)()),
                            str(getattr(handle, "get_markerfacecolor", lambda: None)()))
-                    legend_entries.setdefault(key, (handle, label))
+                    shared.setdefault(key, (handle, label))
                 axis.get_legend().remove()
     for axis in panels[len(page.panels):]:
         fig.delaxes(axis)
@@ -156,18 +158,10 @@ def build_page(page, journal):
             else:
                 fig.text(.01, .005, f"{side.upper()} axes kept independent: incompatible quantities, scales or limits.",
                          fontsize=6)
-    if legend_entries:
-        handles, labels = zip(*legend_entries.values())
+    if shared:
         style = page.panels[0].appearance
-        if page.dual_ce:
-            legend = panels[0].legend(handles, labels, loc="best")
-        else:
-            legend = fig.legend(handles, labels, loc="outside lower center", ncols=min(4, len(handles)))
-        legend.set_title(style.legend_title)
-        for text in (*legend.get_texts(), legend.get_title()):
-            key = text.get_text()
-            text._cyclara_legend_key = key
-            decorate(text, style.legend_labels.get(key, key), **style.legend_style.model_dump())
+        defaults = {"loc": "best"} if page.dual_ce else {"loc": "outside lower center", "ncols": min(4, len(shared))}
+        mpl_legend(panels[0], list(shared.values()), style, defaults, figure=not page.dual_ce)
     return fig
 
 
@@ -210,6 +204,8 @@ def click_targets(fig):
         texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
                   _text_values(artist)) for artist, kind, key in artists
                  if artist.get_visible() and artist.get_text()]
+        texts[:0] = [("legend_box", None, tuple(legend.get_window_extent(renderer).extents / np.tile(scale, 2)), {})
+                     for legend in legends if legend.get_visible()]
         axes = effective_axes(axis, legends)
         targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets
@@ -235,24 +231,27 @@ def effective_axes(axis, legends):
         major = mpl_axis.majorTicks[0]
         minor = mpl_axis.minorTicks[0]
         ticks_side = "tick1line" if primary in {"left", "bottom"} else "tick2line"
-        major_line, minor_line = getattr(major, ticks_side), getattr(minor, ticks_side)
+        outer_side = "tick2line" if ticks_side == "tick1line" else "tick1line"
+
+        def stroke(spine, line):
+            major_line, minor_line = getattr(major, line), getattr(minor, line)
+            return {"axis_width": spine.get_linewidth(), "major_width": major_line.get_markeredgewidth(),
+                    "minor_width": minor_line.get_markeredgewidth(), "line_color": to_hex(spine.get_edgecolor()),
+                    "length": major_line.get_markersize(), "minor_length": minor_line.get_markersize(),
+                    "direction": major.get_tickdir(),
+                    "show_major": mpl_axis.get_visible() and major_line.get_visible(),
+                    "show_minor": mpl_axis.get_visible() and len(mpl_axis.get_minorticklocs()) > 0 and minor_line.get_visible()}
+
         axes[side] = {
             "text_style": {key: value for key, value in titles.items() if key != "text"},
             "tick_style": {key: value for key, value in _text_values(ticks[0]).items() if key != "text"} if ticks else {},
             "label": titles["text"], "limits": limits, "low": min(limits), "high": max(limits),
             "interval": float(interval[0]) if len(interval) and mpl_axis.get_scale() == "linear" and interval[0] > 0 else None,
             "minor_interval": _minor_interval(mpl_axis), "scale": mpl_axis.get_scale(),
-            "axis_width": spine.get_linewidth(), "major_width": major_line.get_markeredgewidth(),
-            "minor_width": minor_line.get_markeredgewidth(),
-            "line_color": to_hex(spine.get_edgecolor()),
-            "length": major_line.get_markersize(), "minor_length": minor_line.get_markersize(),
-            "direction": major.get_tickdir(),
+            **stroke(spine, ticks_side),
+            "opposite_style": stroke(target.spines[opposite], outer_side),
             "show_title": mpl_axis.get_visible() and mpl_axis.label.get_visible(),
             "show_labels": mpl_axis.get_visible() and bool(ticks),
-            "show_major": mpl_axis.get_visible() and any(t.tick1line.get_visible() or t.tick2line.get_visible()
-                                                         for t in mpl_axis.majorTicks),
-            "show_minor": mpl_axis.get_visible() and any(t.tick1line.get_visible() or t.tick2line.get_visible()
-                                                         for t in mpl_axis.minorTicks),
             "show_spine": spine.get_visible(), "show_opposite": target.spines[opposite].get_visible(),
         }
     if legends:

@@ -130,6 +130,26 @@ def _axis(dimension, side, config, *, opposite=False):
         yield f"{scale}.minorTicks=0;"
     elif interval and (minor := config.get("minor_interval")) and not logarithmic:
         yield f"{scale}.minorTicks={max(0, round(interval / minor) - 1)};"
+    yield from _axis_stroke(axis, config)
+    axis_bit, other_bit = (2, 1) if second else (1, 2)
+    show = axis_bit if config.get("show_spine") is not False else 0
+    outer = other_bit if config.get("show_opposite", opposite) else 0
+    yield f"{scale}.showAxes={show | outer}; {scale}.showLabels={axis_bit if config.get('show_labels') is not False else 0};"
+    if outer:
+        outer_axis = scale if second else scale + "2"
+        # A frame spine uses the same stroke scale as its primary axis.
+        # An actual opposite-side tick configuration can override it.
+        mirror = {"show_major": False, "show_minor": False} | config.get("opposite_style", {})
+        yield from _axis_stroke(outer_axis, config | mirror)
+    if config.get("scientific"):
+        yield f"{axis}.label.numFormat=2;"
+    if config.get("precision") is not None:
+        yield f"{axis}.label.decPlaces={config['precision']};"
+    yield from _font(f"{axis}.label", config.get("tick_style", {}), ticks=True)
+
+
+
+def _axis_stroke(axis, config):
     if "direction" in config or "show_major" in config or "show_minor" in config:
         major = {"in": 1, "out": 2, "inout": 3}.get(config.get("direction"), 1)
         ticks = (major if config.get("show_major") is not False else 0)
@@ -144,15 +164,6 @@ def _axis(dimension, side, config, *, opposite=False):
             yield f"{axis}.{prop}={value:.12g};"
     if config.get("line_color"):
         yield f"{axis}.color={_color(config['line_color'])};"
-    axis_bit, other_bit = (2, 1) if second else (1, 2)
-    show = axis_bit if config.get("show_spine") is not False else 0
-    outer = other_bit if config.get("show_opposite", opposite) else 0
-    yield f"{scale}.showAxes={show | outer}; {scale}.showLabels={axis_bit if config.get('show_labels') is not False else 0};"
-    if config.get("scientific"):
-        yield f"{axis}.label.numFormat=2;"
-    if config.get("precision") is not None:
-        yield f"{axis}.label.decPlaces={config['precision']};"
-    yield from _font(f"{axis}.label", config.get("tick_style", {}), ticks=True)
 
 
 _MARKERS = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "d": 5, "*": 18, "x": 7, "+": 6, "h": 17}
@@ -196,10 +207,11 @@ def _style_plot(plot, index, style, code, marker, line, *, error_only=False):
 
 def _format_layer(layer, bounds, background=None):
     yield f"layer -s {layer};"
-    if bounds:
-        x, y, w, h = bounds
-        yield f"layer.unit=1; layer {100*w:.8g} {100*h:.8g} {100*x:.8g} {100*(1-y-h):.8g};"
-        yield "layer -f1;"
+    x, y, w, h = bounds or (.16, .18, .70, .68)
+    # LabTalk layer coordinates are percentages of the page, from its top left.
+    yield "layer.fixed=1; layer.scale=1;"
+    yield f"layer.unit=1; layer.left={100*x:.8g}; layer.top={100*(1-y-h):.8g};"
+    yield f"layer.width={100*w:.8g}; layer.height={100*h:.8g};"
     if background:
         yield f"layer.color={_color(background)};"
 
@@ -239,10 +251,27 @@ def _legend(graph, entries):
     yield "label -r legend;"
     if graph.get("legend") == "hidden" or not entries:
         return
+    box = graph.get("legend_layout", {})
+    columns = box.get("columns") or graph.get("legend_columns", 1)
+    breaks = set(box.get("breaks", ()))
+    entry_lines = []
+    if breaks:
+        row = []
+        for key, entry in entries:
+            row.append(entry)
+            if len(row) >= columns or key in breaks:
+                entry_lines.append(r"\sc\sc\sc".join(row))
+                row = []
+        if row:
+            entry_lines.append(r"\sc\sc\sc".join(row))
+    else:
+        entry_lines = [entry for _, entry in entries]
     if graph.get("legend_title"):
-        entries = [_text(graph["legend_title"]), *entries]
-    text = "%(CRLF)".join(entries)
-    if graph.get("legend_anchor") and graph.get("bounds"):
+        entry_lines.insert(0, _text(graph["legend_title"]))
+    text = "%(CRLF)".join(entry_lines)
+    if box.get("left") is not None or box.get("top") is not None:
+        loc = tuple(box.get(key) if box.get(key) is not None else 3 for key in ("left", "top"))
+    elif graph.get("legend_anchor") and graph.get("bounds"):
         left, top = graph["legend_anchor"]
         x, y, w, h = graph["bounds"]
         loc = (100 * (left - x) / w, 100 * (y + h - top) / h)
@@ -251,8 +280,11 @@ def _legend(graph, entries):
             graph.get("legend"), (5, 5))
     yield f'label -s -p {loc[0]:.8g} {loc[1]:.8g} -n legend "{text}";'
     yield from _font("legend", graph.get("legend_style", {}))
-    if graph.get("legend_columns", 1) > 1:
-        yield f'label -al {graph["legend_columns"]};'
+    if columns > 1 and not breaks:
+        yield f"label -al {columns};"
+    yield f"legend.border.type={int(box.get('border', False))};"
+    if box.get("background"):
+        yield f"legend.background={_color(box['background'])};"
 
 
 def _optional(commands):
@@ -294,7 +326,6 @@ def _plot_page(page, graphs, sheets, number):
     layer_keys.remove(first_key)
     layer_keys.insert(0, first_key)
     layers = {key: i for i, key in enumerate(layer_keys, 1)}
-    yield f'type "Cyclara: building {_text(page["name"])}";'
 
     count_plots = 0
 
@@ -315,6 +346,7 @@ def _plot_page(page, graphs, sheets, number):
         if count_plots == 1:
             # Start from a known worksheet so a failed plot cannot reuse the
             # previously active graph. The XY range itself is fully qualified.
+            yield f'if (exist({book}$) != 2) {{ type "Cyclara: figure worksheet unavailable."; }} else {{'
             yield f"win -a %({book}$);"
             yield "cyBefore$=page.name$;"
             yield from _optional((command + ";",))
@@ -325,6 +357,7 @@ def _plot_page(page, graphs, sheets, number):
             yield f"if ({index} == 0) {{"
             yield f'  type "Cyclara: could not start graph {_text(page["name"])}.";'
             yield "} else {"
+            yield "cyBuilt=1;"
             for level, (frame, axis) in enumerate(layer_keys[1:], 2):
                 parent = layers[frame, 0]
                 if axis == 0 or parent >= level:
@@ -342,7 +375,7 @@ def _plot_page(page, graphs, sheets, number):
             yield f"  win -a %(cyGraph$); layer -s {layer}; layer -c;"
             yield f"  if (count < {index}) {{ {index}=0; }};"
             yield "};"
-            yield f'if ({index} == 0) {{ type "Cyclara: could not create plot {count_plots}."; }};'
+            yield f'if ({index} == 0) {{ cyMissing=1; type "Cyclara: could not create plot {count_plots}."; }};'
         return plot, index
 
     refs, styles, bands = {}, [], []
@@ -358,6 +391,9 @@ def _plot_page(page, graphs, sheets, number):
             refs.setdefault((panel, j), high)
             bands.append((key, high, low, band))
 
+    yield f"if (page.nLayers == {len(layers)}) {{"
+    yield from _optional(_format_geometry(page, graphs, layers))
+    yield "};"
     for level in layers.values():
         yield f"if (page.nLayers >= {level}) {{ layer -s {level}; layer -a; layer -c; }};"
     for key, (plot, index), stroke, code, marker, line, error_only in styles:
@@ -399,16 +435,20 @@ def _plot_page(page, graphs, sheets, number):
             _, marker, line = _curve_plot(curve)
             key = (label, stroke["color"], marker, line, stroke.get("filled"))
             level = layers[panel, curve["layer"]]
-            entries.append((curve.get("legend_order", 0), key, rf"\l({level}.$({index})) " + label))
+            entries.append((curve.get("legend_order", 0), key,
+                            (curve.get("legend_key", curve["label"]), rf"\l({level}.$({index})) " + label)))
         legends.append(sorted(entries, key=lambda entry: entry[0]))
 
     yield f"if (page.nLayers == {len(layers)}) {{"
     yield from _optional(_format_page(page, graphs, layers, legends))
+    yield from _optional(("page -fit -m 0.05;",))
+    yield "if (cyMissing == 0) { cyBuilt=2; };"
+    yield "};"
     yield "};"
     yield "};"
 
 
-def _format_page(page, graphs, layers, legends):
+def _format_geometry(page, graphs, layers):
     yield f'page.label$="{_text(page["name"])}"; page.title=1;'
     yield "page.connect=0;"
     if page.get("width_mm"):
@@ -416,18 +456,29 @@ def _format_page(page, graphs, layers, legends):
     if "background" in page:
         color = _color(page["background"]) if page["background"] else "0"
         yield f"page.basecolor={color};"
+    for panel, graph in enumerate(graphs):
+        layer = layers[panel, 0]
+        yield from _format_layer(layer, graph.get("bounds"), graph.get("background"))
+        if right := layers.get((panel, 1)):
+            yield from _format_layer(right, graph.get("bounds"))
+            yield f"layer.link={layer}; layer.color=0;"
+        if top := layers.get((panel, 2)):
+            yield from _format_layer(top, graph.get("bounds"))
+            yield "layer.link=0; layer.color=0;"
+
+
+def _format_page(page, graphs, layers, legends):
     for panel, (graph, entries) in enumerate(zip(graphs, legends)):
         layer = layers[panel, 0]
         right, top_level = layers.get((panel, 1)), layers.get((panel, 2))
-        # Use the actual panel layer numbers, including secondary-only charts.
-        yield from _format_layer(layer, graph.get("bounds"), graph.get("background"))
         yield f"layer -s {layer};"
         if graph.get("grid") is not None:
             value = int(graph["grid"])
             yield f"layer.x.showGrids={value}; layer.y.showGrids={value};"
         frame = graph.get("frame") == "full"
-        yield from _axis("x", "xb", graph["x"], opposite=frame and "top" not in graph)
-        yield from _axis("y", "yl", graph["y"], opposite=frame and "right" not in graph)
+        x, y = graph["x"], graph["y"]
+        yield from _axis("x", "xb", x if not top_level else x | {"show_opposite": False}, opposite=frame)
+        yield from _axis("y", "yl", y if not right else y | {"show_opposite": False}, opposite=frame)
         if graph.get("title"):
             yield from _note("cyTitle", graph["title"], "-p 45 -6", graph.get("title_style", {}))
         if graph.get("panel_label"):
@@ -438,21 +489,19 @@ def _format_page(page, graphs, layers, legends):
             yield from _legend(graph, [entry for _, _, entry in entries])
         yield from _annotations(graph, graph.get("annotations", []))
         if right:
-            yield from _format_layer(right, graph.get("bounds"))
-            yield f"layer.link={layer}; layer.color=0;"
+            yield f"layer -s {right};"
             yield "layer.x.showAxes=0; layer.x.showLabels=0;"
             yield 'label -xb "";'
             yield f"layer.x.from=layer{layer}.x.from; layer.x.to=layer{layer}.x.to;"
-            yield from _axis("y", "yr", graph["right"])
+            yield from _axis("y", "yr", graph["right"] | {"show_opposite": False})
             yield "label -r legend;"
             yield from _annotations({}, graph.get("right_annotations", []))
         if top_level:
             top = graph["top"]
-            yield from _format_layer(top_level, graph.get("bounds"))
-            yield "layer.link=0; layer.color=0;"
+            yield f"layer -s {top_level};"
             yield "layer.y.showAxes=0; layer.y.showLabels=0;"
             yield 'label -yl "";'
-            yield from _axis("x", "xt", top)
+            yield from _axis("x", "xt", top | {"show_opposite": False})
             if not top.get("limits"):
                 slope, intercept = top["slope"], top["intercept"]
                 yield f"cyEnd=layer{layer}.x.from*({slope})+({intercept});"
@@ -474,7 +523,7 @@ def write(folder, spec):
     """Use the same CSV indices, units and graph metadata as the Python builder."""
     # A publication page supersedes template graphs from the accompanying
     # analysis export. Its legacy worksheets are still available below.
-    legacy = () if spec.get("pages") else _legacy_charts(folder, spec)
+    legacy = () if spec.get("pages") or "unavailable_figures" in spec else _legacy_charts(folder, spec)
     graphs = [*legacy, *spec.get("graphs", [])]
     tables = {g["worksheet"]: g for g in graphs}
     for entry in spec.get("result_tables", []):
@@ -494,13 +543,14 @@ def write(folder, spec):
             continue
         sheet = sheets[filename] = f"cyBook{i}"
         lines.extend(("", f'// Worksheet: {filename}', f'cyFile$=cyRoot$+"{filename}";',
-                      f'if (exist(cyFile$) < 0) {{ type "Cyclara: cannot find {filename}. Check the CSV folder argument."; return 0; }};',
+                      f'string {sheet}$="";',
+                      f'if (exist(cyFile$) < 0) {{ type "Cyclara: cannot find {filename}. Check the CSV folder argument."; }} else {{',
                       f'newbook name:="{_text(table["name"])}" option:=lname sheet:=1 chkname:=0;',
                       'impASC fname:=cyFile$ options.FirstMode:=0 options.sparklines:=0 options.FileStruct.DataStruct:=1 '
                       'options.FileStruct.Delimiter:=1 options.FileStruct.NumSep:=1 options.Hdr.MainHdrLns:=3 '
                       'options.Hdr.AutoSubHdr:=0 options.Hdr.SubHdrLns:=0 options.Names.AutoNames:=0 '
                       'options.Names.FNameToSht:=0 options.Names.FNameToBk:=0;',
-                      f"string {sheet}$=page.name$;"))
+                      f"{sheet}$=page.name$;"))
         designation = list(table.get("designations", "n"*len(names)))
         for graph in graphs:
             if graph["worksheet"] == filename and "designations" not in graph:
@@ -515,15 +565,31 @@ def write(folder, spec):
             prefix = f"wks.col{j}"
             lines.extend((f'{prefix}.lname$="{_text(name)}"; {prefix}.unit$="{_text(unit)}";',
                           f'{prefix}.comment$="{_text(comment)}"; {prefix}.type={dict(x=4, y=1, e=3, n=2)[axis]};'))
+        lines.append("};")
     pages = list(spec.get("pages", []))
     arranged = {name for page in pages for name in page["graphs"]}
     by_sheet = {graph["worksheet"]: graph for graph in graphs}
     # Multiple legacy graphs may share one table. Retain their independent views.
     plan = [({"name": graph["name"]}, [graph]) for graph in graphs if graph["worksheet"] not in arranged]
     plan.extend((page, [by_sheet[name] for name in page["graphs"]]) for page in pages)
+    plan = [(page, charts) for page, charts in plan if any(g["make_graph"] for g in charts)]
+    sections = []
+    lines.append("int cyBuilt, cyMissing; int cySuccess=0, cyPartial=0, cyFailed=0;")
     for i, (page, charts) in enumerate(plan, 1):
-        lines.extend(_plot_page(page, [graph for graph in charts if graph["worksheet"] in sheets], sheets, i))
-    lines.append('type "Cyclara import finished. Use File > Save Project As to save the editable project.";')
+        name = _text(page["name"])
+        section = f"CyclaraFigure{i}"
+        commands = list(_plot_page(page, [graph for graph in charts if graph["worksheet"] in sheets], sheets, i))
+        sections.extend((f"[{section}]", *commands, ""))
+        lines.extend(("", f'type "Cyclara: Building figure {i} of {len(plan)} - {name}";',
+                      "cyBuilt=0; cyMissing=0;", "{", f"run.section( ,{section});", "}",
+                      f'if (cyBuilt == 2) {{ cySuccess+=1; type "Built: {name}"; }}',
+                      f'else if (cyBuilt == 1) {{ cyPartial+=1; type "Partial: {name}"; }}',
+                      f'else {{ cyFailed+=1; type "Failed: {name}"; }}'))
+    for name in spec.get("unavailable_figures", ()):
+        lines.append(f'type "Unavailable as an editable XY graph: {_text(name.replace("_", " "))}";')
+    lines.append('type "Cyclara figures: $(cySuccess) built, $(cyPartial) partial, $(cyFailed) failed.";')
+    lines.append('type "Use File > Save Project As to save the editable project.";')
+    lines.extend(("", *sections))
     (folder / "build_origin_project.ogs").write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
     directory = folder.resolve().as_posix().rstrip("/") + "/"
     command = f'run.section("{directory}build_origin_project.ogs", Main, "{directory}");'

@@ -80,7 +80,7 @@ def _table(path, records, units=None):
 
 
 def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bin_mV=10.0, ce_range="auto",
-          *, palette="blues", record=None) -> Path:
+          *, palette="blues", record=None, unavailable_figures=None) -> Path:
     odir = out / "origin"
     odir.mkdir(exist_ok=True)
     basis = capacity_basis(s)
@@ -179,6 +179,8 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
         "ce_ylim": list(plotting.ce_limits([c.coulombic_efficiency_pct if c.coulombic_efficiency_pct is not None
                                             else np.nan for c in an.cycles if c.complete], ce_range)), "colors_blue_ramp": [plotting.plt.get_cmap("Blues")(x)[:3] for x in np.linspace(1.0, 0.45, max(len(selected), 1))],
     }
+    if unavailable_figures is not None:
+        spec["unavailable_figures"] = unavailable_figures
     (odir / "origin_spec.json").write_text(json.dumps(spec, indent=2) + "\n")
     (odir / "build_origin_project.py").write_text(_SCRIPT)
     (odir / "README.txt").write_text(_README, encoding="utf-8")
@@ -248,7 +250,8 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
         curves = []
         graph = {"name": f"{title} · {data.plot}", "plot": data.plot, "curves": curves,
                  "legend_title": _origin_text(data.appearance.legend_title), "legend": data.appearance.legend,
-                 "legend_style": data.appearance.legend_style.model_dump(), "title": _origin_text(data.appearance.title),
+                 "legend_style": data.appearance.legend_style.model_dump(),
+                 "legend_layout": data.appearance.legend_layout.model_dump(), "title": _origin_text(data.appearance.title),
                  "title_style": data.appearance.title_style.model_dump(),
                  "notes": list(dict.fromkeys(note for entry in entries for note in entry.warnings)),
                  "annotations": exported_notes(data),
@@ -324,6 +327,7 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                 stats = panel.appearance.statistics
                 stroke["origin_line"] = origin_line(stroke["line"])
                 label = groups.get(trace.key, trace.legend)
+                legend_key = label
                 legend_order = style.legend_order
                 legend_group = f"{layer}:{label}"
                 labels = layer_appearance.get("curve_labels", {})
@@ -336,12 +340,18 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                     legend_group = None
                 else:
                     label = panel.appearance.legend_labels.get(label, label)
+                if (legend_key in panel.appearance.legend_layout.hidden
+                        or artist_label in panel.appearance.legend_layout.hidden):
+                    legend_group = None
+                if not entries and legend_key in panel.appearance.legend_layout.order:
+                    legend_order = panel.appearance.legend_layout.order.index(legend_key) - len(panel.appearance.legend_layout.order)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
                 record = {
                     "x": column(x, panel.x_quantity, panel.x_unit, comment, "x"),
                     "y": column(trace.plotted_y, panel.y_quantity, panel.y_unit, comment, "y"),
                     "style": stroke, "layer": layer, "legend_group": legend_group, "legend_order": legend_order,
+                    "legend_key": legend_key,
                     "label": _origin_text(label),
                     "id": trace.key, "dataset_id": trace.dataset_id, "cycle": trace.cycle, "branch": trace.branch,
                     "processing": trace.interpolation, "bin_mV": trace.bin_mV, "offset": trace.offset,
@@ -979,7 +989,7 @@ def custom_graph(graph):
         lt(primary, f'label -s -n {name} "{safe_text(label)}";', f"{name}.x={x};", f"{name}.y={y};")
 
 
-if "colors_blue_ramp" in spec:
+if "colors_blue_ramp" in spec and "unavailable_figures" not in spec:
     legacy_graphs()
 for table in spec.get("result_tables", []):
     load_table(table["name"], os.path.join(HERE, table["worksheet"]))

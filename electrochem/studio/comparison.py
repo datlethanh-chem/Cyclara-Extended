@@ -900,15 +900,14 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         for label, fill in (("Charge", "none"), ("Discharge", "black")):
             ax.plot([], [], linestyle="none", marker="o", markeredgecolor="black",
                     markerfacecolor=fill, label=label)
-    if appearance.legend != "hidden" and ax.get_legend_handles_labels()[0]:
-        legend = (ax.legend(loc="best" if panel or data.secondary else "lower left",
-                            bbox_to_anchor=None if panel or data.secondary else (0, 1.01), ncols=min(3, len(data.series)))
-                  if appearance.legend == "default" else ax.legend(loc=appearance.legend))
-        legend.set_title(appearance.legend_title)
-        for label in [*legend.get_texts(), legend.get_title()]:
-            original = label.get_text()
-            label._cyclara_legend_key = original
-            decorate(label, appearance.legend_labels.get(original, original))
+    from .legend_layout import mpl_legend
+
+    default_legend = {"loc": appearance.legend}
+    if appearance.legend == "default":
+        default_legend = {"loc": "best" if panel or data.secondary else "lower left", "ncols": min(3, len(data.series))}
+        if not panel and not data.secondary:
+            default_legend["bbox_to_anchor"] = (0, 1.01)
+    mpl_legend(ax, list(zip(*ax.get_legend_handles_labels())), appearance, default_legend)
     if appearance.font or appearance.font_size:
         from matplotlib.text import Text
         for label in ax.findobj(Text):

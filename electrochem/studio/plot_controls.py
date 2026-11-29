@@ -132,7 +132,7 @@ class LineStylePicker(QWidget):
             self.select(key)
 
 
-def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, extras=None):
+def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, extras=None, tab=None):
     body = QWidget(dialog)
     layout = QVBoxLayout(body)
     layout.setContentsMargins(0, 0, 0, 0)
@@ -156,7 +156,7 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
         settings = QSettings("Cyclara", "plot-properties")
         key = f"{dialog.windowTitle()}/tab"
         selected = settings.value(key, 0, type=int)
-        tab_widget.setCurrentIndex(max(0, min(len(tabs) - 1, selected)))
+        tab_widget.setCurrentIndex(list(tabs).index(tab) if tab in tabs else max(0, min(len(tabs) - 1, selected)))
         tab_widget.currentChanged.connect(lambda index, tab_key=key: settings.setValue(tab_key, index))
     elif len(fields) > 10:
         scroll, form = form_page()

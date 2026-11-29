@@ -1,12 +1,12 @@
 """Appearance-only controls for the publication preview."""
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
+from PySide6.QtWidgets import QApplication, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
 
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
                             edit_fields)
 from .plot_clipboard import figure_columns
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, curve_effective, legend_groups
+from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend, curve_effective, legend_groups
 from .publication import PageOptions, StylePreset
 
 
@@ -17,6 +17,15 @@ class FigureEditor(QObject):
         self.targets = []
         self.drag = None
         self.presets = None
+        self.legend_drag = None
+        self.legend_outline = QRubberBand(QRubberBand.Rectangle, studio.sheet)
+        self.legend_outline.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.legend_handle = QLabel(studio.sheet)
+        self.legend_handle.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.legend_handle.setStyleSheet("background: #6484ac; border: 1px solid white")
+        self.legend_handle.resize(8, 8)
+        self.legend_handle.hide()
+        studio.sheet.setMouseTracking(True)
         studio.sheet.installEventFilter(self)
 
     def menu(self, panel=None, target=None, text_hit=None):
@@ -97,10 +106,41 @@ class FigureEditor(QObject):
     def eventFilter(self, watched, event):
         if self.studio.current is None:
             return False
+        kind = event.type()
+        if kind == QEvent.Leave and self.legend_drag is None:
+            self.outline()
+        if kind in {QEvent.MouseMove, QEvent.ContextMenu, QEvent.MouseButtonPress,
+                    QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick}:
+            pos = event.pos() if kind == QEvent.ContextMenu else event.position().toPoint()
+            box = self.legend_at(pos)
+            if kind == QEvent.MouseMove:
+                preview = self.dragged_legend(pos) if self.legend_drag else box[1] if box else None
+                self.outline(preview)
+                if self.legend_drag:
+                    return True
+            if box and (kind == QEvent.ContextMenu or kind == QEvent.MouseButtonDblClick):
+                self.legend_drag = None
+                self.outline()
+                self.general(box[0], tab="Legend")
+                return True
+            if box and kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                panel, bounds, plot = box
+                corner = bounds.bottomRight()
+                resize = abs(corner.x() - pos.x()) <= 10 and abs(corner.y() - pos.y()) <= 10
+                self.legend_drag = panel, bounds, plot, pos, resize
+                return True
+            if kind == QEvent.MouseButtonRelease and self.legend_drag:
+                panel, _, plot, start, resize = self.legend_drag
+                rect = self.dragged_legend(pos)
+                self.legend_drag = None
+                self.outline()
+                if (pos - start).manhattanLength() > 4:
+                    self.move_legend(panel, plot, rect, resize)
+                return True
         if event.type() == QEvent.ContextMenu:
             hit = self.text_at(event.pos())
             panel, curve, side = self.at(event.pos())
-            if hit:
+            if hit and hit[1] != "legend_box":
                 panel, *hit = hit
             if hit is None and side is not None and panel is not None:
                 self.axis(side, panel)
@@ -131,6 +171,53 @@ class FigureEditor(QObject):
     def position(self, pos):
         size = np.array([max(1, self.studio.sheet.width() - 2), max(1, self.studio.sheet.height() - 2)])
         return ((pos.x() - 1) / size[0], 1 - (pos.y() - 1) / size[1]), size
+
+    def outline(self, rect=None):
+        if rect is None:
+            self.legend_outline.hide()
+            self.legend_handle.hide()
+            return
+        self.legend_outline.setGeometry(rect)
+        self.legend_handle.move(rect.bottomRight() - QPoint(7, 7))
+        self.legend_outline.show()
+        self.legend_handle.show()
+        self.legend_handle.raise_()
+
+    def legend_at(self, pos):
+        (_, _), size = self.position(pos)
+        def pixels(bounds):
+            left, bottom, right, top = bounds
+            return QRect(QPoint(round(left * size[0] + 1), round((1 - top) * size[1] + 1)),
+                         QPoint(round(right * size[0] + 1), round((1 - bottom) * size[1] + 1)))
+        for panel, plot, _, texts, _ in reversed(self.targets):
+            for kind, _, bounds, _ in texts:
+                if kind == "legend_box" and (rect := pixels(bounds)).contains(pos):
+                    return panel, rect, pixels(plot)
+        return None
+
+    def dragged_legend(self, pos):
+        _, original, plot, start, resize = self.legend_drag
+        rect = QRect(original)
+        delta = pos - start
+        if resize:
+            rect.setWidth(max(20, min(plot.width(), rect.width() + delta.x())))
+            rect.setHeight(max(20, min(plot.height(), rect.height() + delta.y())))
+        else:
+            rect.moveLeft(max(plot.left(), min(plot.right(), rect.x() + delta.x())))
+            rect.moveTop(max(plot.top(), min(plot.bottom(), rect.y() + delta.y())))
+        return rect
+
+    def move_legend(self, panel, plot, rect, resize):
+        index, data = self.panel(panel) or (None, None)
+        if data is None:
+            return
+        if resize:
+            fields = {"width": round(100 * rect.width() / plot.width(), 2),
+                      "height": round(100 * rect.height() / plot.height(), 2)}
+        else:
+            fields = {"left": round(100 * (rect.left() - plot.left()) / plot.width(), 2),
+                      "top": round(100 * (rect.top() - plot.top()) / plot.height(), 2)}
+        self.change(index, legend_layout=data.appearance.legend_layout.model_copy(update=fields))
 
     def text_at(self, pos):
         (x, y), _ = self.position(pos)
@@ -218,14 +305,14 @@ class FigureEditor(QObject):
 
         edit_axes(self.studio, axes, effective, side, preview=apply)
 
-    def general(self, index):
+    def general(self, index, tab=None):
         from .plot_properties import edit_plot_panels
 
         page = self.studio.editable_page()
         if page is None or not page.panels:
             self.panel(index)
             return
-        panels, extras = {}, {}
+        panels, extras, entries = {}, {}, {}
         for i, data in enumerate(page.panels):
             actual = self.axis_values(i, "x").get("text_style", {})
             effective = {"font": data.appearance.font or actual.get("family", ""),
@@ -238,6 +325,12 @@ class FigureEditor(QObject):
                 if style.get("text"):
                     effective[source] = style["text"]
             panels[i] = (f"{i + 1}. {data.y_quantity}", data.appearance, effective)
+            entries[i] = [label for label, _ in legend_groups(data)]
+            if branch_legend(data):
+                entries[i].extend(branch.title() for branch in ("charge", "discharge")
+                                  if any(trace.branch == branch for trace in data.series))
+            entries[i].extend(key for panel, _, _, texts, _ in self.targets if panel == i
+                              for kind, key, _, _ in texts if kind == "legend_entry" and key)
             extras[i] = {
                 "Annotations": [("Add annotation…", lambda _, panel=i: self.annotate(panel)),
                                 ("Edit annotations…", lambda _, panel=i: self.manage_annotations(panel))],
@@ -246,10 +339,10 @@ class FigureEditor(QObject):
 
         def apply(panel, appearance):
             keys = ("font", "font_size", "background", "frame", "grid", "title", "title_style",
-                    "legend", "legend_title", "legend_style", "publication_guides")
+                    "legend", "legend_title", "legend_style", "legend_layout", "legend_labels", "publication_guides")
             self.change(panel, **{name: getattr(appearance, name) for name in keys})
 
-        edit_plot_panels(self.studio, panels, index or 0, publication=True, preview=apply, extras=extras)
+        edit_plot_panels(self.studio, panels, index or 0, publication=True, preview=apply, extras=extras, entries=entries, tab=tab)
 
     def cycles(self, index):
         if self.presets is not None:

@@ -7,7 +7,6 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QMenu
 
-from ..scientific_text import qt_text
 from . import theme
 from .plot_clipboard import xy_columns
 from .plot_interaction import nearest_plot_point
@@ -150,16 +149,13 @@ class NativePlotTools:
 
     def _decorate(self, plot, traces, appearance):
         from .plot_properties import apply_legend_text, draw_legend_title, draw_plot_title
-        legend = plot.getPlotItem().legend or plot.addLegend(colCount=2)
+        from .legend_item import plot_legend
+        legend = plot_legend(plot)
         legend.setVisible(appearance.legend != "hidden")
         legend.clear()
         legend.setLabelTextColor(theme.tokens().ink)
         legend.setLabelTextSize(f"{appearance.legend_font_size or appearance.font_size or 9}pt")
         draw_legend_title(legend, appearance)
-        legend.setBrush(pg.mkBrush(QColor(appearance.background or theme.tokens().view)))
-        right, lower = appearance.legend.endswith("right"), appearance.legend.startswith("lower")
-        legend.anchor((int(right), int(lower)), (int(right), int(lower)),
-                      (-10 if right else 10, -10 if lower else 10))
         grouped = {}
         for trace in sorted(traces, key=lambda t: self.options(t).legend_order):
             custom = self.options(trace).label
@@ -169,11 +165,14 @@ class NativePlotTools:
         for label, group in grouped.values():
             visible = any(t.item.isVisible() for t in group)
             representative = next((t.item for t in group if t.item.isVisible()), group[0].item)
-            legend.addItem(representative, qt_text(label))
+            legend.add_entry(representative, label)
             apply_legend_text(legend, legend.items[-1][1], label, appearance)
             for entry in legend.items[-1]:
                 entry.setOpacity(1 if visible else .35)
                 entry.mouseClickEvent = lambda e, group=group: self._legend_click(e, plot, group)
+        kind = getattr(plot, "_trend_primary_kind", traces[0].kind)
+        legend.configure(appearance, lambda value: self.save(kind, legend_layout=value),
+                         lambda: self.edit_general(kind, "Legend"))
         draw_plot_title(plot, appearance)
         if appearance.background or getattr(plot, "_styled_background", False):
             plot.setBackground(appearance.background or theme.tokens().view)
@@ -381,7 +380,7 @@ class NativePlotTools:
         menu.addAction("Open in Separate Window", lambda: self.owner.detachRequested.emit(source or ""))
         menu.exec(screen.toPoint() if hasattr(screen, "toPoint") else screen)
 
-    def edit_general(self, kind):
+    def edit_general(self, kind, tab=None):
         current = self.appearance(kind)
         from .plot_properties import edit_appearance, interactive_appearance
         plot = next((plot for plot in self.owner.plots if any(t.kind == kind for t in self.entries(plot))), None)
@@ -390,5 +389,6 @@ class NativePlotTools:
             self.refresh()
             self.owner.plotAppearanceChanged.emit()
 
+        legend = plot.getPlotItem().legend if plot else None
         edit_appearance(self.owner, current, effective=interactive_appearance(plot, current) if plot else None,
-                        preview=apply)
+                        preview=apply, entries=getattr(legend, "entry_names", ()), tab=tab)

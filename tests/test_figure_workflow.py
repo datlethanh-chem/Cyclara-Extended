@@ -106,3 +106,121 @@ def test_figure_exports_clipboard_and_comparison_save(win, app, workspace, tmp_p
     assert "Measured cell" in rows[0][4] and "Potential (V)" in rows[0][5]
     assert rows[2][5] == ""
     assert not messages
+
+
+def test_selected_origin_exports_and_legend_layout(win, app, workspace, tmp_path, monkeypatch):
+    import json
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from electrochem.studio.plot_edit import LegendLayout
+
+    project, errors = workspace
+    monkeypatch.setattr(plateau_cell, "DT", 200.)
+    monkeypatch.setattr(plateau_cell, "N_CYCLES", 3)
+    rec, = load_cells(win, app, tmp_path)
+    win.show_view(win.stack.indexOf(win.comparison))
+    view = win.comparison
+    view.settings.members[rec.dataset_id].cycles = "1:3"
+    view.redraw()
+    legend = view.legend
+    first, second, third = legend.entry_names
+    layout = LegendLayout(left=8., top=10., width=57., height=28., columns=2,
+                          order=[third, first, second], breaks=[third], hidden=[second], border=True)
+    view._change_appearance(legend_layout=layout)
+    app.processEvents()
+    assert [item[1]._cyclara_key for item in legend.items] == [third, first]
+    assert legend.layout.itemAt(0, 1)._cyclara_key == third
+    assert legend.layout.itemAt(1, 1)._cyclara_key == first
+
+    viewport = view.plot.viewport()
+    start = view.plot.mapFromScene(legend.mapToScene(QPointF(2, 2)))
+    QTest.mouseMove(viewport, start)
+    QTest.mousePress(viewport, Qt.LeftButton, pos=start)
+    QTest.qWait(35)
+    QTest.mouseMove(viewport, start + QPoint(26, 20))
+    QTest.qWait(35)
+    QTest.mouseRelease(viewport, Qt.LeftButton, pos=start + QPoint(26, 20))
+    app.processEvents()
+    moved = view.data().appearance.legend_layout
+    assert moved.left > layout.left and moved.top > layout.top
+    start = view.plot.mapFromScene(legend.mapToScene(QPointF(legend.width() - 4, legend.height() - 4)))
+    QTest.mouseMove(viewport, start)
+    QTest.mousePress(viewport, Qt.LeftButton, pos=start)
+    QTest.qWait(35)
+    QTest.mouseMove(viewport, start + QPoint(24, 14))
+    QTest.qWait(35)
+    QTest.mouseRelease(viewport, Qt.LeftButton, pos=start + QPoint(24, 14))
+    app.processEvents()
+    changed = view.data().appearance.legend_layout
+    assert changed.width > moved.width and changed.height > moved.height
+
+    label = legend.items[0][1]
+    QTest.mouseMove(viewport, view.plot.mapFromScene(label.sceneBoundingRect().center()))
+    QTest.mouseClick(viewport, Qt.LeftButton, pos=view.plot.mapFromScene(label.sceneBoundingRect().center()))
+    QTest.qWait(QApplication.doubleClickInterval() + 30)
+    assert any(not curve.visible for curve in view.data().appearance.curves.values())
+    assert all(trace.key not in view.data().appearance.curves or view.data().appearance.curves[trace.key].visible
+               for trace in view.data().series if trace.cycle == 2)
+
+    win._comparison_figure()
+    pump(app)
+    editor = win.studio.editor
+    box = next(values for _, _, _, texts, _ in editor.targets
+               for kind, _, values, _ in texts if kind == "legend_box")
+    sheet = win.studio.sheet
+    position = QPoint(round((box[0] + box[2]) * (sheet.width() - 2) / 2),
+                      round((1 - (box[1] + box[3]) / 2) * (sheet.height() - 2)))
+    QTest.mouseMove(sheet, position)
+    assert editor.legend_outline.isVisible()
+    QTest.mousePress(sheet, Qt.LeftButton, pos=position)
+    QTest.mouseMove(sheet, position + QPoint(15, 10))
+    QTest.mouseRelease(sheet, Qt.LeftButton, pos=position + QPoint(15, 10))
+    pump(app)
+    publication = win.studio.editable_page().panels[0].appearance.legend_layout
+    assert publication.left > changed.left and publication.top > changed.top
+    project.save_figure("Edited legend", "Synthetic comparison")
+
+    project.save_comparison("Legend order")
+    saved = tmp_path / "legend.cyclara"
+    assert project.save(saved) and project.open(saved)
+    assert project.comparisons["Legend order"].settings().appearance["profiles"].legend_layout == changed
+    assert publication in [style.legend_layout for style in
+                           project.figures["Edited legend"].appearance.publication_styles.values()]
+
+    studio = win.studio
+    win.show_view(win.stack.indexOf(studio))
+    studio.show_record(win.rec)
+    names = {"potential_capacity", "dqde", "capacity_efficiency"}
+    for box in studio.fmt.values():
+        box.setChecked(False)
+    studio.fmt["png"].setChecked(True)
+    studio.origin.setChecked(True)
+    for row in range(studio.list.count()):
+        item = studio.list.item(row)
+        if item.flags() & Qt.ItemIsUserCheckable:
+            item.setCheckState(Qt.Checked if item.data(Qt.UserRole) in names else Qt.Unchecked)
+    pump(app)
+    studio._pick(next(row for row in range(studio.list.count())
+                      if studio.list.item(row).data(Qt.UserRole) == "potential_capacity"))
+    pump(app)
+    assert studio.current == "potential_capacity"
+    assert studio.options().plots == names
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(tmp_path))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+
+    def export(button):
+        before = set(tmp_path.glob("*/origin"))
+        button.click()
+        pump(app)
+        folder, = set(tmp_path.glob("*/origin")) - before
+        return json.loads((folder / "origin_spec.json").read_text()), (
+            folder / "build_origin_project.ogs").read_text(encoding="utf-8-sig")
+
+    spec, script = export(studio.export_current_btn)
+    assert [page["name"] for page in spec["pages"]] == ["Potential capacity"]
+    assert "Building figure 1 of 1" in script
+    spec, script = export(studio.export_btn)
+    assert [page["name"] for page in spec["pages"]] == ["Potential capacity", "Dqde", "Capacity efficiency"]
+    assert "Building figure 3 of 3" in script
+    assert not errors

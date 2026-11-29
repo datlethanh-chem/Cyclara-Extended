@@ -11,7 +11,7 @@ from electrochem import plotting
 from electrochem.studio.comparison import ComparisonData, Series
 from electrochem.studio.line_styles import origin_line
 from electrochem.studio.origin_options import OriginOptions
-from electrochem.studio.plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, StatisticsStyle, Typography
+from electrochem.studio.plot_edit import Annotation, AxisOptions, CurveOptions, LegendLayout, PlotAppearance, StatisticsStyle, Typography
 from electrochem.studio.publication import GridOptions, Page, PageOptions, export_page
 
 
@@ -33,6 +33,10 @@ def reference_packages(root):
         title="Sequential palette", legend="upper left", legend_title="Cell series",
         legend_style=Typography(family="DejaVu Sans", size=9),
         background="#F0F4FA",
+        legend_layout=LegendLayout(left=13., top=7., columns=3, width=50., height=18.,
+                                   order=["Reference · cycle 4", "Reference · cycle 1"],
+                                   breaks=["Reference · cycle 4"], hidden=["Reference · cycle 3"],
+                                   background="#FFFFFF", opacity=.7, border=True),
         x=AxisOptions(label="Specific capacity (mAh g$^{-1}$)", low=0., high=150., interval=30.,
                       minor=True, minor_interval=10., length=6, width=1.2, direction="out",
                       line_color="#464B59", text_style=Typography(family="DejaVu Sans", size=12),
@@ -63,6 +67,16 @@ def reference_packages(root):
         export_page(page, out, "nature", ("png",), "", size, PageOptions(dpi=140),
                     OriginOptions(), title=name[3:])
         (out / "figure.png").rename(out / "Cyclara reference.png")
+    # Run all three figures from the same package and the same standalone command.
+    combined = root / "Three figures"
+    combined.mkdir(exist_ok=True)
+    for name, page, size in (
+        ("Styled E versus Q", Page((profile,)), (120., 87.)),
+        ("Shaded SD and dual axes", Page((capacity, efficiency), dual_ce=True), (120., 87.)),
+        ("Multi-panel publication", Page((profile, capacity), ("(a)", "(b)"),
+                                        GridOptions(rows=1, columns=2, shared_legend=True)), (180., 100.)),
+    ):
+        export_page(page, combined, "nature", (), "", size, PageOptions(dpi=140), OriginOptions(), title=name)
     return colors
 
 
@@ -84,7 +98,7 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     assert graph["title"] == "Sequential palette" and graph["legend_title"] == "Cell series"
     assert graph["legend_anchor"] and graph["bounds"]
     assert [curve["style"]["color"] for curve in graph["curves"]] == list(colors)
-    books = re.findall(r"options.Names.FNameToBk:=0;\nstring (cyBook\d+)\$=page.name\$;", script)
+    books = re.findall(r"options.Names.FNameToBk:=0;\n(cyBook\d+)\$=page.name\$;", script)
     plot_commands = [line for line in script.splitlines() if "plotxy iy:=" in line]
     assert len(books) == 1 and len(plot_commands) == 4
     assert "win -t plot" not in script and "rescale:=0" not in script
@@ -111,6 +125,16 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     assert "set %C" not in script
     assert script.rindex("plotxy") < script.index("range cyP1_") < script.index("layer.x.from=0;")
     assert "layer.x.ticklength=3.6;" in script and "layer.x.ticks=10;" in script
+    assert "layer.x2.ticklength=3.6;" in script and "layer.x2.thickness=1.2;" in script
+    assert "layer.y2.ticklength=" in script and "layer.y2.tickthickness=" in script
+    assert "layer.x.showLabels=1;" in script and "label -xt" not in script
+    assert script.index("plotxy") < script.index("layer.fixed=1; layer.scale=1;")
+    assert "layer.unit=1; layer.left=" in script and script.index('label -xb "') < script.index("page -fit -m 0.05;")
+    assert 'label -s -p 13 7 -n legend "' in script and "legend.border.type=1;" in script
+    legend = next(line for line in script.splitlines() if ' -n legend "' in line)
+    assert legend.index("cycle 4") < legend.index("cycle 1") < legend.index("cycle 2")
+    assert "cycle 4%(CRLF)" in legend and "cycle 3" not in legend
+    assert len(graph["curves"]) == 4  # hiding an entry leaves the plotted trace intact
     assert 'xb.font=font("DejaVu Sans");' in script and "layer.x.label.pt=9;" in script
     assert "layer.x.color=color(70,75,89);" in script
     assert "draw -n cyNote0 -a 2 -d 7" in script and r"V\-(ref)" in script
@@ -145,3 +169,12 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     assert "layer -n;" in script and "[cyBook2$]1!(" in script and "ogl:=2!" in script
     assert script.count(' -n legend "') == 1
     assert (folder.parent / "Cyclara reference.png").stat().st_size > 1000
+
+    folder, spec, script = _read(tmp_path / "Three figures")
+    assert len(spec["pages"]) == 3
+    for i, page in enumerate(spec["pages"], 1):
+        assert f"Building figure {i} of 3 - {page['name']}" in script
+        assert f"run.section( ,CyclaraFigure{i});" in script
+        assert "plotxy iy:=" in script.split(f"[CyclaraFigure{i}]", 1)[1].split("[CyclaraFigure", 1)[0]
+    assert script.count("page -fit -m 0.05;") == 3
+    assert "cySuccess" in script and "cyFailed" in script

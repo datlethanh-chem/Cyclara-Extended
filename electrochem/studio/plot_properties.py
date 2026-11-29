@@ -3,14 +3,14 @@ from dataclasses import dataclass, replace
 from math import isfinite
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QMessageBox, QPushButton,
-                               QListWidget, QSplitter, QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog, QMessageBox, QPushButton,
+                               QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..palettes import CATEGORICAL, CUSTOM, category
 from .group_properties import FIELDS as GROUP_FIELDS, GroupProperties
 from .palette_controls import PaletteCombo
 from .plot_controls import AXIS_FIELDS, AXIS_VISIBILITY, CURVE_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_fields, field_panel
-from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, StatisticsStyle, Typography
+from .plot_edit import AxisOptions, CurveOptions, LegendLayout, PlotAppearance, StatisticsStyle, Typography
 
 
 def _size(dialog, width=660):
@@ -157,24 +157,90 @@ def axis_delta(current, effective, delta):
     return AxisOptions.model_validate(current.model_dump() | delta | {"text_style": title, "tick_style": tick})
 
 
-def edit_appearance(parent, current, *, effective=None, publication=False, preview=None):
+_LEGEND_FIELDS = (
+    ("left", "Position from left (%)", float), ("top", "Position from top (%)", float),
+    ("width", "Box width (%; blank = automatic)", float), ("height", "Box height (%; blank = automatic)", float),
+    ("columns", "Columns (blank = automatic)", int), ("horizontal", "Horizontal entry spacing", float),
+    ("vertical", "Vertical entry spacing", float), ("symbol_gap", "Symbol–text spacing", float),
+    ("padding", "Internal padding", float), ("background", "Legend background", "color"),
+    ("opacity", "Background opacity (0 to 1)", float), ("border", "Show legend border", bool),
+)
+
+
+def edit_legend_entries(parent, app, entries):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Legend entries")
+    body = QVBoxLayout(dialog)
+    listing = QListWidget()
+    listing.setDragDropMode(QListWidget.InternalMove)
+    options = app.legend_layout
+    labels = dict(app.legend_labels)
+    breaks = set(options.breaks)
+    hidden = set(options.hidden)
+    for key in dict.fromkeys((*options.order, *entries)):
+        if key not in entries:
+            continue
+        item = QListWidgetItem()
+        item.setData(Qt.UserRole, key)
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Unchecked if key in hidden else Qt.Checked)
+        item.setText(labels.get(key, key) + ("   ↵" if key in breaks else ""))
+        listing.addItem(item)
+    body.addWidget(listing)
+    bar = QHBoxLayout()
+    body.addLayout(bar)
+
+    def edit_row(action):
+        item = listing.currentItem()
+        if item is None:
+            return
+        key = item.data(Qt.UserRole)
+        if action == "label":
+            label, ok = QInputDialog.getText(dialog, "Legend label", "Text", text=labels.get(key, key))
+            if ok:
+                labels[key] = label or key
+        else:
+            breaks.symmetric_difference_update({key})
+        item.setText(labels.get(key, key) + ("   ↵" if key in breaks else ""))
+
+    for name, action in (("Edit label…", "label"), ("Toggle row break after entry", "break")):
+        button = QPushButton(name)
+        button.clicked.connect(lambda _, action=action: edit_row(action))
+        bar.addWidget(button)
+    _finish(dialog, body, dialog.accept)
+    _size(dialog, 480)
+    if not dialog.exec():
+        return None
+    items = [listing.item(i) for i in range(listing.count())]
+    order = [item.data(Qt.UserRole) for item in items]
+    hidden.difference_update(order)
+    hidden.update(item.data(Qt.UserRole) for item in items if item.checkState() != Qt.Checked)
+    previous = [entry for entry in options.order if entry not in order]
+    return options.model_copy(update={"order": order + previous, "breaks": sorted(breaks),
+                                      "hidden": sorted(hidden)}), labels
+
+
+def edit_appearance(parent, current, *, effective=None, publication=False, preview=None, entries=(), tab=None):
     result = edit_plot_panels(parent, {0: ("Current plot", current, effective or {})}, 0,
-                              publication=publication, preview=(lambda _, app: preview(app)) if preview else None)
+                              publication=publication, preview=(lambda _, app: preview(app)) if preview else None,
+                              entries={0: entries}, tab=tab)
     return result.get(0)
 
 
-def edit_plot_panels(parent, panels, selected, *, publication=False, preview=None, extras=None):
+def edit_plot_panels(parent, panels, selected, *, publication=False, preview=None, extras=None, entries=None, tab=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle("Plot appearance")
     layout = QVBoxLayout(dialog)
     names = tuple(panels)
     listing, pages = _selector(layout, [panel[0] for panel in panels.values()])
-    readers, applied, result = {}, {}, {}
+    readers, applied, result, organization = {}, {}, {}, {}
     core = {key: (key, label, kind) for key, label, kind in GENERAL_FIELDS}
     general = tuple(core[k] for k in ("font", "font_size", "background", "frame", "grid"))
     if publication:
         general += (("publication_guides", "Show exclusion and reconstruction markers", bool),)
-    groups = {"General": general, "Legend": (core["legend"], core["legend_title"], *_text_fields("legend_style_")),
+    legend_fields = tuple((f"legend_box_{key}", label, kind) for key, label, kind in _LEGEND_FIELDS)
+    groups = {"General": general, "Legend": (core["legend"], core["legend_title"], *_text_fields("legend_style_"),
+                                            *legend_fields),
               "Title": (core["title"], *_text_fields("title_"))}
     for index, (_, current, effective) in panels.items():
         widgets = {}
@@ -184,10 +250,22 @@ def edit_plot_panels(parent, panels, selected, *, publication=False, preview=Non
                 button = QPushButton(label)
                 button.clicked.connect(handler)
                 widgets[tab].append(button)
-        values = current.model_dump() | _text_values("title_", current.title_style) | _text_values("legend_style_", current.legend_style)
+        if entries and entries.get(index):
+            button = QPushButton("Organize legend entries…")
+            def organize(_, index=index):
+                style = panels[index][1]
+                if index in organization:
+                    option, labels = organization[index]
+                    style = style.model_copy(update={"legend_layout": option, "legend_labels": labels})
+                if updated := edit_legend_entries(dialog, style, entries[index]):
+                    organization[index] = updated
+            button.clicked.connect(organize)
+            widgets.setdefault("Legend", []).append(button)
+        values = {f"legend_box_{key}": value for key, value in current.legend_layout.model_dump().items()}
+        values |= current.model_dump() | _text_values("title_", current.title_style) | _text_values("legend_style_", current.legend_style)
         field_names = {name: [row[0] for row in rows] for name, rows in groups.items()}
         widget, read = field_panel(dialog, tuple(row for rows in groups.values() for row in rows), values,
-                                   effective=effective, tabs=field_names | {name: [] for name in widgets}, extras=widgets)
+                                   effective=effective, tabs=field_names | {name: [] for name in widgets if name not in field_names}, extras=widgets, tab=tab)
         pages.addWidget(widget)
         readers[index] = read
     listing.setCurrentRow(names.index(selected) if selected in names else 0)
@@ -196,13 +274,17 @@ def edit_plot_panels(parent, panels, selected, *, publication=False, preview=Non
             updates = {}
             for index, read in readers.items():
                 delta = read()
-                if not delta and index not in applied:
+                if not delta and index not in applied and index not in organization:
                     continue
                 current = panels[index][1]
                 title = _pop_style(delta, "title_", current.title_style)
                 legend = _pop_style(delta, "legend_style_", current.legend_style)
+                box, labels = organization.get(index, (current.legend_layout, current.legend_labels))
+                box_delta = {key: delta.pop(f"legend_box_{key}") for key, _, _ in _LEGEND_FIELDS
+                             if f"legend_box_{key}" in delta}
                 updates[index] = PlotAppearance.model_validate(current.model_dump() | delta |
-                                                                {"title_style": title, "legend_style": legend})
+                    {"title_style": title, "legend_style": legend, "legend_labels": labels,
+                     "legend_layout": LegendLayout.model_validate(box.model_dump() | box_delta)})
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check plot appearance", str(exc))
             return
@@ -262,7 +344,7 @@ def draw_legend_title(legend, appearance):
     if appearance.legend_title:
         import pyqtgraph as pg
 
-        legend.addItem(pg.PlotDataItem([], []), appearance.legend_title)
+        legend.add_entry(pg.PlotDataItem([], []), appearance.legend_title, title=True)
         apply_legend_text(legend, legend.items[-1][1], appearance.legend_title, appearance)
 
 

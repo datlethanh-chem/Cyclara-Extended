@@ -210,6 +210,41 @@ class StatisticsStyle(Options):
     boundaries: bool = False
 
 
+class LegendLayout(Options):
+    left: float | None = Field(default=None, ge=0, le=100)
+    top: float | None = Field(default=None, ge=0, le=100)
+    width: float | None = Field(default=None, gt=0, le=100)
+    height: float | None = Field(default=None, gt=0, le=100)
+    columns: int | None = Field(default=None, ge=1, le=20)
+    horizontal: float = Field(default=8., ge=0, le=48)
+    vertical: float = Field(default=3., ge=0, le=48)
+    symbol_gap: float = Field(default=4., ge=0, le=48)
+    padding: float = Field(default=5., ge=0, le=48)
+    background: Color | Literal[""] = ""
+    opacity: float = Field(default=1., ge=0, le=1)
+    border: bool = False
+    order: list[str] = Field(default_factory=list)
+    breaks: list[str] = Field(default_factory=list)
+    hidden: list[str] = Field(default_factory=list)
+
+    def rows(self, entries, columns):
+        """Lay out legend entries without changing the underlying curve order."""
+        priority = {label: index for index, label in enumerate(self.order)}
+        order = sorted(range(len(entries)), key=lambda i: priority.get(entries[i], len(priority)))
+        hidden, breaks = set(self.hidden), set(self.breaks)
+        rows, row = [], []
+        for index in order:
+            if entries[index] in hidden:
+                continue
+            row.append(index)
+            if len(row) == columns or entries[index] in breaks:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        return rows
+
+
 class PlotAppearance(Options):
     map_palette: str = ""
 
@@ -235,6 +270,7 @@ class PlotAppearance(Options):
     legend_title: str = ""
     legend_labels: dict[str, str] = Field(default_factory=dict)
     legend_style: Typography = Field(default_factory=Typography)
+    legend_layout: LegendLayout = Field(default_factory=LegendLayout)
     panel_label: str | None = None
     panel_style: Typography = Field(default_factory=Typography)
     legend: Literal["default", "upper left", "upper right", "lower left", "lower right", "hidden"] = "default"

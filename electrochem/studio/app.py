@@ -2478,13 +2478,11 @@ class MainWindow(QMainWindow):
             self._status("The analysis is catching up with your last answer; export again in a moment")
             return
         opts = opts or self.studio.options()
-        if self.stack.currentWidget() is self.studio and opts.origin and page is None:
-            page = self.studio.editable_page()
         from .origin_options import OriginOptions
-        opts = replace(opts, plots=set(opts.plots), publication_page=page,
-                       publication_name=self.studio.current if page is not None else None,
-                       publication_source=self.studio.source_page() if page is not None else None,
-                       origin_options=OriginOptions() if page is not None and opts.origin else None)
+        in_figures = self.stack.currentWidget() is self.studio
+        pages = self.studio.export_pages(opts.plots, origin=opts.origin) if in_figures else {}
+        opts = replace(opts, plots=set(opts.plots), publication_figures=pages,
+                       origin_options=OriginOptions() if in_figures and opts.origin else None)
         open_q = open_questions(rec.answers, rec.loaded, rec.run)
         if open_q:
             names = "; ".join(q.title for q in open_q)

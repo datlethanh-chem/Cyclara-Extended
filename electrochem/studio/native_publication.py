@@ -289,7 +289,21 @@ def apply_overrides(fig, base, page):
         if before.panel_label != after.panel_label or before.panel_style != after.panel_style:
             decorate(ax._left_title, after.panel_label, **after.panel_style.model_dump())
         legend = ax.get_legend()
-        if legend is not None:
+        layout_changed = before.legend_layout != after.legend_layout or after.legend_layout != type(after.legend_layout)()
+        if layout_changed and legend is not None and after.legend != "hidden":
+            from .legend_layout import legend_entries, mpl_legend
+            entries = legend_entries(legend)
+            # Source plots may already have applied the shared layout. Include
+            # every available entry so a hidden entry can be restored in Figures.
+            for handle, label in zip(*ax.get_legend_handles_labels()):
+                if label not in {key for _, key in entries}:
+                    entries.append((handle, label))
+            default = {"loc": legend._loc if after.legend == "default" else after.legend,
+                       "ncols": legend._ncols}
+            title = legend.get_title().get_text() if before.legend_title == after.legend_title else after.legend_title
+            legend.remove()
+            mpl_legend(ax, entries, after, default, title=title)
+        elif legend is not None:
             if before.legend != after.legend:
                 legend.set_visible(after.legend != "hidden")
                 if after.legend not in {"default", "hidden"}:

@@ -676,23 +676,24 @@ class FigureStudio(QWidget):
             self.grid_page = None
             self._comparison_mode(False)
 
-    def source_page(self):
+    def source_page(self, name=None):
+        name = name or self.current
         if self.grid_page is not None:
             page = self.grid_page
         elif self.comparison is not None:
             page = Page((self.comparison,))
         else:
             from .native_publication import GROUPS, single_panels
-            if self.current not in GROUPS or self.rec is None or not self.rec.current:
+            if name not in GROUPS or self.rec is None or not self.rec.current:
                 return None
             options = self.options()
-            key = (id(self.rec.run), self.current, tuple(self.selected_cycles(self.rec)),
+            key = (id(self.rec.run), name, tuple(self.selected_cycles(self.rec)),
                    options.profile_axes, options.dqde_units, options.ce_range, options.show_ce, options.composition, options.palette,
                    dict(options.studio_plot_record.plot_appearance), frozenset(self.rec.plot_masks), self.rec.label,
                    self.rec.display_color)
             if self._page_cache is None or self._page_cache[0] != key:
                 run = replace(self.rec.run, selected=list(key[2]))
-                self._page_cache = key, single_panels(run, options, self.current)
+                self._page_cache = key, single_panels(run, options, name)
             page = self._page_cache[1]
         return page
 
@@ -705,6 +706,16 @@ class FigureStudio(QWidget):
         if self.grid_page is not None or self.comparison is not None or any(k.startswith(f"{self.current}:") for k in overrides):
             return self.editable_page()
         return None
+
+    def export_pages(self, plots, *, origin=False):
+        pages = {}
+        overrides = self.publication_styles.keys() | self.publication_axes.keys()
+        for name in workflow.ORDER:
+            if name not in plots or not (origin or any(key.startswith(f"{name}:") for key in overrides)):
+                continue
+            if (source := self.source_page(name)) is not None:
+                pages[name] = (source, source.styled(self.publication_styles, self.publication_axes, name))
+        return pages
 
     def publication_changed(self):
         self.editor.targets = []

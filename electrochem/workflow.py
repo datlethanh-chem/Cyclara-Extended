@@ -531,6 +531,7 @@ class ExportOptions:
     publication_page: object = None
     publication_name: str | None = None
     publication_source: object = None
+    publication_figures: dict = field(default_factory=dict)
     origin_options: object = None
 
 
@@ -709,31 +710,37 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
                 csv.writer(fh).writerows(differential.grid_rows(grids, reconstruction=True))
         if o.origin:
             say("Writing the Origin folder")
+            unavailable = ([name for name in ORDER if name in o.plots and name not in o.publication_figures
+                            and not (o.publication_name == name and o.publication_page is not None)]
+                           if o.origin_options is not None else None)
             origin_export.write(out, tab, seg, an, s, selected, dq_objs, o.dqde_units, run.dqde_mv, o.ce_range,
-                                palette=o.palette, record=o.studio_plot_record)
+                                palette=o.palette, record=o.studio_plot_record, unavailable_figures=unavailable)
             origin_export.write_plateau_tables(out / "origin", plateaus)
     for name in ORDER:
         if name in o.plots and name in builders:
             say(f"Drawing {name.replace('_', ' ')}")
             size = o.figure_size_mm if o.figure_size_plot == name else None
-            if name == o.publication_name and o.publication_page is not None:
+            source, page = o.publication_figures.get(name, (None, None))
+            if page is None and name == o.publication_name:
+                source, page = o.publication_source, o.publication_page
+            if page is not None:
                 from .studio.comparison import write_csv as write_panel_csv
                 from .studio.publication import build_page
 
-                if o.publication_source is not None:
+                if source is not None:
                     from .studio.native_publication import apply_overrides
-                    figure = apply_overrides(builders[name](), o.publication_source, o.publication_page)
+                    figure = apply_overrides(builders[name](), source, page)
                 else:
-                    figure = build_page(o.publication_page, o.journal)
-                for index, panel in enumerate(o.publication_page.panels, 1):
+                    figure = build_page(page, o.journal)
+                for index, panel in enumerate(page.panels, 1):
                     write_panel_csv(out / f"{FILE_STEMS[name]}_panel_{index}.csv", panel)
             else:
                 figure = builders[name]()
             fig = configure_figure(figure, o.annotation, size, page_options=o.page_options)
             checks[name] = [asdict(c) for c in plotting.check_figure(fig, o.journal)]
-            if o.origin and o.origin_options is not None and o.publication_name == name and o.publication_page is not None:
-                origin_export.write_plot_package(out, o.publication_page.panels, o.origin_options, figure=fig,
-                                                 title=name, dual_ce=o.publication_page.dual_ce)
+            if o.origin and o.origin_options is not None and page is not None:
+                origin_export.write_plot_package(out, page.panels, o.origin_options, figure=fig,
+                                                 title=name.replace('_', ' ').capitalize(), dual_ce=page.dual_ce)
             figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats, dpi=o.page_options.dpi if o.page_options else None)
 
     active_material = getattr(getattr(o.studio_plot_record, "answers", None), "active_material", "")
