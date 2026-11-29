@@ -8,11 +8,11 @@ from PySide6.QtWidgets import QInputDialog
 from ..scientific_text import qt_text
 from . import theme
 from .plot_controls import edit_fields
+from .line_styles import LINE_LABELS, qt_pen
 from .plot_edit import Annotation
 
-STROKES = {"-": Qt.SolidLine, "--": Qt.DashLine, ":": Qt.DotLine, "-.": Qt.DashDotLine}
 LINE_FIELDS = (
-    ("line", "Line style", {"-": "Solid", "--": "Dashed", ":": "Dotted", "-.": "Dash-dot"}),
+    ("line", "Line style", LINE_LABELS),
     ("color", "Line color", "color"), ("width", "Line width", float),
 )
 
@@ -89,7 +89,7 @@ def draw_pg_annotations(plot, app, save):
             if not isfinite(value):
                 continue
             item = pg.InfiniteLine(value, angle=90 if side == "x" else 0, movable=True,
-                                   pen=pg.mkPen(note.color or "#808080", width=note.width, style=STROKES[note.line]),
+                                   pen=qt_pen(note.color or "#808080", note.width, note.line),
                                    label=note.text or None)
             def moved(line, note=note, index=index, side=side):
                 value = float(line.value())

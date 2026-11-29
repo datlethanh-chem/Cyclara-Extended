@@ -241,6 +241,7 @@ def click_targets(fig):
 def effective_curves(axis):
     from matplotlib.colors import to_hex, to_rgba
     from .plot_edit import SYMBOLS
+    from .line_styles import mpl_key
 
     styles = {}
     for line in axis.lines:
@@ -252,7 +253,7 @@ def effective_curves(axis):
         color = to_hex(line.get_color())
         face = line.get_markerfacecolor()
         marker_edge = line.get_markeredgecolor()
-        styles[key] = {"color": color, "line": line.get_linestyle().lower(), "width": line.get_linewidth(),
+        styles[key] = {"color": color, "line": mpl_key(line), "width": line.get_linewidth(),
                        "marker": marker, "size": line.get_markersize(), "edge_color": to_hex(marker_edge),
                        "edge_width": line.get_markeredgewidth(), "filled": to_rgba(face)[3] > 0 and to_hex(face) != "#ffffff",
                        "symbol": next((name for name, value in SYMBOLS.items() if value[1] == marker), "none"),

@@ -2,6 +2,8 @@
 import csv
 import re
 
+from .studio.line_styles import origin_line
+
 
 def _text(value):
     # Suppress LabTalk string substitution in user text. Generated legend escapes
@@ -109,19 +111,20 @@ def _color(hex_color):
 
 def _plot(graph, sheet):
     # The worksheet retains every requested column. Only visible curves enter the graph.
-    curves = sorted((c for c in graph["curves"] if c["style"].get("visible", True)), key=lambda c: c["layer"])
+    markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 18, "x": 7, "+": 6, "h": 17}
+    curves = sorted((c for c in graph["curves"] if c["style"].get("visible", True)
+                     and (c["style"].get("line") != "none" or c["style"].get("marker") in markers
+                          or c["style"].get("draw") == "column")), key=lambda c: c["layer"])
     if not graph["make_graph"] or not curves:
         return
     axes = [graph["y"], graph["right"]] if "right" in graph else [graph["y"]]
     template = "DoubleY" if "right" in graph else "DoubleX" if "top" in graph else "line"
     entries, groups, counts = [], set(), [0, 0]
-    markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 8, "x": 7, "+": 6, "h": 17}
-    lines = {"-": 0, "--": 1, ":": 2, "-.": 3}
     yield f'// {_text(graph["name"])}'
     for i, curve in enumerate(curves):
         style, layer = curve["style"], curve["layer"] + 1
         marker = markers.get(style.get("marker"), 0)
-        line = lines.get(style.get("line"))
+        line = origin_line(style.get("line", "-"))
         code = 201 if marker and line is None else 202 if marker else 200
         if style.get("draw") == "column":
             code = 203
@@ -143,6 +146,8 @@ def _plot(graph, sheet):
             yield f'set %C -k {marker}; set %C -kf {0 if style.get("filled", True) else 1};'
             yield f'set %C -z {style.get("size", 5)};'
         counts[layer-1] += 1
+        if style.get("opacity", 1) < 1:
+            yield f'layer.plot{counts[layer-1]}.transparency={round(100 * (1 - style["opacity"]))};'
         group = curve["legend_group"]
         if group not in groups:
             groups.add(group)
@@ -180,10 +185,11 @@ def _plot(graph, sheet):
         name = f"cyNote{i}"
         if note["kind"] == "text":
             yield f'label -s -n {name} "{_text(note["text"])}"; {name}.x={note["x"]}; {name}.y={note["y"]};'
-        elif note["kind"] == "horizontal":
-            yield f'draw -n {name} -l -h {note["y"]};'
-        elif note["kind"] == "vertical":
-            yield f'draw -n {name} -l -v {note["x"]};'
+        elif note["kind"] in {"horizontal", "vertical"} and (stroke := origin_line(note.get("line", "--"))) is not None:
+            side, coord = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
+            yield f'draw -n {name} -l -{side} {note[coord]}; {name}.style={stroke}; {name}.width={note["width"]};'
+            if note.get("color"):
+                yield f'{name}.color={_color(note["color"])};'
     for i, stage in enumerate(graph.get("stages", [])):
         name = f"cyStage{i}"
         start, end = stage["start"] - .5, stage["end"] + .5

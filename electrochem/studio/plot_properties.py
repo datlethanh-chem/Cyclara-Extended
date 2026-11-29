@@ -4,9 +4,10 @@ from math import isfinite
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QMessageBox, QPushButton,
-                               QListWidget, QSplitter, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QListWidget, QSplitter, QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..palettes import CATEGORICAL, CUSTOM, category, repeat_style
+from ..palettes import CATEGORICAL, CUSTOM, category
+from .group_properties import FIELDS as GROUP_FIELDS, GroupProperties
 from .palette_controls import PaletteCombo
 from .plot_controls import AXIS_FIELDS, AXIS_VISIBILITY, CURVE_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_fields, field_panel
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, StatisticsStyle, Typography
@@ -296,18 +297,8 @@ def palette_assignments(objects, key):
     from ..plotting import cycle_colors
 
     groups = _palette_groups(objects, key)
-    assigned = {}
-    for index, (group, color) in enumerate(zip(groups, cycle_colors(len(groups), key))):
-        marker, line = repeat_style(key, index)
-        for obj in group:
-            updates = {"color": to_hex(color), "palette": key}
-            if line and obj.style.line == "default" and (obj.style.draw == "line"
-                    or obj.cycle is not None and obj.style.draw == "inherit"):
-                updates["line"] = line
-            elif marker and obj.style.symbol == "default" and obj.style.draw in {"inherit", "both", "symbol"}:
-                updates["symbol"] = marker
-            assigned[obj.key] = updates
-    return assigned
+    return {obj.key: {"color": to_hex(color), "palette": key}
+            for group, color in zip(groups, cycle_colors(len(groups), key)) for obj in group}
 
 
 STATISTICS_FIELDS = (
@@ -318,7 +309,7 @@ STATISTICS_FIELDS = (
 )
 
 
-def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
+def edit_data(parent, objects, selected=(), *, statistics=None, graphical_groups=None, saved_curves=None, preview=None):
     """Stage edits per selection so changing the tree selection never writes the plot."""
     if not objects:
         return ({}, statistics) if statistics is not None else {}
@@ -366,20 +357,44 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     custom.clicked.connect(palette.customize)
     palette_row.addWidget(custom)
     staged = {}
+    saved_curves = saved_curves or {}
     stat_style = statistics
     active = []
     fields_widget = None
     read = lambda: {}
-    def keys(item):
-        if item.childCount():
-            return {key for i in range(item.childCount()) for key in keys(item.child(i))}
-        return {item.data(0, Qt.UserRole)}
+    group_editor = GroupProperties(dialog, tree, data, graphical_groups or [], lambda group: assign_group(group))
+
     def chosen():
-        wanted = {key for item in tree.selectedItems() for key in keys(item)}
+        wanted = {key for item in tree.selectedItems() for key in group_editor.keys(item) if key in data}
         if linked.isChecked():
             pairs = {(key.rsplit("/", 3)[0], data[key].cycle) for key in wanted if data[key].cycle is not None}
             wanted |= {obj.key for obj in objects if (obj.key.rsplit("/", 3)[0], obj.cycle) in pairs}
         return [obj for obj in objects if obj.key in wanted]
+
+    def stage(key, updates):
+        base = data[key].style if key in data else saved_curves.get(key, CurveOptions())
+        previous = staged.get(key, base)
+        sizes = set(previous.explicit_sizes) | ({"size", "width"} & updates.keys())
+        style = CurveOptions.model_validate(previous.model_dump() | (updates | {"explicit_sizes": sorted(sizes)}))
+        if style != base:
+            staged[key] = style
+        else:
+            staged.pop(key, None)
+
+    def stage_group(group):
+        for key, changes in group.assigned_styles({key: obj.branch for key, obj in data.items()}).items():
+            if changes:
+                stage(key, changes)
+        group_editor.pending.discard(group.id)
+
+    def assign_group(group):
+        try:
+            save_fields()
+            stage_group(group_editor.groups[group.id])
+            refresh(group_tab=True)
+        except ValueError as exc:
+            QMessageBox.warning(dialog, "Check group styles", str(exc))
+
     def save_fields():
         nonlocal stat_style
         delta = read()
@@ -387,23 +402,23 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
         if stat_edits and stat_style is not None:
             stat_style = StatisticsStyle.model_validate(stat_style.model_dump() | stat_edits)
         value = palette.currentData()
-        changes = {}
         staged_objects = [replace(obj, style=staged.get(obj.key, obj.style)) for obj in active]
         authored = palette_assignments(staged_objects, value) if value else {}
         if "color" in delta:
             delta["palette"] = ""
         for obj in active:
             updates = authored.get(obj.key, {}) | delta
-            prior = staged.get(obj.key, obj.style)
-            if updates:
-                style = CurveOptions.model_validate(prior.model_dump() | updates)
-                if style != obj.style:
-                    changes[obj.key] = style
-                else:
-                    staged.pop(obj.key, None)
-        staged.update(changes)
+            if not updates:
+                continue
+            stage(obj.key, updates)
+            touched = set(updates) & GROUP_FIELDS.keys()
+            for key, group in list(group_editor.groups.items()):
+                if obj.key in group.members and touched:
+                    overrides = dict(group.overrides)
+                    overrides[obj.key] = sorted(set(overrides.get(obj.key, [])) | touched)
+                    group_editor.groups[key] = group.model_copy(update={"overrides": overrides})
         palette.select("")
-    def refresh():
+    def refresh(*_, group_tab=False):
         nonlocal active, fields_widget, read
         try:
             save_fields()
@@ -411,13 +426,20 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
             QMessageBox.warning(dialog, "Check data properties", str(exc))
             return
         if fields_widget is not None:
-            palette_controls.setParent(None)
+            palette_controls.setParent(dialog)
+            palette_controls.hide()
+            group_editor.setParent(dialog)
+            group_editor.hide()
             form.removeWidget(fields_widget)
+            fields_widget.setParent(None)
             fields_widget.deleteLater()
         active = chosen()
+        group_tab = group_editor.selected_group() is not None or group_tab
         if not active:
-            fields_widget = None
-            read = lambda: {}
+            fields_widget, read = field_panel(dialog, (), {}, tabs={"Group": []},
+                                             extras={"Group": (group_editor,)})
+            group_editor.show()
+            form.addWidget(fields_widget, 1)
             return
         baseline = [obj.effective | {key: value for key, value in staged.get(obj.key, obj.style).model_dump().items()
                                     if value != obj.style.model_dump()[key]} for obj in active]
@@ -436,9 +458,15 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
             fields.update(stats)
             tabs["Statistics"] = list(stats)
             values.update({f"stat_{key}": val for key, val in stat_style.model_dump().items()})
+        tabs["Group"] = []
         fields_widget, read = field_panel(dialog, fields.values(), values,
                                            effective=baseline[0], mixed=mixed, tabs=tabs,
-                                           extras={"Color": (palette_controls,)})
+                                           extras={"Color": (palette_controls,), "Group": (group_editor,)})
+        palette_controls.show()
+        group_editor.show()
+        if group_tab:
+            tabs_widget = fields_widget.findChild(QTabWidget)
+            tabs_widget.setCurrentIndex(tabs_widget.count() - 1)
         form.addWidget(fields_widget, 1)
     for key in selected:
         if key in leaves:
@@ -449,17 +477,20 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     tree.itemSelectionChanged.connect(refresh)
     linked.toggled.connect(refresh)
     refresh()
-    last = ({}, statistics)
+    last = ({}, statistics, list(graphical_groups or []))
     def submit(close):
         nonlocal last
         try:
             save_fields()
+            for group in group_editor.groups.values():
+                if group.id in group_editor.pending:
+                    stage_group(group)
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check data properties", str(exc))
             return
-        state = (dict(staged), stat_style)
+        state = (dict(staged), stat_style, list(group_editor.groups.values()))
         if preview and state != last:
-            preview(*state)
+            preview(*(state if graphical_groups is not None else state[:2]))
             last = state
         if close:
             dialog.accept()

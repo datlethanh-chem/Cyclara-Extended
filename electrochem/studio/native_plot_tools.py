@@ -12,9 +12,9 @@ from . import theme
 from .plot_clipboard import xy_columns
 from .plot_interaction import nearest_plot_point
 from .plot_controls import apply_pg_axis, clicked_axis
+from .line_styles import qt_key, qt_pen
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, drawing, safe_spacing
 
-PENS = {"-": Qt.SolidLine, "--": Qt.DashLine, "-.": Qt.DashDotLine, ":": Qt.DotLine}
 
 
 @dataclass
@@ -115,13 +115,12 @@ class NativePlotTools:
             edge = QColor(options.edge_color or options.color or trace.color)
             edge.setAlphaF(options.opacity)
             default = trace.defaults["pen"]
-            inherited_line = next((key for key, value in PENS.items() if default is not None
-                                   and value == pg.mkPen(default).style()), "none")
+            inherited_line = qt_key(pg.mkPen(default) if default is not None else None)
             marker = next((key for key, value in SYMBOLS.items() if trace.defaults["symbol"] == value[0]), "none")
             line, marker = drawing(options, inherited_line if options.line == "default" else options.line,
                                    marker if options.symbol == "default" else options.symbol)
-            width = options.width if options.width != CurveOptions().width or default is None else pg.mkPen(default).widthF()
-            attrs["pen"] = None if line == "none" else pg.mkPen(color, width=width, style=PENS[line])
+            width = options.width if options.width != CurveOptions().width or "width" in options.explicit_sizes or default is None else pg.mkPen(default).widthF()
+            attrs["pen"] = None if line == "none" else qt_pen(color, width, line)
             pg_marker = SYMBOLS[marker][0]
             attrs["symbol"] = ([pg_marker if i % options.every == 0 else None for i in range(len(trace.x))]
                                if pg_marker and options.every > 1 else pg_marker)
@@ -130,7 +129,7 @@ class NativePlotTools:
                 brush = trace.defaults["symbolBrush"]
                 filled = brush is not None and pg.mkBrush(brush).style() != Qt.NoBrush
             attrs.update(symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=color if filled else None,
-                         symbolSize=options.size if options.size != CurveOptions().size else trace.defaults["symbolSize"])
+                         symbolSize=options.size if options.size != CurveOptions().size or "size" in options.explicit_sizes else trace.defaults["symbolSize"])
         trace.item.setData(trace.x, trace.y, connect="finite", **attrs)
         visible = getattr(trace.item, "_cyclara_enabled", True) and (options is None or options.visible)
         trace.item.setVisible(visible)
@@ -263,18 +262,29 @@ class NativePlotTools:
         traces = [trace for entries in self.traces.values() for trace in entries.values()
                   if trace.kind == kind or trace.key in keys or hasattr(self.owner, "flexible")]
         options = [self.options(trace) for trace in traces]
-        objects = [DataObject(trace.key, self.owner.rec.label, trace.cycle, trace.branch,
+        objects = [DataObject(trace.key, self.owner.rec.label, trace.cycle,
+                              getattr(getattr(trace.item, "_peak_trace", None), "branch", trace.branch),
                               trace.label or trace.branch or trace.kind, style, self._effective(trace, style),
                               trace.kind in {"capacity", "efficiency", "average_voltage", "hysteresis"})
                    for trace, style in zip(traces, options)]
-        original = {target: self.appearance(target).curves for target in dict.fromkeys(t.kind for t in traces)}
-        def apply(updates, _):
-            for target, curves in original.items():
-                changed = curves | {t.key: updates[t.key] for t in traces if t.kind == target and t.key in updates}
-                if self.appearance(target).curves != changed:
-                    self.save(target, curves=changed)
+        original = {target: self.appearance(target) for target in dict.fromkeys(t.kind for t in traces)}
+        groups = {g.id: g for appearance in original.values() for g in appearance.graphical_groups}
+        linked_targets = {key.rsplit("/", 3)[1] for group in groups.values() for key in group.members}
+        original.update({target: self.appearance(target) for target in linked_targets - original.keys()})
+        saved_curves = {key: style for app in original.values() for key, style in app.curves.items()}
 
-        edit_data(self.owner, objects, keys, preview=apply)
+        def apply(updates, _, graphical_groups):
+            for target, app in original.items():
+                changed = app.curves | {key: style for key, style in updates.items() if key.rsplit("/", 3)[1] == target}
+                retained = [g for g in graphical_groups
+                            if any(key.rsplit("/", 3)[1] == target for key in g.members)
+                            or not g.members and (target == kind or g.id in {item.id for item in app.graphical_groups})]
+                retained += [g for g in app.graphical_groups if g.id not in groups]
+                current = self.appearance(target)
+                if current.curves != changed or current.graphical_groups != retained:
+                    self.save(target, curves=changed, graphical_groups=retained)
+
+        edit_data(self.owner, objects, keys, preview=apply, graphical_groups=list(groups.values()), saved_curves=saved_curves)
 
     @staticmethod
     def _effective(trace, style):
@@ -282,7 +292,7 @@ class NativePlotTools:
         pen = pg.mkPen(pen) if pen is not None else None
         marker = trace.defaults["symbol"]
         default_symbol = next((key for key, value in SYMBOLS.items() if value[0] == marker), "none")
-        line = next((key for key, value in PENS.items() if pen is not None and value == pen.style()), "none")
+        line = qt_key(pen)
         brush = trace.defaults["symbolBrush"]
         filled = brush is not None and pg.mkBrush(brush).style() != Qt.NoBrush
         return style.model_dump() | {"color": style.color or trace.color,

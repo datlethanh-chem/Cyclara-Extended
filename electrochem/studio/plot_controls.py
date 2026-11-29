@@ -1,12 +1,13 @@
 """Compact property dialogs and undo for comparison plot editing."""
 from PySide6.QtCore import Qt, QSize, QSettings
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QUndoCommand
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QUndoCommand
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 
+from .line_styles import LINE_LABELS, custom_dash, qt_pen, style_name
 from .plot_edit import AxisOptions, CurveOptions, SYMBOLS
 
 
@@ -28,16 +29,15 @@ def style_icon(field, value):
     import pyqtgraph as pg
     from pyqtgraph.graphicsItems.ScatterPlotItem import drawSymbol
 
-    tile = QPixmap(80, 36)
+    tile = QPixmap(180 if field == "line" else 80, 36)
     tile.setDevicePixelRatio(2)
     tile.fill(Qt.transparent)
     painter = QPainter(tile)
     painter.setRenderHint(QPainter.Antialiasing)
     color = QColor("#527fba")
-    if field == "line" and value in ("-", "--", ":", "-."):
-        modes = {"-": Qt.SolidLine, "--": Qt.DashLine, ":": Qt.DotLine, "-.": Qt.DashDotLine}
-        painter.setPen(QPen(color, 1.7, modes[value]))
-        painter.drawLine(3, 9, 37, 9)
+    if field == "line" and value not in (None, "default", "none"):
+        painter.setPen(qt_pen(color, 1.15, value))
+        painter.drawLine(3, 9, 87, 9)
     elif field == "symbol" and value in SYMBOLS and SYMBOLS[value][0]:
         painter.translate(20, 9)
         drawSymbol(painter, SYMBOLS[value][0], 11, pg.mkPen(color), pg.mkBrush(color))
@@ -58,6 +58,88 @@ class ReadableCombo(QComboBox):
         popup.resize(min(max(width, popup.width()), available.width()), min(max(height, popup.height()), available.height() - 25))
         popup.move(min(max(popup.x(), available.left()), available.right() - popup.width() + 1),
                    min(max(popup.y(), available.top()), available.bottom() - popup.height() + 1))
+
+
+
+class LineStylePicker(QWidget):
+    """A swatch dropdown and reusable numeric dash editor."""
+    def __init__(self, parent, *, inherit_label=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.combo = ReadableCombo()
+        self.combo.setIconSize(QSize(90, 18))
+        self.combo.setMinimumContentsLength(9)
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setAccessibleName("Line style")
+        layout.addWidget(self.combo, 1)
+        button = QPushButton("Custom…")
+        button.setToolTip("Create or edit a reusable dash pattern")
+        button.clicked.connect(self.edit_pattern)
+        layout.addWidget(button)
+        self.settings = QSettings("Cyclara", "plot-properties")
+        if inherit_label:
+            self.combo.addItem(inherit_label, "default")
+        for key in (*LINE_LABELS, *self.settings.value("custom_dash_patterns", [], type=list)):
+            if key in LINE_LABELS or self._stored_pattern(key):
+                self.add_style(key)
+
+    @staticmethod
+    def _stored_pattern(key):
+        try:
+            return key.startswith("custom:") and custom_dash(key[7:]) == key
+        except (AttributeError, ValueError):
+            return False
+
+    def add_style(self, key):
+        if self.combo.findData(key) < 0:
+            self.combo.addItem(style_icon("line", key), style_name(key), key)
+
+    def select(self, key):
+        if key and key != "default":
+            self.add_style(key)
+        self.combo.setCurrentIndex(self.combo.findData(key) if key else -1)
+
+    def value(self):
+        return self.combo.currentData()
+
+    def edit_pattern(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Custom dash pattern")
+        form = QFormLayout(dialog)
+        initial = self.value() or ""
+        text = QLineEdit(initial[7:] if initial.startswith("custom:") else "8, 2, 2, 3")
+        text.setToolTip("Alternating dash and gap lengths in units of the line width")
+        form.addRow("Dash and gap lengths", text)
+        preview = QLabel()
+        form.addRow("Preview", preview)
+        message = QLabel()
+        message.setWordWrap(True)
+        form.addRow(message)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        form.addRow(buttons)
+
+        def update():
+            try:
+                key = custom_dash(text.text())
+            except ValueError as exc:
+                message.setText(str(exc))
+                preview.clear()
+                buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+                return
+            message.clear()
+            preview.setPixmap(style_icon("line", key).pixmap(90, 18))
+            buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+
+        text.textChanged.connect(update)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        update()
+        if dialog.exec():
+            key = custom_dash(text.text())
+            remembered = self.settings.value("custom_dash_patterns", [], type=list)
+            self.settings.setValue("custom_dash_patterns", [key, *(v for v in remembered if v != key)][:40])
+            self.select(key)
 
 
 def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, extras=None):
@@ -85,7 +167,7 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
         key = f"{dialog.windowTitle()}/tab"
         selected = settings.value(key, 0, type=int)
         tab_widget.setCurrentIndex(max(0, min(len(tabs) - 1, selected)))
-        tab_widget.currentChanged.connect(lambda index: settings.setValue(key, index))
+        tab_widget.currentChanged.connect(lambda index, tab_key=key: settings.setValue(tab_key, index))
     elif len(fields) > 10:
         scroll, form = form_page()
         layout.addWidget(scroll)
@@ -107,6 +189,12 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
                 widget.setChecked(bool(value))
             read = widget.checkState
             readers[name] = widget.isChecked
+        elif name == "line":
+            widget = LineStylePicker(dialog, inherit_label=kind.get("default"))
+            widget.combo.setPlaceholderText("Mixed" if name in mixed else "Automatic")
+            widget.select(value if name not in mixed else None)
+            read = widget.value
+            readers[name] = widget.value
         elif isinstance(kind, dict):
             widget = ReadableCombo()
             if name in ("symbol", "line", "filled"):
@@ -404,8 +492,7 @@ AXIS_FIELDS = (
 )
 CURVE_FIELDS = (
     ("label", "Legend label", "scientific"), ("color", "Color", "color"), ("width", "Line width", float),
-    ("line", "Line style", {"default": "Default", "-": "Solid", "--": "Dashed", ":": "Dotted",
-                            "-.": "Dash-dot", "none": "No line"}),
+    ("line", "Line style", {"default": "Default", **LINE_LABELS}),
     ("visible", "Show curve", bool),
     ("symbol", "Symbol", {key: key.capitalize() for key in
                            ("default", *SYMBOLS)}),

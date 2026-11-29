@@ -356,13 +356,13 @@ class FigureEditor(QObject):
                               curve_effective(data, trace) | self.curve_values(index, trace.key),
                               data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention", "rate"})
                    for trace in data.series]
-        def apply(updates, statistics):
-            fields = {"curves": curves | updates}
+        def apply(updates, statistics, groups):
+            fields = {"curves": curves | updates, "graphical_groups": groups}
             if statistics is not None:
                 fields["statistics"] = statistics
             self.change(index, **fields)
 
-        edit_data(self.studio, objects, (key,) if key else (), preview=apply,
+        edit_data(self.studio, objects, (key,) if key else (), preview=apply, graphical_groups=data.appearance.graphical_groups, saved_curves=curves,
                   statistics=data.appearance.statistics if data.statistics_available else None)
 
     def curve_values(self, index, key):

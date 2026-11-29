@@ -189,6 +189,7 @@ def apply_overrides(fig, base, page):
     """Modify the existing publication artists, leaving all untouched properties alone."""
     from ..scientific_text import decorate
     from .plot_edit import CurveOptions, SYMBOLS, drawing
+    from .line_styles import mpl_key, mpl_line
 
     # A source convention may already attach complete IDs to its lines.
     by_key = {line.get_gid(): line for ax in fig.axes for line in ax.lines if line.get_gid()}
@@ -209,12 +210,15 @@ def apply_overrides(fig, base, page):
             old, new = (app.curves.get(trace.key, CurveOptions()) for app in (before, after))
             edits = {name: getattr(new, key) for key, name in names.items()
                      if getattr(old, key) != getattr(new, key) and getattr(new, key) not in ("", "default")}
+            for key, attr in (("width", "linewidth"), ("size", "markersize")):
+                if key in new.explicit_sizes and key not in old.explicit_sizes:
+                    edits[attr] = getattr(new, key)
             if old.symbol != new.symbol and new.symbol != "default":
                 edits["marker"] = SYMBOLS[new.symbol][1]
             if old.filled != new.filled and new.filled is not None:
                 edits["markerfacecolor"] = (new.color or line.get_color()) if new.filled else "none"
             if old.draw != new.draw:
-                current_line = edits.get("linestyle", line.get_linestyle().lower())
+                current_line = edits.get("linestyle", mpl_key(line))
                 marker = edits.get("marker", line.get_marker())
                 shape = next((key for key, value in SYMBOLS.items() if value[1] == marker), "none")
                 stroke, shape = drawing(new, current_line, shape)
@@ -226,6 +230,8 @@ def apply_overrides(fig, base, page):
                            edgecolor=new.edge_color or new.color or line.get_color(), alpha=new.opacity)
                     ax.set_xlim(*limits[0])
                     ax.set_ylim(*limits[1])
+            if "linestyle" in edits:
+                edits["linestyle"] = mpl_line(edits["linestyle"])
             line.set(**edits)
             if legend := ax.get_legend():
                 for sample, text in zip(legend.legend_handles, legend.get_texts()):

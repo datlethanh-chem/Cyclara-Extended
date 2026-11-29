@@ -30,6 +30,7 @@ from matplotlib.colors import to_hex
 from .cleaning import retained_voltage_points
 from .cycling import capacity_basis, cumulative_charge, cycle_capacity
 from . import origin_labtalk, plotting
+from .studio.line_styles import origin_line
 
 
 def _write_origin_csv(path, columns, long_names, units, comments):
@@ -107,8 +108,21 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
         color, marker = assigned.get(cycle, (plotting.BLUE, None))
         appearance = record.plot_appearance.get(kind) if record is not None else None
         override = appearance.curves.get(f"{record.dataset_id}/{kind}/{cycle}/{branch}") if appearance else None
+        from .studio.plot_edit import SYMBOLS, drawing
+
+        stroke = override.line if override and override.line != "default" else "-"
+        if override:
+            inherited = next((key for key, value in SYMBOLS.items() if value[1] == marker), "none")
+            stroke, shape = drawing(override, stroke, inherited if override.symbol == "default" else override.symbol)
+            marker = SYMBOLS[shape][1]
         return {"color": override.color if override and override.color else to_hex(color),
-                "marker": marker or ""}
+                "marker": marker or "", "line": stroke, "origin_line": origin_line(stroke),
+                "width": override.width if override and (override.width != 1.4 or "width" in override.explicit_sizes) else 1.,
+                "size": override.size if override and (override.size != 6 or "size" in override.explicit_sizes) else 3.,
+                "filled": override.filled if override and override.filled is not None else True,
+                "opacity": override.opacity if override else 1.,
+                "visible": override.visible if override else True}
+
     cols, ln, un, cm = [], [], [], []
     for c in selected:
         p = pairs.get(c)
@@ -224,6 +238,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
             graph["legend_style"] = axes[a]["legend_style"]
         for note in graph["annotations"]:
             note["text"] = _origin_text(note["text"])
+            note["origin_line"] = origin_line(note["line"])
 
         def axis_config(panel, side, index):
             options = getattr(panel.appearance, side)
@@ -264,6 +279,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                 stroke = style.model_dump() | {"color": color, "line": line, "marker": marker, "filled": filled}
                 stroke.update(artists.get(trace.key, artists.get(trace.key.split("/", 1)[-1], {})))
                 stroke["visible"] = visible_curve(panel, trace)
+                stroke["origin_line"] = origin_line(stroke["line"])
                 label = groups.get(trace.key, trace.legend)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
@@ -428,7 +444,7 @@ The standalone script uses Origin's built-in templates and error bars for SD
 on visible means. Mean ± SD band boundaries remain in the worksheet. Custom templates, exact
 legend placement, annotation styling, background shading and other publication
 layout details may need to be adjusted in Origin. The Python builder is also
-available. Native execution of the standalone script has not been verified.
+available. Extended dash patterns use the nearest supported Origin line style. Native execution of the standalone script has not been verified.
 """
 
 _SCRIPT = r'''"""Build an editable Origin project from the exported tables.
@@ -599,16 +615,29 @@ def legacy_graphs():
 
     def draw_cycle_curves(gl, sheet, plot):
         styles = spec.get("cycle_curve_styles", {}).get(plot, [])
-        markers = {"s": 1, "^": 3, "v": 4, "D": 5, "*": 8, "x": 7, "+": 6}
+        markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 18, "x": 7, "+": 6}
+        count = 0
         for k in range(0, sheet.cols, 2):
             style = styles[k // 2] if k // 2 < len(styles) else {}
             marker = markers.get(style.get("marker"), 0)
+            line = style.get("origin_line", 0)
+            if line is None and not marker:
+                continue
             color = style.get("color") or colors[(k // 4) % len(colors)]
-            curve = gl.add_plot(sheet, coly=k + 1, colx=k, type="y" if marker else "l")
-            props = {"line.width": 2}
+            kind = "s" if line is None else "y" if marker else "l"
+            curve = gl.add_plot(sheet, coly=k + 1, colx=k, type=kind)
+            if curve is None:
+                continue
+            count += 1
+            props = {"line.width": round(style.get("width", 1) * 2), "line.style": line or 0}
             if marker:
-                props.update({"symbol.kind": marker, "symbol.size": 3})
+                props.update({"symbol.kind": marker, "symbol.size": round(style.get("size", 3)),
+                              "symbol.interior": 0 if style.get("filled", True) else 1})
             plot_props(curve, color=color, **props)
+            if style.get("opacity", 1) < 1:
+                curve.transparency = round(100 * (1 - style["opacity"]))
+            if style.get("visible") is False:
+                lt(gl, f"set %({count}) -s 0;")
 
     # Graph 1: potential vs capacity, one XY pair per branch, cycles in blue shades
     g1 = op.new_graph(template="line", lname="Potential_capacity")
@@ -757,7 +786,7 @@ def custom_graph(graph):
         except (IndexError, TypeError):
             second = graph_page.add_layer(2 if "right" in graph else 3)
     primary = graph_page[0]
-    markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 13, "x": 8, "+": 7}
+    markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 18, "x": 7, "+": 6}
     lines = {"-": 0, "--": 1, ":": 2, "-.": 3}
     entries, used = [], set()
     counts = [0, 0]
@@ -766,7 +795,9 @@ def custom_graph(graph):
         gl = graph_page[layer]
         style = curve["style"]
         marker = markers.get(style["marker"], 0)
-        line = lines.get(style["line"])
+        line = style.get("origin_line", lines.get(style["line"]))
+        if line is None and not marker and style.get("draw") != "column":
+            continue
         kind = "c" if style.get("draw") == "column" else "l"
         if marker and kind != "c":
             kind = "y" if line is not None else "s"
@@ -777,7 +808,7 @@ def custom_graph(graph):
             continue
         counts[layer] += 1
         props = {"symbol.kind": marker, "symbol.size": round(style["size"]),
-                 "symbol.interior": 1 if style["filled"] else 2, "symbol.edgewidth": round(style["edge_width"]),
+                 "symbol.interior": 0 if style["filled"] else 1, "symbol.edgewidth": round(style["edge_width"]),
                  "line.width": round(style["width"] * 2), "line.style": line or 0}
         plot_props(plot, style["color"], **props)
         plot.transparency = round(100 * (1 - style["opacity"]))
@@ -822,11 +853,11 @@ def custom_graph(graph):
             lt(primary, f'label -s -n {name} "{safe_text(note["text"])}";',
                f"{name}.x={note['x']};", f"{name}.y={note['y']};")
             font(primary, name, note.get("style", {}))
-        elif note["kind"] in {"horizontal", "vertical"}:
+        elif note["kind"] in {"horizontal", "vertical"} and note.get("line") != "none":
             direction, key = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             lt(primary, f"draw -n {name} -l -{direction} {note[key]};")
             lt(primary, f"{name}.width={note.get('width', 1)};",
-               f"{name}.style={lines.get(note.get('line'), 1)};")
+               f"{name}.style={note.get('origin_line', lines.get(note.get('line'), 1))};")
             if color := rgb(note.get("color")):
                 lt(primary, f"{name}.color={color};")
             if note.get("text"):

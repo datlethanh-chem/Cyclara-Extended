@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from ..palettes import CATEGORICAL, category, valid_palette
+from .line_styles import checked_line
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -69,6 +71,7 @@ class AxisOptions(Options):
 
 class CurveOptions(Options):
     palette: str = ""  # optional source of the stored RGB color
+    explicit_sizes: list[Literal["width", "size"]] = Field(default_factory=list)
 
     @field_validator("palette")
     @classmethod
@@ -80,7 +83,13 @@ class CurveOptions(Options):
     draw: Literal["inherit", "line", "symbol", "both", "column"] = "inherit"
     color: Color | Literal[""] = ""
     width: float = Field(default=1.4, gt=0, le=20)
-    line: Literal["default", "-", "--", ":", "-.", "none"] = "default"
+    line: str = "default"
+
+    @field_validator("line")
+    @classmethod
+    def known_line(cls, value):
+        return checked_line(value) if value != "default" else value
+
     visible: bool = True
     symbol: Literal["default", "none", "circle", "square", "triangle", "inverted triangle", "diamond", "star", "cross", "plus"] = "default"
     filled: bool | None = None
@@ -93,6 +102,82 @@ class CurveOptions(Options):
     label: str = ""
 
 
+GroupField = Literal["color", "line", "symbol", "filled", "width", "size", "opacity"]
+
+
+class GraphicalGroup(Options):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    name: str = Field(min_length=1, max_length=120)
+    members: list[str] = Field(default_factory=list)
+    increment_by: Literal["dataset", "cycle", "curve"] = "cycle"
+    link_branches: bool = True
+    palette: str = ""
+    branch_fill: bool = False
+    rules: dict[GroupField, list[str | float | bool]] = Field(default_factory=dict)
+    overrides: dict[str, list[GroupField]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_group(self):
+        if self.palette and not valid_palette(self.palette):
+            raise ValueError("Unknown group palette.")
+        if len(set(self.members)) != len(self.members) or any(len(key.rsplit("/", 3)) != 4 for key in self.members):
+            raise ValueError("Invalid or repeated group members.")
+        if not self.overrides.keys() <= set(self.members):
+            raise ValueError("An override must belong to a group member.")
+        for field, values in self.rules.items():
+            if len(values) > 64:
+                raise ValueError("Group sequences support up to 64 entries.")
+            for value in values:
+                CurveOptions.model_validate({field: value})
+                if ((field in {"line", "symbol"} and value == "default") or
+                        field == "color" and not value):
+                    raise ValueError("Choose an explicit style or use Keep existing.")
+        return self
+
+    def with_members(self, members):
+        return self.model_copy(update={"members": members, "overrides": {
+            key: self.overrides[key] for key in members if key in self.overrides}})
+
+    def assigned_styles(self, branches=None):
+        """Resolve ordered appearance without ever consulting scientific data."""
+        from matplotlib.colors import to_hex
+        from ..plotting import cycle_colors
+
+        branches = branches or {}
+        indices = {}
+        positions = {}
+        for key in self.members:
+            dataset, plot, cycle, end = key.rsplit("/", 3)
+            branch = branches.get(key, end)
+            if self.increment_by == "dataset":
+                unit = dataset
+            elif self.increment_by == "cycle" and cycle != "0":
+                unit = dataset, cycle
+            elif self.link_branches and branch in {"charge", "discharge"} and plot != "peak_tracking":
+                unit = dataset, plot, cycle
+            else:
+                unit = key
+            positions[key] = indices.setdefault(unit, len(indices))
+
+        colors = cycle_colors(len(indices), self.palette) if self.palette else []
+        assigned = {}
+        for key, position in positions.items():
+            changes = {field: values[position % len(values)] for field, values in self.rules.items() if values}
+            if colors:
+                changes.update(color=to_hex(colors[position]), palette=self.palette)
+            elif "color" in changes:
+                changes["palette"] = ""
+            if self.branch_fill:
+                branch = branches.get(key, key.rsplit("/", 1)[1])
+                if branch in {"charge", "discharge"}:
+                    changes["filled"] = branch == "discharge"
+            overrides = set(self.overrides.get(key, ()))
+            if "color" in overrides:
+                overrides.add("palette")
+            assigned[key] = {field: value for field, value in changes.items() if field not in overrides}
+        return assigned
+
+
 class Annotation(Options):
     kind: Literal["text", "vertical", "horizontal", "x-range"]
     x: Number = 0.0
@@ -102,7 +187,10 @@ class Annotation(Options):
     visible: bool = True
     style: Typography = Field(default_factory=Typography)
     color: Color | Literal[""] = ""
-    line: Literal["-", "--", ":", "-."] = "--"
+    line: str = "--"
+
+    _line_pattern = field_validator("line")(checked_line)
+
     width: float = Field(default=1.0, gt=0, le=20)
 
     @model_validator(mode="after")
@@ -138,6 +226,7 @@ class PlotAppearance(Options):
     trend_visibility: dict[str, bool] = Field(default_factory=dict)
     statistics: StatisticsStyle = Field(default_factory=StatisticsStyle)
     curves: dict[str, CurveOptions] = Field(default_factory=dict)
+    graphical_groups: list[GraphicalGroup] = Field(default_factory=list)
     show_excluded: bool = False
     publication_guides: bool = False
     title: str = ""
@@ -157,6 +246,14 @@ class PlotAppearance(Options):
     annotations: list[Annotation] = Field(default_factory=list)
 
 
+    @model_validator(mode="after")
+    def unique_groups(self):
+        keys = [member for group in self.graphical_groups for member in group.members]
+        if len(set(keys)) != len(keys) or len({g.id for g in self.graphical_groups}) != len(self.graphical_groups):
+            raise ValueError("Each curve can belong to one graphical group in a plot.")
+        return self
+
+
 def curve_presentation(data, trace):
     """Resolve inherited line/marker styles once for both backends."""
     options = data.appearance.curves.get(trace.key) or CurveOptions()
@@ -173,7 +270,7 @@ def curve_presentation(data, trace):
 
 
 def drawing(options, line, marker):
-    if options.draw in {"line", "both"} and line == "none":
+    if options.draw in {"line", "both"} and line == "none" and options.line == "default":
         line = "-"
     elif options.draw in {"symbol", "column"}:
         line = "none"

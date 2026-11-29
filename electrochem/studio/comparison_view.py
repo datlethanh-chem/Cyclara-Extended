@@ -24,6 +24,7 @@ from .comparison import (BASES, BRANCHES, CURVES, PLOTS, REPLICATE_PLOTS, TIME_P
 from .comparison_setup import RateStageDialog, ReplicateDialog
 from .quantitative import write_rows
 from .strip import compress
+from .line_styles import qt_pen
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
                         branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing,
                         sd_bounds, visible_curve, visible_uncertainty)
@@ -32,7 +33,6 @@ from .rate_plot import RateOptions, band_sections, connections
 from .plot_controls import (ANNOTATION_FIELDS, MaskCommand, ReadableCombo, apply_pg_axis, clicked_axis,
                             edit_fields, plot_button)
 
-PENS = dict(zip(("-", "--", "-.", ":"), (Qt.SolidLine, Qt.DashLine, Qt.DashDotLine, Qt.DotLine)))
 
 
 class ComparisonView(QWidget):
@@ -481,7 +481,7 @@ class ComparisonView(QWidget):
             options, color, line, (marker, _), filled, label = curve_presentation(data, trace)
             shade = QColor(color)
             shade.setAlphaF(options.opacity)
-            pen = None if line == "none" else pg.mkPen(shade, width=options.width, style=PENS[line])
+            pen = None if line == "none" else qt_pen(shade, options.width, line)
             symbols = marker
             if marker and options.every > 1:
                 symbols = [marker if i % options.every == 0 else None for i in range(len(trace.x))]
@@ -975,13 +975,13 @@ class ComparisonView(QWidget):
                               self._curve_options(trace.key), curve_effective(data, trace),
                               data.plot in {"capacity", "efficiency", "average_voltage", "hysteresis", "retention", "rate"})
                    for trace in data.series]
-        def apply(updates, statistics):
-            fields = {"curves": data.appearance.curves | updates}
+        def apply(updates, statistics, groups):
+            fields = {"curves": data.appearance.curves | updates, "graphical_groups": groups}
             if statistics is not None:
                 fields["statistics"] = statistics
             self._change_appearance(**fields)
 
-        edit_data(self, objects, tuple(trace.key for trace in traces), preview=apply,
+        edit_data(self, objects, tuple(trace.key for trace in traces), preview=apply, graphical_groups=data.appearance.graphical_groups, saved_curves=data.appearance.curves,
                   statistics=data.appearance.statistics if data.plot in REPLICATE_PLOTS else None)
 
     def _copy_xy(self, traces):

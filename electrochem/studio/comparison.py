@@ -19,6 +19,7 @@ from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_c
 from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
+from .line_styles import mpl_line
 from .plot_cache import differential_curves
 from .peak_tracking import PeakResult, TrackingSettings
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
@@ -703,7 +704,7 @@ def draw_annotations(ax, notes):
         if note.kind in {"vertical", "horizontal"}:
             vertical = note.kind == "vertical"
             (ax.axvline if vertical else ax.axhline)(note.x if vertical else note.y, color=note.color or "gray",
-                                                     linewidth=note.width, linestyle=note.line,
+                                                     linewidth=note.width, linestyle=mpl_line(note.line),
                                                      gid=f"annotation:{index}")
             if note.text:
                 text = ax.annotate("", (note.x, .97) if vertical else (.97, note.y),
@@ -749,7 +750,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
             ax.plot(trace.x, trace.plotted_y, linestyle="None", marker="None", color=color, gid=trace.key)
         elif visible:
             x, y = connected_xy(trace.x, trace.plotted_y, connections(trace))
-            ax.plot(x, y, color=color, linestyle=line, linewidth=options.width,
+            ax.plot(x, y, color=color, linestyle=mpl_line(line), linewidth=options.width,
                     marker=marker, markersize=options.size, markerfacecolor=color if filled else "none",
                     markeredgecolor=options.edge_color or color, markeredgewidth=options.edge_width,
                     markevery=options.every, alpha=options.opacity, label=labels.get(trace.key), gid=trace.key)

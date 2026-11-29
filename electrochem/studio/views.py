@@ -27,6 +27,7 @@ from ..plotting import capacity_basis
 from .palette_controls import PaletteCombo
 from .plot_edit import PlotAppearance
 from . import theme
+from .line_styles import qt_pen
 from .model import Record, reason_for
 from .motion import Motion, animate
 from .native_plot_tools import NativePlotTools
@@ -1290,7 +1291,7 @@ class EvolutionView(View):
             for trace in data.series:
                 opts, color, line, *_ = curve_presentation(data, trace)
                 item = pg.PlotDataItem(trace.x, trace.plotted_y, connect="finite",
-                                       pen=_pen(QColor(color), opts.width, Qt.DashLine if line == "--" else Qt.SolidLine))
+                                       pen=qt_pen(color, opts.width, line))
                 item.setZValue(10 if trace.cycle == self.focus else 1)
                 item._peak_trace = trace
                 pi.addItem(self.keep(item, trace.x, trace.plotted_y, plot=self.plot, kind="waterfall",

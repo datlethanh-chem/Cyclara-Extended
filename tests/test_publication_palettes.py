@@ -149,5 +149,5 @@ def test_palette_picker_assignment_project_and_figure_transfer(win, app, workspa
                           "Discharge", default, {}) for i in range(4)]
     wraps = palette_assignments(objects, "tol-high-contrast")
     assert wraps[objects[0].key]["color"] == wraps[objects[3].key]["color"]
-    assert wraps[objects[3].key]["symbol"] == "square"
+    assert set(wraps[objects[3].key]) == {"color", "palette"}
     assert Appearance.model_validate_json('{"palette":"custom:#123456,#ddeeff"}').palette == "custom:#123456,#ddeeff"
