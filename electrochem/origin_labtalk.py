@@ -594,6 +594,8 @@ def write(folder, spec):
     directory = folder.resolve().as_posix().rstrip("/") + "/"
     command = f'run.section("{directory}build_origin_project.ogs", Main, "{directory}");'
     (folder / "RUN_IN_ORIGIN.txt").write_text(
-        command + "\n\nPaste the command into Origin’s Script Window and press Enter. "
-        "If you move the package, replace both folder paths with its new location. Keep the trailing slash.\n",
+        command + f'\nrun -pyf "{directory}build_origin_project.py";\n\n'
+        "Paste one line into Origin’s Script Window and press Enter. The first runs LabTalk. "
+        "The second runs embedded Python. If you move the package, update the paths in the command you choose. "
+        "Keep the trailing slash on the LabTalk CSV directory.\n",
         encoding="utf-8-sig")

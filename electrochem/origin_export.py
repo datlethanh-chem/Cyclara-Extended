@@ -537,9 +537,15 @@ later must be installed; Windows only). By hand instead:
   1. On the PC with Origin 2021 or later:  pip install originpro
   2. Copy this folder there, open a command prompt in it and run:
          python build_origin_project.py
-  3. Origin opens, imports the tables, draws the four graphs and saves
+  3. Origin opens, imports the tables, draws the available graphs and saves
      <cell>.opju next to the script. Every graph is a normal Origin graph:
      double-click any axis, curve or legend to edit it.
+
+Embedded Python in Origin:
+  1. Open a fresh Origin project and choose Window > Script Window.
+  2. Paste the run -pyf command from RUN_IN_ORIGIN.txt. Update the script path
+     if you moved the export folder.
+  3. Check origin_build.log for each graph's curve count and any limitations.
 
 Standalone LabTalk (no Python):
   1. Start a fresh Origin project and open Window > Script Window.
@@ -558,7 +564,8 @@ optional Python builder for custom Origin templates.
 
 _SCRIPT = r'''"""Build an editable Origin project from the exported tables.
 
-Run on a PC with Origin 2021 or later:  pip install originpro ; python build_origin_project.py
+Paste the run -pyf command from RUN_IN_ORIGIN.txt into Origin's Script Window.
+The script can also be run with external Python and OriginLab's originpro.
 """
 import csv
 import json
@@ -578,6 +585,8 @@ def log(*parts):
     msg = " ".join(str(x) for x in parts)
     print(msg)
     LOG.write(msg + "\n"); LOG.flush()
+
+
 with open(os.path.join(HERE, "origin_spec.json"), encoding="utf-8") as manifest:
     spec = json.load(manifest)
 
@@ -703,6 +712,23 @@ def plot_props(p, color=None, **props):
             log("  (plot property skipped:", k, ")", exc)
 
 
+graph_counts = []
+
+
+def report_graph(page, name, created, expected):
+    status = "built" if created and created == expected else "partial" if created else "failed"
+    graph_counts.append((created, expected))
+    log(f"{name}: {created}/{expected} curves created ({status}).")
+    if not created and page is not None:
+        try:
+            if hasattr(page, "destroy"):
+                page.destroy()
+            else:
+                op.lt_exec(f"win -cd {page.name};")
+        except Exception as exc:
+            log("Could not close empty graph:", name, exc)
+
+
 def legacy_graphs():
     cycles, ckeys = load_table("cycles", os.path.join(HERE, "cycles.csv"))
     branches, _ = load_table("branches", os.path.join(HERE, "branches.csv"))
@@ -725,7 +751,7 @@ def legacy_graphs():
     def draw_cycle_curves(gl, sheet, plot):
         styles = spec.get("cycle_curve_styles", {}).get(plot, [])
         markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 18, "x": 7, "+": 6}
-        count = 0
+        expected = created = 0
         for k in range(0, sheet.cols, 2):
             style = styles[k // 2] if k // 2 < len(styles) else {}
             marker = markers.get(style.get("marker"), 0)
@@ -734,10 +760,11 @@ def legacy_graphs():
                 continue
             color = style.get("color") or colors[(k // 4) % len(colors)]
             kind = "s" if line is None else "y" if marker else "l"
+            expected += 1
             curve = gl.add_plot(sheet, coly=k + 1, colx=k, type=kind)
             if curve is None:
                 continue
-            count += 1
+            created += 1
             props = {"line.width": round(style.get("width", 1) * 2), "line.style": line or 0}
             if marker:
                 props.update({"symbol.kind": marker, "symbol.size": round(style.get("size", 3)),
@@ -746,12 +773,13 @@ def legacy_graphs():
             if style.get("opacity", 1) < 1:
                 curve.transparency = round(100 * (1 - style["opacity"]))
             if style.get("visible") is False:
-                lt(gl, f"set %({count}) -s 0;")
+                lt(gl, f"set %({created}) -s 0;")
+        return created, expected
 
     # Graph 1: potential vs capacity, one XY pair per branch, cycles in blue shades
     g1 = op.new_graph(template="line", lname="Potential_capacity")
     gl = g1[0]
-    draw_cycle_curves(gl, curves, "profiles")
+    profiles_count = draw_cycle_curves(gl, curves, "profiles")
     gl.rescale()
     style_layer(gl, spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", spec["potential_label_title"],
                 xlim=(-0.03 * spec["capacity_max"], 1.05 * spec["capacity_max"]), ylim=(emin - epad, emax + 0.35 * (emax - emin)))
@@ -774,7 +802,7 @@ def legacy_graphs():
     # Graph 3: dQ/dE with potential on the vertical axis
     g3 = op.new_graph(template="line", lname="dQdE")
     gl = g3[0]
-    draw_cycle_curves(gl, dqde, "differential")
+    differential_count = draw_cycle_curves(gl, dqde, "differential")
     gl.rescale()
     xl = 1.1 if spec["dqde_units"] == "a.u." else None
     rows = ((len(sel) + 1) // 2 if len(sel) > 4 else len(sel)) + 1
@@ -817,6 +845,15 @@ def legacy_graphs():
     style_layer(l2, "Time (h)", "Current (mA)")
     lt(l1, "label -r legend;")
     lt(l2, "label -r legend;")
+
+    for page, name, count in (
+        (g1, "Potential capacity", profiles_count),
+        (g2, "Capacity and efficiency", (sum(p is not None for p in (pc_, pd_, pe_)), 3)),
+        (g3, "Differential capacity", differential_count),
+        (g4, "Average voltage", (sum(p is not None for p in (p1, p2, p3)), 3)),
+        (g5, "Overview time", (len(l1.plot_list()) + len(l2.plot_list()), 2)),
+    ):
+        report_graph(page, name, *count)
 
 
 def safe_text(value):
@@ -878,58 +915,115 @@ def configure_axis(gl, dimension, axis, label_object):
     font(gl, label_object, axis.get("text_style", {}))
 
 
-def custom_graph(graph):
-    wks, _ = load_table(graph["name"], os.path.join(HERE, graph["worksheet"]))
-    wks.cols_axis(graph["designations"])
-    if not graph["make_graph"]:
-        return
-    template = graph["template"]
-    default = "DoubleY" if "right" in graph else "DoubleX" if "top" in graph else "line"
-    graph_page = op.new_graph(template=os.path.join(HERE, template) if template else default, lname=graph["name"])
-    if graph_page is None:
-        log("Template unavailable; using a plain graph:", template or default)
-        graph_page = op.new_graph(template="line", lname=graph["name"])
-    if "right" in graph or "top" in graph:
+def add_xy(gl, wks, x, y, kind, error):
+    before = len(gl.plot_list())
+    if error is not None:
         try:
-            second = graph_page[1]
-        except (IndexError, TypeError):
-            second = graph_page.add_layer(2 if "right" in graph else 3)
-    primary = graph_page[0]
+            gl.add_plot(wks, colx=x, coly=y, type=kind, colyerr=error)
+        except TypeError:
+            pass  # The older originpro signature does not accept colyerr.
+        except Exception as exc:
+            log("Y-error insertion failed:", exc)
+        plots = gl.plot_list()
+        if len(plots) == before:
+            # An explicit error range is supported by older originpro versions.
+            try:
+                gl.add_plot(f"{wks.lt_range(False)}!({x+1},{y+1},{error+1})", type=kind)
+            except Exception as exc:
+                log("Y-error range insertion failed:", exc)
+            plots = gl.plot_list()
+        if len(plots) > before:
+            return plots[before], before + 1, len(plots) > before + 1
+
+    gl.add_plot(wks, colx=x, coly=y, type=kind)
+    plots = gl.plot_list()
+    return (plots[before] if len(plots) > before else None), before + 1, False
+
+
+def custom_graph(graph):
+    name = graph["name"]
     markers = {"o": 2, "s": 1, "^": 3, "v": 4, "D": 5, "*": 18, "x": 7, "+": 6}
     lines = {"-": 0, "--": 1, ":": 2, "-.": 3}
-    entries, used = [], set()
-    counts = [0, 0]
+    planned = []
     for curve in graph["curves"]:
-        layer = curve["layer"]
-        gl = graph_page[layer]
         style = curve["style"]
         marker = markers.get(style["marker"], 0)
         line = style.get("origin_line", lines.get(style["line"]))
         if line is None and not marker and style.get("draw") != "column":
             continue
-        kind = "c" if style.get("draw") == "column" else "l"
-        if marker and kind != "c":
-            kind = "y" if line is not None else "s"
-        plot = gl.add_plot(wks, colx=curve["x"], coly=curve["y"], type=kind,
-                           colyerr=curve.get("error", -1) if graph.get("statistics", {}).get("sd", "bars") == "bars" else -1)
+        kind = "c" if style.get("draw") == "column" else "y" if marker and line is not None else "s" if marker else "l"
+        planned.append((curve, marker, line, kind))
+
+    graph_page = None
+    try:
+        wks, _ = load_table(name, os.path.join(HERE, graph["worksheet"]))
+        wks.cols_axis(graph["designations"])
+        if not graph["make_graph"]:
+            log(name + ": worksheet exported (data only).")
+            return
+        if not planned:
+            report_graph(None, name, 0, 0)
+            return
+        template = graph["template"]
+        default = "DoubleY" if "right" in graph else "DoubleX" if "top" in graph else "line"
+        graph_page = op.new_graph(template=os.path.join(HERE, template) if template else default, lname=name)
+        if graph_page is None:
+            log("Template unavailable; using a plain graph:", template or default)
+            graph_page = op.new_graph(template="line", lname=name)
+        if "right" in graph or "top" in graph:
+            try:
+                second = graph_page[1]
+            except (IndexError, TypeError):
+                second = graph_page.add_layer(2 if "right" in graph else 3)
+        primary = graph_page[0]
+    except Exception as exc:
+        log("Graph setup failed:", name, exc)
+        if graph["make_graph"]:
+            report_graph(graph_page, name, 0, len(planned))
+        return
+
+    entries, used = [], set()
+    created = 0
+    for curve, marker, line, kind in planned:
+        layer = curve["layer"]
+        style = curve["style"]
+        uncertainty = curve.get("uncertainty", graph.get("statistics", {}))
+        mode = (uncertainty or {}).get("sd", "bars" if uncertainty is not None else "none")
+        error = curve.get("error") if mode == "bars" else None
+        try:
+            gl = graph_page[layer]
+            plot, plot_index, error_drawn = add_xy(gl, wks, curve["x"], curve["y"], kind, error)
+        except Exception as exc:
+            log("Curve failed:", curve["id"], exc)
+            continue
         if plot is None:
             log("Curve skipped by Origin:", curve["id"])
             continue
-        counts[layer] += 1
+        created += 1
+        if error is not None and not error_drawn:
+            log("Y error bars could not be confirmed; mean curve and SD worksheet column retained:", curve["id"])
+        elif mode == "band" and curve.get("band_segments"):
+            log("SD band retained as worksheet data; use the LabTalk export to render it:", curve["id"])
         props = {"symbol.kind": marker, "symbol.size": round(style["size"]),
                  "symbol.interior": 0 if style["filled"] else 1, "symbol.edgewidth": round(style["edge_width"]),
                  "line.width": round(style["width"] * 2), "line.style": line or 0}
         plot_props(plot, style["color"], **props)
-        plot.transparency = round(100 * (1 - style["opacity"]))
+        try:
+            plot.transparency = round(100 * (1 - style["opacity"]))
+        except Exception as exc:
+            log("  (plot transparency skipped)", exc)
         if edge := rgb(style.get("edge_color")):
-            lt(gl, f"range cyEdge=!{counts[layer]};", f"set cyEdge -cse {edge};")
+            lt(gl, f"range cyEdge=!{plot_index};", f"set cyEdge -cse {edge};")
         if style.get("visible") is False:
-            lt(gl, f"set %({counts[layer]}) -s 0;")
+            lt(gl, f"set %({plot_index}) -s 0;")
         if curve["legend_group"] not in used and style.get("visible", True):
             used.add(curve["legend_group"])
-            plot_index = counts[layer]
             location = f"{layer + 1}.{plot_index}" if layer else str(plot_index)
             entries.append(rf"\l({location}) " + safe_text(curve["label"]))
+
+    report_graph(graph_page, name, created, len(planned))
+    if not created:
+        return
     primary.rescale()
     if background := rgb(graph.get("background")):
         lt(primary, f"layer.background={background};")
@@ -997,7 +1091,18 @@ for graph in spec.get("graphs", []):
     try:
         custom_graph(graph)
     except Exception as exc:
-        log("Graph skipped:", graph["name"], exc)
+        log("Graph formatting incomplete:", graph["name"], exc)
+
+if graph_counts:
+    built = sum(created > 0 and created == expected for created, expected in graph_counts)
+    partial = sum(0 < created < expected for created, expected in graph_counts)
+    failed = sum(created == 0 for created, _ in graph_counts)
+    log(f"Graphs: {built} built, {partial} partial, {failed} failed.")
+    if failed == len(graph_counts):
+        message = "No graph curves were created. Project was not saved. See origin_build.log."
+        log(message)
+        LOG.close()
+        raise RuntimeError(message)
 
 try:
     op.lt_exec(f'type "Built by {spec.get("software", "electrochem-toolkit")}";')
@@ -1009,7 +1114,10 @@ number = 2
 while os.path.exists(out):
     out = os.path.join(HERE, f"{stem}_{number}.opju")
     number += 1
-op.save(out)
+if op.save(out) is False:
+    log("Origin could not save the project:", out)
+    LOG.close()
+    raise RuntimeError("Origin could not save the project. See origin_build.log.")
 log("saved", out)
 LOG.close()
 if op.oext:
