@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from ..palettes import CATEGORICAL, category, valid_palette
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
 Number = Annotated[float, Field(allow_inf_nan=False)]
@@ -66,6 +68,15 @@ class AxisOptions(Options):
 
 
 class CurveOptions(Options):
+    palette: str = ""  # optional source of the stored RGB color
+
+    @field_validator("palette")
+    @classmethod
+    def known_palette(cls, key):
+        if key and not valid_palette(key):
+            raise ValueError("Unknown publication palette")
+        return key
+
     draw: Literal["inherit", "line", "symbol", "both", "column"] = "inherit"
     color: Color | Literal[""] = ""
     width: float = Field(default=1.4, gt=0, le=20)
@@ -111,6 +122,15 @@ class StatisticsStyle(Options):
 
 
 class PlotAppearance(Options):
+    map_palette: str = ""
+
+    @field_validator("map_palette")
+    @classmethod
+    def known_map_palette(cls, key):
+        if key and (not valid_palette(key) or category(key) == CATEGORICAL):
+            raise ValueError("Unknown color map")
+        return key
+
     x: AxisOptions = Field(default_factory=AxisOptions)
     y: AxisOptions = Field(default_factory=AxisOptions)
     top: AxisOptions = Field(default_factory=AxisOptions)

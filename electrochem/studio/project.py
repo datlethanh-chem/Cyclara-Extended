@@ -187,9 +187,9 @@ class Appearance(Model):
     @field_validator("palette")
     @classmethod
     def known_palette(cls, key):
-        from ..palettes import PRESETS, custom_colors
+        from ..palettes import valid_palette
 
-        if key not in PRESETS and not custom_colors(key):
+        if not valid_palette(key):
             raise ValueError("Unknown publication palette")
         return key
 

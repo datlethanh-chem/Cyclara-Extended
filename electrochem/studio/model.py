@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .plot_edit import PlotAppearance
 from .peak_tracking import TrackingSettings
+from ..palettes import BASE_CELL_COLORS
 from ..composition import Composition, ProfileAxes
 from ..differential import Interpolation, LinearInterpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
@@ -158,7 +159,7 @@ def open_questions(a: Answers, loaded: Loaded | None, run: Run | None = None) ->
 
 # ------------------------------------------------------------------ records
 
-DATASET_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#332288")
+DATASET_COLORS = BASE_CELL_COLORS
 
 
 @dataclass(frozen=True)

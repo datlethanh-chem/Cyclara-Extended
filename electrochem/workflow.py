@@ -624,10 +624,13 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
         evo = run.all_cycles if getattr(o, "evolution_cycles", "all") == "all" else sel
         pairs = [p for p in seg.pairs if p.index in set(evo)]
         n_dir = max(sum(1 for p in pairs if p.charge is not None), sum(1 for p in pairs if p.discharge is not None))
+        from .palettes import palette_map
+        appearance = o.studio_plot_record.plot_appearance.get("dqde_map") if o.studio_plot_record else None
+        cmap = palette_map(appearance.map_palette) if appearance else None
         if n_dir >= 1:
-            b["dqde_map"] = lambda: plotting.fig6_dqde_map(run.dqde_curves(evo), s, tab, units=o.dqde_units, journal=j)
+            b["dqde_map"] = lambda: plotting.fig6_dqde_map(run.dqde_curves(evo), s, tab, units=o.dqde_units, journal=j, cmap=cmap)
         if n_dir >= 2:
-            b["dqde_surface"] = lambda: plotting.fig7_dqde_surface(run.dqde_curves(evo), s, tab, units=o.dqde_units, journal=j)
+            b["dqde_surface"] = lambda: plotting.fig7_dqde_surface(run.dqde_curves(evo), s, tab, units=o.dqde_units, journal=j, cmap=cmap)
     if tab.e is not None:
         b["overview_time"] = lambda: plotting.overview_time(tab, s, journal=j, seg=seg)
     if any(c.complete for c in an.cycles):
@@ -706,7 +709,8 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
                 csv.writer(fh).writerows(differential.grid_rows(grids, reconstruction=True))
         if o.origin:
             say("Writing the Origin folder")
-            origin_export.write(out, tab, seg, an, s, selected, dq_objs, o.dqde_units, run.dqde_mv, o.ce_range)
+            origin_export.write(out, tab, seg, an, s, selected, dq_objs, o.dqde_units, run.dqde_mv, o.ce_range,
+                                palette=o.palette, record=o.studio_plot_record)
             origin_export.write_plateau_tables(out / "origin", plateaus)
     for name in ORDER:
         if name in o.plots and name in builders:

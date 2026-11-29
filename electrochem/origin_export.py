@@ -25,6 +25,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+from matplotlib.colors import to_hex
 
 from .cleaning import retained_voltage_points
 from .cycling import capacity_basis, cumulative_charge, cycle_capacity
@@ -77,7 +78,8 @@ def _table(path, records, units=None):
     _write_origin_csv(path, cols, [_long_name(k) for k in keys], [units.get(k, _units_from_name(k)) for k in keys], keys)
 
 
-def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bin_mV=10.0, ce_range="auto") -> Path:
+def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bin_mV=10.0, ce_range="auto",
+          *, palette="blues", record=None) -> Path:
     odir = out / "origin"
     odir.mkdir(exist_ok=True)
     basis = capacity_basis(s)
@@ -96,6 +98,17 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
     elabel = "Cell voltage" if s.terminal_voltage else ("Potential vs. " + s.reference if s.reference else "Potential")
     elabel_title = "Cell voltage (V)" if s.terminal_voltage else ("Potential (V) vs. " + _origin_reference(s.reference) if s.reference else "Potential (V)")
     pairs = {p.index: p for p in seg.pairs}
+    valid_cycles = [c for c in selected if c in pairs]
+    assigned = dict(zip(valid_cycles, zip(plotting.cycle_colors(len(valid_cycles), palette),
+                                          plotting.cycle_markers(len(valid_cycles), palette))))
+    curve_styles = {"profiles": [], "differential": []}
+
+    def style(kind, cycle, branch):
+        color, marker = assigned.get(cycle, (plotting.BLUE, None))
+        appearance = record.plot_appearance.get(kind) if record is not None else None
+        override = appearance.curves.get(f"{record.dataset_id}/{kind}/{cycle}/{branch}") if appearance else None
+        return {"color": override.color if override and override.color else to_hex(color),
+                "marker": marker or ""}
     cols, ln, un, cm = [], [], [], []
     for c in selected:
         p = pairs.get(c)
@@ -110,6 +123,7 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
             ln += [qlabel.split(" (")[0], elabel]
             un += [qunit, "V"]
             cm += [f"cycle {c} {br.direction}", f"cycle {c} {br.direction}"]
+            curve_styles["profiles"].append(style("profiles", c, br.direction))
     _write_origin_csv(odir / "curves_potential_capacity_wide.csv", cols, ln, un, cm)
 
     # wide dQ/dE: X = dQ/dE, Y = potential (vertical orientation), pair per branch
@@ -122,6 +136,7 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
         un += ["a.u." if dqde_units == "au" else cv.basis, "V"]
         spacing = cv.bin_mV if cv.origin_style else bin_mV
         cm += [f"cycle {c} {cv.direction}, {spacing:g} mV bins"] * 2
+        curve_styles["differential"].append(style("differential", c, cv.direction))
     _write_origin_csv(odir / "dqde_wide.csv", cols, ln, un, cm)
 
     # overview
@@ -139,6 +154,7 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
     from . import CREDIT
     spec = {
         "software": CREDIT,
+        "cycle_curve_styles": curve_styles,
         "cell": tab.source_name, "capacity_unit_title": qunit_title, "potential_label_title": elabel_title,
         "potential_min": float(np.nanmin(e_all)), "potential_max": float(np.nanmax(e_all)), "capacity_max": q_max,
         "n_cycles": int(an.summary.complete_cycles), "capacity_label": qlabel.split(" (")[0], "capacity_unit": qunit,
@@ -581,12 +597,23 @@ def legacy_graphs():
     emin, emax = spec["potential_min"], spec["potential_max"]
     epad = 0.05 * (emax - emin)
 
+    def draw_cycle_curves(gl, sheet, plot):
+        styles = spec.get("cycle_curve_styles", {}).get(plot, [])
+        markers = {"s": 1, "^": 3, "v": 4, "D": 5, "*": 8, "x": 7, "+": 6}
+        for k in range(0, sheet.cols, 2):
+            style = styles[k // 2] if k // 2 < len(styles) else {}
+            marker = markers.get(style.get("marker"), 0)
+            color = style.get("color") or colors[(k // 4) % len(colors)]
+            curve = gl.add_plot(sheet, coly=k + 1, colx=k, type="y" if marker else "l")
+            props = {"line.width": 2}
+            if marker:
+                props.update({"symbol.kind": marker, "symbol.size": 3})
+            plot_props(curve, color=color, **props)
+
     # Graph 1: potential vs capacity, one XY pair per branch, cycles in blue shades
     g1 = op.new_graph(template="line", lname="Potential_capacity")
     gl = g1[0]
-    for k in range(0, curves.cols, 2):
-        p = gl.add_plot(curves, coly=k + 1, colx=k, type="l")
-        plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
+    draw_cycle_curves(gl, curves, "profiles")
     gl.rescale()
     style_layer(gl, spec["capacity_label"] + " (" + spec["capacity_unit_title"] + ")", spec["potential_label_title"],
                 xlim=(-0.03 * spec["capacity_max"], 1.05 * spec["capacity_max"]), ylim=(emin - epad, emax + 0.35 * (emax - emin)))
@@ -609,9 +636,7 @@ def legacy_graphs():
     # Graph 3: dQ/dE with potential on the vertical axis
     g3 = op.new_graph(template="line", lname="dQdE")
     gl = g3[0]
-    for k in range(0, dqde.cols, 2):
-        p = gl.add_plot(dqde, coly=k + 1, colx=k, type="l")
-        plot_props(p, color=colors[(k // 2) // 2 % len(colors)], **{"line.width": 2})
+    draw_cycle_curves(gl, dqde, "differential")
     gl.rescale()
     xl = 1.1 if spec["dqde_units"] == "a.u." else None
     rows = ((len(sel) + 1) // 2 if len(sel) > 4 else len(sel)) + 1

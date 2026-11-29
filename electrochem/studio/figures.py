@@ -11,7 +11,7 @@ import io
 from dataclasses import replace
 import threading
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSize, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
@@ -21,6 +21,7 @@ from .. import plotting, workflow
 from . import theme, worker
 from .figure_editor import FigureEditor
 from .panels import Panel
+from ..palettes import CUSTOM, DIVERGING, SEQUENTIAL
 from .palette_controls import PaletteCombo
 from .plot_controls import ReadableCombo, plot_button
 from .publication import Page, PageOptions, build_page, click_targets
@@ -181,12 +182,21 @@ class FigureStudio(QWidget):
         palette_label = QLabel("Cycle colours")
         self._option_labels["palette"] = palette_label
         sl.addWidget(palette_label)
-        self.palette = PaletteCombo(self)
+        self.palette = PaletteCombo(self, sample_count=lambda _: len(self.selected_cycles(self.rec)) if self.rec else 7)
         self.palette.currentIndexChanged.connect(self._changed)
         self.edit_palette = QPushButton("Edit color palette…")
         self.edit_palette.clicked.connect(self.palette.customize)
         sl.addWidget(self.palette)
         sl.addWidget(self.edit_palette)
+        self._option_labels["map_palette"] = QLabel("Color map")
+        self.map_palette = PaletteCombo(self, inherited=True, categories=(SEQUENTIAL, DIVERGING, CUSTOM),
+                                        inherit_label="Default map colors")
+        self.map_palette.currentIndexChanged.connect(self._map_palette_changed)
+        self.edit_map_palette = QPushButton("Edit map palette…")
+        self.edit_map_palette.clicked.connect(self.map_palette.customize)
+        for widget in (self._option_labels["map_palette"], self.map_palette, self.edit_map_palette):
+            sl.addWidget(widget)
+            widget.hide()
         combo("Coulombic efficiency axis", [("Zoomed to the data", "auto"), ("0 to 100 %", "full")], "ce")
         combo("Differential capacity", [("Normalised (a.u.)", "au"), ("Real units", "real")], "dq")
         combo("dQ/dE map and surface", [("Every cycle", "all"), ("Selected cycles", "selected")], "evo")
@@ -307,6 +317,17 @@ class FigureStudio(QWidget):
             self.configurationChanged.emit()
             self._timer.start()
 
+    def _map_palette_changed(self, *_):
+        if self.rec is None or self.current not in {"dqde_map", "dqde_surface"}:
+            return
+        from .plot_edit import PlotAppearance
+
+        styles = dict(self.rec.plot_appearance if self.plot_style_snapshot is None else self.plot_style_snapshot)
+        base = styles.get("dqde_map", PlotAppearance())
+        styles["dqde_map"] = base.model_copy(update={"map_palette": self.map_palette.currentData() or ""})
+        self.plot_style_snapshot = styles
+        self._changed()
+
     def options(self) -> workflow.ExportOptions:
         plots = {self.list.item(k).data(Qt.UserRole) for k in range(self.list.count())
                  if self.list.item(k).checkState() == Qt.Checked}
@@ -400,6 +421,7 @@ class FigureStudio(QWidget):
         plot = self.current
         choice = self.comparison.plot if self.comparison is not None else None
         flags = {"palette": plot in {"potential_capacity", "dqde", "summary"},
+                 "map_palette": plot in {"dqde_map", "dqde_surface"},
                  "ce": plot == "capacity_efficiency", "dq": plot in {"dqde", "summary", "dqde_map", "dqde_surface"},
                  "evo": plot in {"dqde_map", "dqde_surface"}}
         for key, visible in flags.items():
@@ -407,6 +429,12 @@ class FigureStudio(QWidget):
             self._option_labels[key].setVisible(visible)
         self.show_ce.setVisible(flags["ce"])
         self.edit_palette.setVisible(flags["palette"])
+        self.edit_map_palette.setVisible(flags["map_palette"])
+        if flags["map_palette"] and self.rec:
+            styles = self.rec.plot_appearance if self.plot_style_snapshot is None else self.plot_style_snapshot
+            appearance = styles.get("dqde_map")
+            with QSignalBlocker(self.map_palette):
+                self.map_palette.select(appearance.map_palette if appearance else "")
         self.processing_btn.setVisible(flags["dq"] or choice in {"differential", "waterfall"})
         self.profile_axes_button.setVisible(plot == "potential_capacity")
 
@@ -614,7 +642,7 @@ class FigureStudio(QWidget):
                 return None
             options = self.options()
             key = (id(self.rec.run), self.current, tuple(self.selected_cycles(self.rec)),
-                   options.profile_axes, options.dqde_units, options.ce_range, options.show_ce, options.composition,
+                   options.profile_axes, options.dqde_units, options.ce_range, options.show_ce, options.composition, options.palette,
                    dict(options.studio_plot_record.plot_appearance))
             if self._page_cache is None or self._page_cache[0] != key:
                 run = replace(self.rec.run, selected=list(key[2]))

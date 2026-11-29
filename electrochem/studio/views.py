@@ -22,7 +22,10 @@ from ..cleaning import retained_voltage_points
 from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
 from .composition_controls import CompositionTopAxis, configure_axes
 from ..cycling import CAPACITY_UNITS, capacity_basis as basis_of, cumulative_charge, cycle_capacity
+from ..palettes import CUSTOM, DIVERGING, SEQUENTIAL, palette_map
 from ..plotting import capacity_basis
+from .palette_controls import PaletteCombo
+from .plot_edit import PlotAppearance
 from . import theme
 from .model import Record, reason_for
 from .motion import Motion, animate
@@ -992,6 +995,15 @@ class EvolutionView(View):
             combo.setAccessibleName(label)
             combo.currentIndexChanged.connect(self.redraw)
             bar.addWidget(lab); bar.addWidget(combo); bar.addSpacing(12)
+        self.map_palette = PaletteCombo(self, inherited=True, categories=(SEQUENTIAL, DIVERGING, CUSTOM),
+                                        inherit_label="Default map colors")
+        self.map_palette.setAccessibleName("Evolution color map")
+        self.map_palette.currentIndexChanged.connect(self._map_palette_changed)
+        self.edit_map_palette = QPushButton("Edit palette…")
+        self.edit_map_palette.clicked.connect(self.map_palette.customize)
+        for widget in (self.map_palette, self.edit_map_palette):
+            widget.hide()
+            bar.addWidget(widget)
         surface = QPushButton("3D surface…")
         surface.clicked.connect(lambda: self.publicationRequested.emit("dqde_surface"))
         bar.addWidget(surface)
@@ -1069,6 +1081,8 @@ class EvolutionView(View):
             self.tracking._cache_key = None
             self.peakResultsChanged.emit([])
         if rec is not None:
+            with QSignalBlocker(self.map_palette):
+                self.map_palette.select(rec.plot_appearance.get("dqde_map", PlotAppearance()).map_palette)
             with QSignalBlocker(self.mode), QSignalBlocker(self.direction):
                 self.mode.setCurrentIndex(self.mode.findData(rec.evolution_mode))
                 self.direction.setCurrentIndex(self.direction.findData(rec.evolution_branch))
@@ -1146,12 +1160,21 @@ class EvolutionView(View):
             self._grids[direction] = g.filled() if g is not None else None
         return self._grids[direction]
 
+    def _map_palette_changed(self, *_):
+        if self.rec is None:
+            return
+        key = self.map_palette.currentData() or ""
+        current = self.rec.plot_appearance.get("dqde_map", PlotAppearance())
+        self.rec.plot_appearance["dqde_map"] = current.model_copy(update={"map_palette": key})
+        self.redraw()
+        self.plotAppearanceChanged.emit()
+
     def _cmap(self):
         import matplotlib.pyplot as plt
         from ..plotting import MAP_CMAP
-        cm = plt.get_cmap(MAP_CMAP)
-        x = np.linspace(0.0, 1.0, 64)
-        return pg.ColorMap(x, (np.array([cm(v) for v in x]) * 255).astype(np.ubyte))
+        cm = palette_map(self.map_palette.currentData() or "") or plt.get_cmap(MAP_CMAP)
+        x = np.linspace(0.0, 1.0, cm.N)
+        return pg.ColorMap(x, np.rint(cm(x) * 255).astype(np.ubyte))
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -1192,6 +1215,8 @@ class EvolutionView(View):
         pi.getAxis("bottom").setTicks(None)
         self.stack_options.setVisible(self.mode.currentData() == "waterfall")
         self._label_button.setVisible(self.mode.currentData() == "waterfall")
+        self.map_palette.setVisible(self.mode.currentData() == "map")
+        self.edit_map_palette.setVisible(self.mode.currentData() == "map")
         if self.mode.currentData() == "map":
             g = self.grid_for(run, direction)
             if g is None:

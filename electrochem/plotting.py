@@ -227,11 +227,13 @@ def ce_limits(ce, ce_range="auto"):
 
 
 def cycle_colors(n, palette="blues"):
-    """First cycle darkest, last cycle lightest; every step at least 3:1 on white."""
-    from .palettes import custom_colors
+    """Colors for the chosen appearance, including legacy project presets."""
+    from .palettes import colors_for
 
-    if colors := custom_colors(palette):
-        return [colors[i % len(colors)] for i in range(n)]
+    return colors_for(n, palette, _legacy_cycle_colors)
+
+
+def _legacy_cycle_colors(n, palette):
     if palette in {"cividis", "blue", "warm", "gray"}:
         names = {"cividis": "cividis", "blue": "Blues_r", "warm": "afmhot", "gray": "Greys_r"}
         return [plt.get_cmap(names[palette])(x) for x in np.linspace(.12, .58, n)]
@@ -241,6 +243,19 @@ def cycle_colors(n, palette="blues"):
     if n <= 1:
         return [cmap(0.0)]
     return [cmap(x) for x in np.linspace(0.0, 1.0, n)]
+
+
+def cycle_markers(n, palette):
+    """A small marker distinguishes curves after a categorical palette wraps."""
+    from .palettes import repeat_style
+
+    symbols = {"square": "s", "triangle": "^", "diamond": "D", "cross": "x",
+               "plus": "+", "inverted triangle": "v", "star": "*"}
+    return [symbols.get(repeat_style(palette, i)[0]) for i in range(n)]
+
+
+def _cycle_marker(marker):
+    return {"marker": marker, "markevery": .15, "markersize": 3.0} if marker else {}
 
 
 def box(ax, xlabel=None, ylabel=None):
@@ -428,7 +443,7 @@ def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
     entries = chronology(tab, seg, s, material, [cycle for cycle, _ in selected]) if material is not None else {}
     transforms = []
     missing = False
-    for color, (cycle, pair) in zip(cycle_colors(len(selected), palette), selected):
+    for color, marker, (cycle, pair) in zip(cycle_colors(len(selected), palette), cycle_markers(len(selected), palette), selected):
         for branch in (pair.charge, pair.discharge):
             if branch is None:
                 continue
@@ -443,7 +458,7 @@ def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
             ax.plot(x, voltage, color=color,
                     linestyle="-" if branch.direction == "charge" else "--", lw=1.0,
                     gid=f"profiles/{cycle}/{branch.direction}",
-                    label=f"Cycle {cycle} {branch.direction}")
+                    label=f"Cycle {cycle} {branch.direction}", **_cycle_marker(marker))
     title = primary_label(axes.mode, material.label if material else "Apparent alkali content x")
     box(ax, title, potential_label(tab, s))
     secondary = common_transform(transforms) if axes.mode != "composition" else None
@@ -472,7 +487,7 @@ def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", 
         return fig
     colors = cycle_colors(len(sel), palette)
     xmax = 0.0
-    for color, (c, p) in zip(colors, sel):
+    for color, marker, (c, p) in zip(colors, cycle_markers(len(sel), palette), sel):
         first = True
         for br in (p.charge, p.discharge):
             if br is None:
@@ -481,7 +496,7 @@ def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", 
             xmax = max(xmax, float(q[-1]))
             x, voltage, _ = retained_voltage_points(tab, seg, q, br)
             ax.plot(x, voltage, color=color, lw=1.0, solid_capstyle="round", solid_joinstyle="round",
-                    zorder=3, label=f"Cycle {c}" if first else None, gid=f"profiles/{c}/{br.direction}")
+                    zorder=3, label=f"Cycle {c}" if first else None, gid=f"profiles/{c}/{br.direction}", **_cycle_marker(marker))
             first = False
     if ocv_marker and sel:
         first = sel[0][1].charge or sel[0][1].discharge
@@ -552,23 +567,23 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     sym = potential_symbol(s)
     curves = []
     supplied = {(c, cv.branch): cv for c, cv in processed([c for c, _ in sel])} if processed else None
-    for color, (c, p) in zip(colors, sel):
+    for color, marker, (c, p) in zip(colors, cycle_markers(len(sel), palette), sel):
         for br in (p.charge, p.discharge):
             if br is None:
                 continue
             cv = curve(tab, seg, s, br, c, bin_mV) if supplied is None else supplied.get((c, br.index))
             if cv is not None:
-                curves.append((color, c, br, cv))
-    scale = max((float(np.nanmax(np.abs(cv.dqdv))) for _, _, _, cv in curves), default=1.0) or 1.0
+                curves.append((color, marker, c, br, cv))
+    scale = max((float(np.nanmax(np.abs(cv.dqdv))) for _, _, _, _, cv in curves), default=1.0) or 1.0
     norm = scale if units == "au" else 1.0
     seen = set()
-    for color, c, br, cv in curves:
+    for color, marker, c, br, cv in curves:
         lab = f"Cycle {c}" if c not in seen else None
         seen.add(c)
         if orientation == "vertical":
-            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}")
+            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
         else:
-            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}")
+            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
     if units == "au":
         unit = "a.u."
     else:
@@ -581,10 +596,10 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         return fig
     n = len(sel)
     ncol = _ncol(n, ax, f"Cycle {max(c for c, _ in sel)}" if sel else "Cycle 1")
-    grid_label = ("Uniform Q(V) resampling" if any(cv.origin_style for _, _, _, cv in curves)
+    grid_label = ("Uniform Q(V) resampling" if any(cv.origin_style for _, _, _, _, cv in curves)
                   else f"{bin_mV:g} mV bins")
     processing = [grid_label]
-    if any(cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, cv in curves):
+    if any(cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, _, cv in curves):
         processing.append("Numerical curves include reconstructed dQ/dV bins.")
     fig._cyclara_processing = [*getattr(fig, "_cyclara_processing", ()), *processing]
     if orientation == "vertical":
@@ -599,8 +614,8 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         ax.set_ylim(lo, hi + (hi - lo) * band / (1 - band))
         y_arrow = 1 - band * 0.42
         left, right = "Discharge", "Charge"
-        if any(cv.reconstructed is not None for _, _, _, cv in curves):
-            signs = {side: sorted({cv.direction.capitalize() for _, _, _, cv in curves
+        if any(cv.reconstructed is not None for _, _, _, _, cv in curves):
+            signs = {side: sorted({cv.direction.capitalize() for _, _, _, _, cv in curves
                                     if side * np.nanmedian(cv.dqdv) > 0}) for side in (-1, 1)}
             left = " / ".join(signs[-1]) or "Falling potential"
             right = " / ".join(signs[1]) or "Rising potential"
@@ -756,7 +771,7 @@ def _shared_potential_range(grids):
     return lo, hi
 
 
-def fig6_dqde_map(curves, s, tab=None, units="au", journal="nature", width=None):
+def fig6_dqde_map(curves, s, tab=None, units="au", journal="nature", width=None, *, cmap=None):
     """Colour map of |dQ/dE| over potential (horizontal) and cycle number (vertical): charge (a) and discharge (b).
 
     curves: (cycle, DqdvCurve) items, as Run.dqde_curves returns them. The values are those of
@@ -776,7 +791,7 @@ def fig6_dqde_map(curves, s, tab=None, units="au", journal="nature", width=None)
     xr = _shared_potential_range(grids)
     norm_by, top = _grid_scale(grids, units)
     norm = Normalize(0.0, top / norm_by)
-    cmap = plt.get_cmap(MAP_CMAP).with_extremes(bad=NOT_MEASURED)
+    cmap = (cmap or plt.get_cmap(MAP_CMAP)).with_extremes(bad=NOT_MEASURED)
     sym = potential_symbol(s)
     xlab = potential_label(tab, s)
     mesh = None
@@ -832,7 +847,7 @@ def _no_curve(ax, sym="E", frame=True):
     ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center", fontsize=_J.small_pt, gid="no-curve")
 
 
-def fig7_dqde_surface(curves, s, tab=None, units="au", journal="nature", width=None, elev=26.0, azim=-58.0):
+def fig7_dqde_surface(curves, s, tab=None, units="au", journal="nature", width=None, elev=26.0, azim=-58.0, *, cmap=None):
     """3D surfaces of |dQ/dE| over potential and cycle number (the depth axis): charge (a) and discharge (b).
 
     The same grid and the same colour scale as fig6_dqde_map (differential.evolution_grid), height and
@@ -857,7 +872,7 @@ def fig7_dqde_surface(curves, s, tab=None, units="au", journal="nature", width=N
     norm_by, top = _grid_scale(grids, units)
     lim = top / norm_by
     norm = Normalize(0.0, lim)
-    cmap = plt.get_cmap(MAP_CMAP)
+    cmap = (cmap or plt.get_cmap(MAP_CMAP))
     sym = potential_symbol(s)
     zlab = f"|d$\\mathit{{Q}}$/d$\\mathit{{{sym}}}$| ({_dqde_unit(s, units)})"
     note = None

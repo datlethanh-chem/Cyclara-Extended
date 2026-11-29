@@ -1,11 +1,12 @@
 """Shared axis, plot and grouped data property editors."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QMessageBox, QPushButton,
                                QListWidget, QSplitter, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from ..palettes import CATEGORICAL, CUSTOM, category, repeat_style
 from .palette_controls import PaletteCombo
 from .plot_controls import AXIS_FIELDS, AXIS_VISIBILITY, CURVE_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_fields, field_panel
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, StatisticsStyle, Typography
@@ -276,6 +277,39 @@ class DataObject:
     columns: bool = False
 
 
+def _palette_groups(objects, key):
+    """Group branches by cell and cycle, or by cell for a categorical comparison."""
+    cells = list(dict.fromkeys(obj.key.rsplit("/", 3)[0] for obj in objects))
+    by_cell = category(key) in {CATEGORICAL, CUSTOM} and len(cells) > 1
+    groups = {}
+    for obj in objects:
+        cell, plot, _, series = obj.key.rsplit("/", 3)
+        cycle = 0 if by_cell or obj.cycle is None else obj.cycle
+        track = series if plot == "peak_tracking" and not by_cell else ""
+        groups.setdefault((cell, cycle, track), []).append(obj)
+    positions = {cell: i for i, cell in enumerate(cells)}
+    return [groups[k] for k in sorted(groups, key=lambda k: (positions[k[0]], k[1]))]
+
+
+def palette_assignments(objects, key):
+    from matplotlib.colors import to_hex
+    from ..plotting import cycle_colors
+
+    groups = _palette_groups(objects, key)
+    assigned = {}
+    for index, (group, color) in enumerate(zip(groups, cycle_colors(len(groups), key))):
+        marker, line = repeat_style(key, index)
+        for obj in group:
+            updates = {"color": to_hex(color), "palette": key}
+            if line and obj.style.line == "default" and (obj.style.draw == "line"
+                    or obj.cycle is not None and obj.style.draw == "inherit"):
+                updates["line"] = line
+            elif marker and obj.style.symbol == "default" and obj.style.draw in {"inherit", "both", "symbol"}:
+                updates["symbol"] = marker
+            assigned[obj.key] = updates
+    return assigned
+
+
 STATISTICS_FIELDS = (
     ("individuals", "Show individual cells", bool), ("mean", "Show mean", bool),
     ("sd", "Sample SD", {"none": "None", "bars": "Error bars", "band": "Shaded band"}),
@@ -304,7 +338,7 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     groups, cycles, leaves = {}, {}, {}
     data = {obj.key: obj for obj in objects}
     for obj in objects:
-        dataset = obj.key.split("/", 1)[0]
+        dataset = obj.key.rsplit("/", 3)[0]
         if dataset not in groups:
             groups[dataset] = QTreeWidgetItem(tree, [obj.dataset])
         parent_item = groups[dataset]
@@ -325,7 +359,8 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     palette_controls = QWidget()
     palette_row = QHBoxLayout(palette_controls)
     palette_row.setContentsMargins(0, 0, 0, 0)
-    palette = PaletteCombo(parent, inherited=True)
+    palette = PaletteCombo(parent, inherited=True, sample_count=lambda key: len(_palette_groups(active, key)),
+                           suggested="okabe-ito" if len(groups) > 1 else "mpl:viridis")
     palette_row.addWidget(palette, 1)
     custom = QPushButton("Edit palette…")
     custom.clicked.connect(palette.customize)
@@ -342,25 +377,23 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
     def chosen():
         wanted = {key for item in tree.selectedItems() for key in keys(item)}
         if linked.isChecked():
-            pairs = {(key.split("/", 1)[0], data[key].cycle) for key in wanted if data[key].cycle is not None}
-            wanted |= {obj.key for obj in objects if (obj.key.split("/", 1)[0], obj.cycle) in pairs}
+            pairs = {(key.rsplit("/", 3)[0], data[key].cycle) for key in wanted if data[key].cycle is not None}
+            wanted |= {obj.key for obj in objects if (obj.key.rsplit("/", 3)[0], obj.cycle) in pairs}
         return [obj for obj in objects if obj.key in wanted]
     def save_fields():
         nonlocal stat_style
-        from matplotlib.colors import to_hex
-        from ..plotting import cycle_colors
-
         delta = read()
         stat_edits = {key.removeprefix("stat_"): delta.pop(key) for key in list(delta) if key.startswith("stat_")}
         if stat_edits and stat_style is not None:
             stat_style = StatisticsStyle.model_validate(stat_style.model_dump() | stat_edits)
         value = palette.currentData()
-        cycle_groups = list(dict.fromkeys((obj.key.split("/", 1)[0], obj.cycle) for obj in active))
-        shades = {key: to_hex(color) for key, color in zip(cycle_groups, cycle_colors(len(cycle_groups), value))} if value else {}
         changes = {}
+        staged_objects = [replace(obj, style=staged.get(obj.key, obj.style)) for obj in active]
+        authored = palette_assignments(staged_objects, value) if value else {}
+        if "color" in delta:
+            delta["palette"] = ""
         for obj in active:
-            color = shades.get((obj.key.split("/", 1)[0], obj.cycle))
-            updates = ({"color": color} if color else {}) | delta
+            updates = authored.get(obj.key, {}) | delta
             prior = staged.get(obj.key, obj.style)
             if updates:
                 style = CurveOptions.model_validate(prior.model_dump() | updates)
@@ -388,7 +421,7 @@ def edit_data(parent, objects, selected=(), *, statistics=None, preview=None):
             return
         baseline = [obj.effective | {key: value for key, value in staged.get(obj.key, obj.style).model_dump().items()
                                     if value != obj.style.model_dump()[key]} for obj in active]
-        mixed = {key for key in baseline[0] if any(item[key] != baseline[0][key] for item in baseline[1:])}
+        mixed = {key for key in baseline[0] if any(item.get(key) != baseline[0][key] for item in baseline[1:])}
         types = {"inherit": "Keep existing", "line": "Line", "symbol": "Symbol", "both": "Line + symbol"}
         if all(obj.columns for obj in active):
             types["column"] = "Column"

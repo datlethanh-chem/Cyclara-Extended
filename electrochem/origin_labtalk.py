@@ -32,9 +32,9 @@ def _legacy_charts(folder, spec):
         return {"x": x, "y": y, "label": label, "legend_group": label, "layer": layer,
                 "style": {"color": color, "line": "-", "marker": marker, "width": 1.5}}
 
-    for name, path, xlabel, ylabel in (
-        ("Potential vs capacity", "curves_potential_capacity_wide.csv", capacity, voltage),
-        ("Differential capacity", "dqde_wide.csv", "dQ/dE", voltage),
+    for name, path, xlabel, ylabel, kind in (
+        ("Potential vs capacity", "curves_potential_capacity_wide.csv", capacity, voltage, "profiles"),
+        ("Differential capacity", "dqde_wide.csv", "dQ/dE", voltage, "differential"),
     ):
         if not (folder / path).is_file():
             continue
@@ -42,11 +42,15 @@ def _legacy_charts(folder, spec):
         if xlabel == "dQ/dE" and units:
             xlabel += f" ({units[0]})"
         rows = []
+        styles = spec.get("cycle_curve_styles", {}).get(kind, [])
         for i in range(0, len(comments)-1, 2):
             label = comments[i].split(",", 1)[0]
             cycle = " ".join(label.split()[:2])
             color = colors[(i // 4) % len(colors)]
-            rows.append(curve(i, i+1, cycle, color))
+            row = curve(i, i+1, cycle, color)
+            if i // 2 < len(styles):
+                row["style"].update(styles[i // 2])
+            rows.append(row)
         yield chart(name, path, xlabel, ylabel, rows)
 
     path = "cycles.csv"
