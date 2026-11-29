@@ -17,16 +17,18 @@ The inspector is rebuilt whenever its record changes. Two rules make that safe:
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+                               QScrollArea, QToolButton, QVBoxLayout, QWidget)
 
 from ..cycling import capacity_basis, cycle_capacity
 from ..differential import presence_words
 from ..workflow import EC_LAB_DEFAULT_MASS_MG
+from ..reference import PRESETS
 from . import theme
-from .model import Record, degenerate_start, first_branch_direction, parse_number, questions, state_of
+from .model import SHARED_METADATA, Record, degenerate_start, first_branch_direction, metadata_values, parse_number, questions, settings_for, state_of
 from .tables import implausible_capacity
-from .views import capacity_unit, ref_text
+from .views import capacity_unit, potential_text, ref_text
 
 
 def _label(text, role=None, wrap=True):
@@ -36,6 +38,52 @@ def _label(text, role=None, wrap=True):
     lab.setWordWrap(wrap)
     lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
     return lab
+
+
+def metadata_checklist(parent, source, targets):
+    """Return the chosen field keys and dataset IDs after an explicit Apply."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Apply metadata to all datasets")
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(_label("Choose fields to copy. Each dataset keeps its own active-material mass. "
+                            "Reference labels apply to half-cells."))
+    fields = {}
+    for key, label in SHARED_METADATA.items():
+        if metadata_values(source.answers, key):
+            fields[key] = check = QCheckBox(label)
+            check.setObjectName(key)
+            layout.addWidget(check)
+    layout.addWidget(QLabel("Destination datasets"))
+    files = QListWidget()
+    files.setAccessibleName("Destination datasets")
+    for rec in targets:
+        entry = QListWidgetItem(rec.label, files)
+        entry.setData(Qt.UserRole, rec.dataset_id)
+        entry.setToolTip(str(rec.path))
+        entry.setFlags(entry.flags() | Qt.ItemIsUserCheckable)
+        entry.setCheckState(Qt.Checked)
+    files.setMaximumHeight(140)
+    layout.addWidget(files)
+    buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel)
+    apply = buttons.button(QDialogButtonBox.Apply)
+    apply.clicked.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+
+    def chosen():
+        return ([key for key, check in fields.items() if check.isChecked()],
+                {files.item(row).data(Qt.UserRole) for row in range(files.count())
+                 if files.item(row).checkState() == Qt.Checked})
+
+    def update():
+        fields_selected, files_selected = chosen()
+        apply.setEnabled(bool(fields_selected and files_selected))
+
+    for check in fields.values():
+        check.toggled.connect(update)
+    files.itemChanged.connect(update)
+    update()
+    return chosen() if dialog.exec() else None
 
 
 class Card(QFrame):
@@ -113,6 +161,7 @@ class ChoiceButton(QPushButton):
 
 class Inspector(QScrollArea):
     answersChanged = Signal(dict)        # partial answers to apply
+    metadataRequested = Signal(object)  # field key or None for the checklist
     clearRestored = Signal()             # "Clear them" on the restored-answers notice
     focusQuestion = Signal()
 
@@ -123,12 +172,26 @@ class Inspector(QScrollArea):
         self.setFocusPolicy(Qt.NoFocus)          # the scroll area itself is not a Tab stop (review finding r24)
         self.setMinimumWidth(300)
         self.rec: Record | None = None
+        self.has_metadata_targets = False
         self.first_open = None
         self._before = self._after = None        # Tab neighbours: the file list and the view switcher
         self._pending = {}                       # drafts and focus carried over a rebuild
         self.inner = None
         self._fresh()
         self._attach()
+
+    def set_metadata_targets(self, available):
+        if available == self.has_metadata_targets:
+            return
+        self.has_metadata_targets = available
+        if self.rec is None:
+            return
+        a = self.rec.answers
+        if apply := self.inner.findChild(QPushButton, "share_metadata"):
+            apply.setEnabled(available and any(metadata_values(a, key) for key in SHARED_METADATA))
+        for button in self.inner.findChildren(QToolButton):
+            if key := button.property("share_field"):
+                button.setEnabled(available and bool(metadata_values(a, key)))
 
     def set_tab_neighbours(self, before, after):
         self._before, self._after = before, after
@@ -199,8 +262,9 @@ class Inspector(QScrollArea):
 
     def _chain_tab_order(self):
         """Tab goes files, then the questions in reading order, then the views (review finding r24)."""
+        window = self.window()
         ws = [w for w in self.inner.findChildren(QWidget)
-              if (w.focusPolicy() & Qt.TabFocus) and not w.isHidden() and w.isEnabled()]
+              if w.window() is window and (w.focusPolicy() & Qt.TabFocus) and not w.isHidden() and w.isEnabled()]
         if not ws:
             return
         chain = ([self._before] if self._before is not None else []) + ws + \
@@ -239,6 +303,11 @@ class Inspector(QScrollArea):
             return
         self._notices(rec)
         self.lay.addWidget(_label("What only you can tell", "section"))
+        apply = QPushButton("Apply metadata to all datasets…")
+        apply.setObjectName("share_metadata")
+        apply.setEnabled(self.has_metadata_targets and any(metadata_values(rec.answers, key) for key in SHARED_METADATA))
+        apply.clicked.connect(lambda: self.metadataRequested.emit(None))
+        self.lay.addWidget(apply)
         for q in questions(rec.answers, rec.loaded, rec.run):
             card = Card(q.title, q.changes, q.answered, q.required)
             getattr(self, f"_q_{q.key}")(card, rec)
@@ -346,26 +415,86 @@ class Inspector(QScrollArea):
         self._choices(card, "configuration",
                       [("half", "Half-cell", "potential vs. a reference or a metal counter electrode"),
                        ("full", "Full cell", "two-electrode terminal voltage")], rec.answers.configuration)
-        if rec.answers.configuration == "half":
-            row = QHBoxLayout()
-            lab = QLabel("Reference")
-            ed = QLineEdit(rec.answers.reference)
-            ed.setObjectName("q_reference")
-            ed.setProperty("committed", rec.answers.reference)
-            ed.setPlaceholderText("for example Li+/Li or Na+/Na")
-            ed.setAccessibleName("Reference electrode")
-            lab.setBuddy(ed)
-            inner = self.inner
-            ed.editingFinished.connect(lambda: self.answersChanged.emit({"reference": ed.text().strip()})
-                                       if self.inner is inner and ed.text().strip() != rec.answers.reference else None)
-            row.addWidget(lab); row.addWidget(ed, 1)
-            card.body.addLayout(row)
-            if rec.answers.reference.strip():
-                card.body.addWidget(_label(f"Axis reads: potential vs. {ref_text(rec.answers.reference)}", "muted"))
+        row = QHBoxLayout()
+        lab = QLabel("Reference")
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.NoInsert)
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        combo.setAccessibleName("Reference electrode")
+        combo.setToolTip("Names the potential reference. Choose Full-cell voltage to use the terminal-voltage signal.")
+        for reference in PRESETS:
+            combo.addItem(ref_text(reference), reference)
+        combo.addItem("Full-cell voltage", "")
+        combo.addItem("Custom", None)
+        a = rec.answers
+        shown = "Full-cell voltage" if a.configuration == "full" else ref_text(a.reference)
+        combo.setCurrentIndex(combo.findText(shown))
+        combo.setEditText(shown)
+        ed = combo.lineEdit()
+        ed.setObjectName("q_reference")
+        ed.setAccessibleName("Reference electrode")
+        ed.setProperty("committed", shown)
+        ed.setPlaceholderText("Choose or type")
+        lab.setBuddy(combo)
+        inner = self.inner
+
+        def save_reference(value, *, full=False):
+            if self.inner is not inner:
+                return False
+            values = {"configuration": "full"} if full else {"configuration": "half", "reference": value}
+            updates = {key: val for key, val in values.items() if getattr(a, key) != val}
+            ed.setProperty("committed", ed.text())
+            if updates:
+                self.answersChanged.emit(updates)
+            return True
+
+        def commit_reference():
+            if ed.text() == ed.property("committed"):
+                return True
+            value = ed.text().strip()
+            if value.casefold() == "full-cell voltage":
+                return save_reference("", full=True)
+            preset = combo.findText(ref_text(value))
+            if 0 <= preset < len(PRESETS):
+                value = combo.itemData(preset)
+            return save_reference(value)
+
+        def select(index):
+            if index == len(PRESETS) + 1:
+                previous = "Full-cell voltage" if a.configuration == "full" else ref_text(a.reference)
+                combo.setEditText(previous)
+                ed.setProperty("committed", previous)
+                ed.setFocus()
+                ed.selectAll()
+            else:
+                save_reference(combo.itemData(index), full=index == len(PRESETS))
+
+        combo.activated.connect(select)
+        ed.editingFinished.connect(commit_reference)
+        row.addWidget(lab)
+        row.addWidget(combo, 1)
+        row.addWidget(self._share_button("reference", commit_reference))
+        card.body.addLayout(row)
+        if a.configuration:
+            card.body.addWidget(_label(f"Axis reads: {potential_text(tab, settings_for(a))}", "muted"))
+
+    def _share_button(self, key, commit=None):
+        button = QToolButton()
+        button.setText("Apply to all")
+        button.setProperty("share_field", key)
+        button.setFocusPolicy(Qt.TabFocus)
+        button.setAccessibleName(f"Apply {SHARED_METADATA[key]} to all datasets")
+        button.setToolTip(button.accessibleName())
+        button.setEnabled(self.has_metadata_targets and bool(metadata_values(self.rec.answers, key)))
+        button.clicked.connect(lambda: self.metadataRequested.emit(key) if commit is None or commit() else None)
+        return button
 
     def _number_row(self, card, label, key, value, unit, name, integer=False, check=None, also=None):
         row = QHBoxLayout()
         lab = QLabel(label)
+        lab.setWordWrap(True)
         shown = "" if value is None else (f"{int(value)}" if integer else f"{value:g}")
         ed = QLineEdit(shown)
         ed.setObjectName(name)
@@ -373,6 +502,7 @@ class Inspector(QScrollArea):
         ed.setAccessibleName(label)
         ed.setPlaceholderText("not given")
         ed.setMaximumWidth(120)
+        ed.setMinimumWidth(36)
         lab.setBuddy(ed)
         err = _label("", "error")
         err.hide()
@@ -410,9 +540,12 @@ class Inspector(QScrollArea):
             if v != cur or extra:
                 ed.setProperty("committed", ed.text())
                 self.answersChanged.emit({key: v, **extra})
+            return True
         ed.setProperty("validate", validate)
         ed.editingFinished.connect(validate)
         row.addWidget(lab, 1); row.addWidget(ed); row.addWidget(QLabel(unit))
+        if key in SHARED_METADATA:
+            row.addWidget(self._share_button(key, validate))
         card.body.addLayout(row)
         card.body.addWidget(err)
         return ed
@@ -448,6 +581,36 @@ class Inspector(QScrollArea):
         self._number_row(card, "Electrode area", "area_cm2", a.area_cm2, "cm²", "q_area")
         self._number_row(card, "Molar mass", "molar_mass_g_mol", a.molar_mass_g_mol, "g mol⁻¹", "q_molar")
         self._number_row(card, "Electrons per formula unit", "electrons", a.electrons, "", "q_electrons")
+        row = QHBoxLayout()
+        theoretical = settings_for(a).theoretical_capacity_mAh_g
+        if theoretical is not None:
+            row.addWidget(_label(f"Theoretical capacity: {theoretical:.5g} mAh/g", "muted"), 1)
+            row.addWidget(self._share_button("theoretical_capacity"))
+            card.body.addLayout(row)
+            row = QHBoxLayout()
+        material = QLineEdit(a.active_material)
+        material.setMaxLength(120)
+        material.setObjectName("q_active_material")
+        material.setAccessibleName("Active material")
+        material.setProperty("committed", a.active_material)
+        inner = self.inner
+
+        def save_material():
+            if self.inner is not inner:
+                return False
+            value = material.text().strip()
+            if value != a.active_material:
+                material.setProperty("committed", material.text())
+                self.answersChanged.emit({"active_material": value})
+            return True
+
+        material.editingFinished.connect(save_material)
+        title = QLabel("Active material")
+        title.setBuddy(material)
+        row.addWidget(title)
+        row.addWidget(material, 1)
+        row.addWidget(self._share_button("active_material", save_material))
+        card.body.addLayout(row)
         complete = rec.complete_cycles()
 
         def is_complete(v):

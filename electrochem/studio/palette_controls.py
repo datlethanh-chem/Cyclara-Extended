@@ -39,7 +39,6 @@ class PaletteCombo(ReadableCombo):
         self.setIconSize(QSize(75, 16))
         self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(14)
-        self.setMaxVisibleItems(16)
         window = parent.window() if parent is not None else None
         self.settings = settings or QSettings("Cyclara", "palettes")
         self.legacy_settings = getattr(window, "settings", None)

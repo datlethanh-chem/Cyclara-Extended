@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 from matplotlib.colors import to_hex
 
+from .reference import metal_reference
 from .cleaning import retained_voltage_points
 from .cycling import capacity_basis, cumulative_charge, cycle_capacity
 from . import origin_labtalk, plotting
@@ -63,11 +64,9 @@ def _long_name(name: str) -> str:
 
 def _origin_reference(ref: str) -> str:
     """'Li/Li+' -> 'Li\\+(+)/Li' (Origin superscript escape, oxidised form first)."""
-    import re
-    m = re.fullmatch(r"([A-Z][a-z]?)(\d?\+)?/([A-Z][a-z]?)(\d?\+)?", ref.strip().replace(" ", ""))
-    if m and m.group(1) == m.group(3):
-        charge = m.group(2) or m.group(4) or "+"
-        return f"{m.group(1)}\\+({charge})/{m.group(1)}"
+    if metal := metal_reference(ref):
+        symbol, charge = metal
+        return rf"{symbol}\+({charge})/{symbol}"
     return ref
 
 

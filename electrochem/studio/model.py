@@ -43,6 +43,7 @@ class Answers:
     reference_cycle: int = 1
     cycle_order: str | None = None       # "charge-first" or "discharge-first"; None: not answered yet
     use_instrument_dq: bool = True
+    active_material: str = ""
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -54,6 +55,28 @@ class Answers:
             if hasattr(a, k):
                 setattr(a, k, v)
         return a
+
+
+SHARED_METADATA = {
+    "area_cm2": "Electrode area",
+    "theoretical_capacity": "Theoretical capacity (molar mass and electron count)",
+    "molar_mass_g_mol": "Molar mass",
+    "electrons": "Electrons per formula unit",
+    "reference": "Reference electrode",
+    "active_material": "Active material",
+}
+
+
+def metadata_values(answers, field):
+    """Explicitly shared fields only. An empty source value never clears a target."""
+    if field == "theoretical_capacity":
+        if answers.molar_mass_g_mol and answers.electrons:
+            return {"molar_mass_g_mol": answers.molar_mass_g_mol, "electrons": answers.electrons}
+        return {}
+    if field not in SHARED_METADATA or field == "reference" and answers.configuration != "half":
+        return {}
+    value = getattr(answers, field)
+    return {field: value} if value else {}
 
 
 def settings_for(a: Answers) -> Settings:
@@ -145,7 +168,7 @@ def questions(a: Answers, loaded: Loaded | None, run: Run | None = None) -> list
         Question("optional", "Optional details",
                  "Electrode area gives areal capacity. Molar mass and electrons per formula unit give the "
                  "theoretical capacity, utilisation and electrons exchanged.",
-                 False, any(v is not None for v in (a.area_cm2, a.molar_mass_g_mol, a.electrons))),
+                 False, bool(a.active_material) or any(v is not None for v in (a.area_cm2, a.molar_mass_g_mol, a.electrons))),
     ]
     if a.charge is not None:
         need = order_needed(a, run)

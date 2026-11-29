@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap)
 
 FONT_DIR = Path(__file__).with_name("fonts")
@@ -612,6 +612,46 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
     return QIcon(pm)
 
 
+class ComboPopups(QObject):
+    """Use the rendered item sizes for every Qt combo, including dialog controls."""
+
+    def eventFilter(self, popup, event):
+        from PySide6.QtWidgets import QComboBox, QWidget
+
+        if event.type() == QEvent.Show and isinstance(popup, QWidget) and popup.windowType() == Qt.Popup:
+            combo = popup.parentWidget()
+            if isinstance(combo, QComboBox):
+                QTimer.singleShot(0, popup, lambda: self.fit(combo, popup))
+        return False
+
+    @staticmethod
+    def fit(combo, popup):
+        from PySide6.QtWidgets import QStyle
+
+        if not popup.isVisible() or not combo.count():
+            return
+        view = combo.view()
+        room = combo.screen().availableGeometry()
+        anchor = combo.mapToGlobal(QPoint(0, 0))
+        above = max(0, anchor.y() - room.top())
+        below = max(0, room.bottom() + 1 - anchor.y() - combo.height())
+        trim = max(2, popup.height() - view.viewport().height())
+        height = trim
+        for row in range(combo.count()):
+            height += max(1, view.sizeHintForRow(row)) + 2 * getattr(view, "spacing", lambda: 0)()
+            if height > max(above, below):
+                break
+        up = height > below and above > below
+        space = above if up else below
+        width = view.sizeHintForColumn(combo.modelColumn()) + max(12, popup.width() - view.viewport().width())
+        if height > space:
+            width += view.style().pixelMetric(QStyle.PM_ScrollBarExtent, None, view)
+        popup.resize(min(max(combo.width(), width), room.width()), max(1, min(height, space)))
+        x = max(room.left(), min(anchor.x(), room.right() + 1 - popup.width()))
+        y = anchor.y() - popup.height() if up else anchor.y() + combo.height()
+        popup.move(x, max(room.top(), min(y, room.bottom() + 1 - popup.height())))
+
+
 _STYLE = None
 
 
@@ -623,7 +663,7 @@ def _style():
 
         class Style(QProxyStyle):
             def styleHint(self, hint, option=None, widget=None, data=None):
-                if hint == QStyle.SH_UnderlineShortcut:
+                if hint in (QStyle.SH_UnderlineShortcut, QStyle.SH_ComboBox_Popup):
                     return 0
                 return super().styleHint(hint, option, widget, data)
         _STYLE = Style("Fusion")
@@ -636,6 +676,8 @@ def apply(app, t: Tokens):
     # it with _STYLE re-set (and re-polished) the whole style on every theme switch
     if not getattr(app, "_cyclara_style", False):
         app.setStyle(_style())
+        app._cyclara_popups = ComboPopups(app)
+        app.installEventFilter(app._cyclara_popups)
         app._cyclara_style = True
     app.setPalette(palette(t))
     app.setStyleSheet(stylesheet(t))

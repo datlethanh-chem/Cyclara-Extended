@@ -72,6 +72,7 @@ class ScientificAnswers(Model):
     reference_cycle: Cycle = 1
     cycle_order: Literal["charge-first", "discharge-first"] | None = None
     use_instrument_dq: StrictBool = True
+    active_material: str = Field(default="", max_length=120)
 
 
 class Processing(Model):
@@ -477,10 +478,10 @@ def signature(rec):
         for key in ("auto_clean", "tolerance_mV", "conservative", "keep_rows"):
             del processing[key]  # keep fingerprints of figures created with the historical methods
     inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
-                      rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(),
+                      rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(exclude={"active_material"}),
                       processing]
     if rec.composition is not None:
-        inputs.append({"composition": rec.composition.model_dump(mode="json")})
+        inputs.append({"composition": rec.composition.model_dump(mode="json", exclude={"molar_mass_mode"})})
     if rec.differential.method == "qv" and not rec.differential.conservative:
         inputs.append({"qv_calculation": "sorted-xy"})
     if rec.voltage_exclusions:

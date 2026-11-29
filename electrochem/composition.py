@@ -23,6 +23,7 @@ class Composition(BaseModel):
     ion: str = Field(default="Na", min_length=1, max_length=24)
     formula: str = Field(default="", max_length=120)
     molar_mass: FiniteFloat = Field(gt=0)
+    molar_mass_mode: Literal["automatic", "manual"] = "manual"
     x0: FiniteFloat = 1.0
     electrons: FiniteFloat = Field(default=1., gt=0)
     charge_reaction: Literal["insertion", "extraction"]

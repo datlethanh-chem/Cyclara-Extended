@@ -45,10 +45,10 @@ from .help_dialogs import CiteDialog, MethodsDialog
 from .mapping import MappingPage
 from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Reactor, Ripple, Sweep, ThemeReveal,
                      animate)
-from .inspector import Inspector
+from .inspector import Inspector, metadata_checklist
 from .composition_controls import edit_axes, edit_material
 from .differential_controls import edit_differential
-from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, open_questions
+from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, metadata_values, open_questions
 from .palette import Palette
 from .project_ui import ProjectUI
 from .strip import CycleStrip, compress
@@ -859,6 +859,7 @@ class MainWindow(QMainWindow):
 
         self.inspector = Inspector()
         self.inspector.answersChanged.connect(self._answer)
+        self.inspector.metadataRequested.connect(self.answers_to_all)
         self.inspector.clearRestored.connect(self._clear_restored)
         self.info_panel = Panel(self.inspector, "Cell Info", edge="right")
         self.info_panel.toggled.connect(lambda on: self._set_panel("cell_info", on))
@@ -974,7 +975,7 @@ class MainWindow(QMainWindow):
             self.addAction(a); A[key] = a; self.all_actions.append(a)
         act("copy", "Copy the selected table rows", "", lambda: self.results.currentWidget().copy()
             if hasattr(self.results.currentWidget(), "copy") else None)
-        act("all", "Use these answers for every open file", "", lambda: self.answers_to_all())
+        act("all", "Apply metadata to all datasets…", "", lambda: self.answers_to_all())
         act("next_q", "Answer the next question", "Ctrl+Return", lambda: self._pill_clicked())
         act("again", "Analyse again", ["F5", "Ctrl+R"], lambda: self.request_analysis(self.rec) if self.rec else None)
         act("search", "Search actions…", "Ctrl+K", lambda: self.show_palette())
@@ -1698,19 +1699,40 @@ class MainWindow(QMainWindow):
             self._show_record(keep_view=True)
         self._refresh_files()
 
-    def answers_to_all(self):
-        if not self.rec:
+    def answers_to_all(self, field=None):
+        source = self.rec
+        if source is None:
             return
-        d = self.rec.answers.to_dict()
-        n = 0
-        self.undo.beginMacro("Use these answers for every open file")
-        for r in self.records:
-            if r is not self.rec and r.loaded:
-                diff = {k: v for k, v in d.items() if getattr(r.answers, k) != v}
-                if diff:
-                    self.undo.push(AnswerCommand(self, r, diff)); n += 1
-        self.undo.endMacro()
-        self._status(f"Answers applied to {n} other file{'s' if n != 1 else ''}" if n else "The other files already had these answers")
+        targets = [rec for rec in self.records if rec is not source and rec.loaded is not None]
+        if not targets:
+            self._status("Open another dataset to share metadata.")
+            return
+        selection = ([field], {rec.dataset_id for rec in targets}) if field else metadata_checklist(self, source, targets)
+        if selection is None:
+            return
+        fields, selected = selection
+        values = {key: val for item in fields for key, val in metadata_values(source.answers, item).items()}
+        updates = []
+        skipped = 0
+        for rec in targets:
+            if rec.dataset_id not in selected or rec not in self.records:
+                continue
+            include_reference = rec.answers.configuration == "half"
+            skipped += int("reference" in values and not include_reference)
+            diff = {key: val for key, val in values.items() if getattr(rec.answers, key) != val
+                    and (key != "reference" or include_reference)}
+            if diff:
+                updates.append((rec, diff))
+        if updates:
+            self.undo.beginMacro("Apply selected metadata")
+            for rec, diff in updates:
+                self.undo.push(AnswerCommand(self, rec, diff))
+            self.undo.endMacro()
+        count = len(updates)
+        message = f"Metadata updated for {count} dataset{'s' if count != 1 else ''}."
+        if skipped:
+            message += f" Reference applies to half-cells. Skipped for {skipped}."
+        self._status(message)
 
     def open_records(self) -> tuple[Record, ...]:
         """Snapshot the open-record order. Borrow the records for read-only use."""
@@ -1740,6 +1762,7 @@ class MainWindow(QMainWindow):
         if cur in self.records:
             self.files.setCurrentRow(self.records.index(cur))
         self.files.blockSignals(False)
+        self.inspector.set_metadata_targets(any(rec is not cur and rec.loaded is not None for rec in self.records))
         if select is not None:
             self._file_selected(self.records.index(select))
         self._update_chrome()
@@ -2705,7 +2728,7 @@ class MainWindow(QMainWindow):
         if rec.color:
             menu.addAction("Reset dataset color", lambda: self.set_dataset_presentation(rec.dataset_id, color=""))
         if rec is self.rec:
-            menu.addAction("Use these answers for every open file", self.answers_to_all)
+            menu.addAction("Apply metadata to all datasets…", self.answers_to_all)
         menu.addSeparator()
         menu.addAction("Close", lambda: self.close_record(rec))
         menu.exec(self.files.mapToGlobal(pos))

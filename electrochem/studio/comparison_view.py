@@ -435,11 +435,14 @@ class ComparisonView(QWidget):
         records = self.records()
         rows = []
         for rec in records:
+            # A queued redraw can see a new record just before refresh registers it.
+            member = self.settings.members.get(rec.dataset_id)
+            if member is None:
+                continue
             cycles = rec.available_cycles() if rec.valid_run() is not None else []
             available = compress(cycles)
             if len(available) > 26:
                 available = f"{available[:18]}… ({len(cycles)})"
-            member = self.settings.members[rec.dataset_id]
             rows.append((rec.dataset_id, rec.label, rec.display_color, available, member.group, member.retention))
         rows = tuple(rows)
         if rows == self._rows:

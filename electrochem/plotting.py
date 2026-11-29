@@ -24,9 +24,10 @@ downsampled: full-resolution observations are drawn.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from .reference import metal_reference
 
 import matplotlib
 matplotlib.use("Agg")
@@ -164,10 +165,9 @@ DOUBLE = 183 * MM
 
 def reference_label(ref: str) -> str:
     """'Li/Li+' or 'Li+/Li' -> 'Li$^+$/Li' (oxidised form first). Other strings pass through."""
-    m = re.fullmatch(r"([A-Z][a-z]?)(\d?\+)?/([A-Z][a-z]?)(\d?\+)?", ref.strip().replace(" ", ""))
-    if m and m.group(1) == m.group(3):
-        charge = m.group(2) or m.group(4) or "+"
-        return f"{m.group(1)}$^{{{charge}}}$/{m.group(1)}"
+    if metal := metal_reference(ref):
+        symbol, charge = metal
+        return f"{symbol}$^{{{charge}}}$/{symbol}"
     return ref
 
 

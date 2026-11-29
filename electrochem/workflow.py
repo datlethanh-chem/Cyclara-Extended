@@ -736,12 +736,14 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
                                                  title=name, dual_ce=o.publication_page.dual_ce)
             figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats, dpi=o.page_options.dpi if o.page_options else None)
 
+    active_material = getattr(getattr(o.studio_plot_record, "answers", None), "active_material", "")
     record = {
         "software": CREDIT,
         "analyze_version": VERSION,
         "source": {"name": tab.source_name, "sha256": tab.source_sha256, "format": tab.format, "rows": tab.n,
                    "columns_used": tab.labels, "invalid_tokens": tab.invalid_rows, "header_source": meta.get("header_source")},
         "settings": asdict(s),
+        **({"active_material": active_material} if active_material else {}),
         # a file from another instrument: the profile it was read with and what the reader concluded, so the
         # import is reproducible from this record alone
         "import": ({"profile": meta.get("import_profile"), "report": meta.get("import_report"),

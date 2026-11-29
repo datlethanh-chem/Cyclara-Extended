@@ -48,17 +48,7 @@ def style_icon(field, value):
     return QIcon(tile)
 
 
-class ReadableCombo(QComboBox):
-    def showPopup(self):
-        super().showPopup()
-        popup = self.view().window()
-        available = self.screen().availableGeometry()
-        width = max(self.width(), self.view().sizeHintForColumn(0) + 32)
-        height = sum(max(20, self.view().sizeHintForRow(row)) for row in range(min(self.count(), 12))) + 8
-        popup.resize(min(max(width, popup.width()), available.width()), min(max(height, popup.height()), available.height() - 25))
-        popup.move(min(max(popup.x(), available.left()), available.right() - popup.width() + 1),
-                   min(max(popup.y(), available.top()), available.bottom() - popup.height() + 1))
-
+ReadableCombo = QComboBox
 
 
 class LineStylePicker(QWidget):
@@ -237,6 +227,7 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
                         row.addWidget(button)
         if inherited:
             label += " (inherited)"
+        widget.setObjectName(name)
         baselines[name] = read, read()
         (forms[name] if tabs else form).addRow(label, widget)
     def changes():
@@ -245,12 +236,15 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
     return body, changes
 
 
-def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False, tabs=None):
+def edit_fields(parent, title, fields, values, validate, *, effective=None, mixed=(), changed_only=False,
+                tabs=None, configure=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
     panel, read = field_panel(dialog, fields, values, effective=effective, mixed=mixed, tabs=tabs)
     layout.addWidget(panel)
+    if configure is not None:
+        configure(panel)
     if tabs or len(fields) > 10:
         room = dialog.screen().availableGeometry()
         dialog.resize(min(600, room.width() - 50), min(560, room.height() - 70))

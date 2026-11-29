@@ -18,6 +18,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
                                QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider, QSplitter)
 
+from ..reference import reference_text as ref_text
 from ..cleaning import retained_voltage_points
 from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
 from .composition_controls import CompositionTopAxis, configure_axes
@@ -41,15 +42,6 @@ SUP_M2 = "⁻²"
 
 
 # ------------------------------------------------------------------ labels (plain text for the screen)
-def ref_text(ref: str) -> str:
-    import re
-    m = re.fullmatch(r"([A-Z][a-z]?)(\d?\+)?/([A-Z][a-z]?)(\d?\+)?", ref.strip().replace(" ", ""))
-    if m and m.group(1) == m.group(3):
-        charge = (m.group(2) or m.group(4) or "+").replace("+", "⁺")
-        return f"{m.group(1)}{charge}/{m.group(1)}"
-    return ref
-
-
 def potential_text(tab, s) -> str:
     if s.terminal_voltage:
         return "Cell voltage (V)"

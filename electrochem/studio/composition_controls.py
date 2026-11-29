@@ -3,13 +3,16 @@ from html import escape
 
 import numpy as np
 from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit
 from pyqtgraph import AxisItem
 
 from ..composition import Composition, MODES, ProfileAxes, secondary_mapping
+from ..formula import molar_mass
 from .plot_controls import edit_fields
 
 MATERIAL_FIELDS = (
     ("ion", "Alkali ion (Li, Na, K or custom)", str), ("formula", "Chemical formula (optional)", str),
+    ("molar_mass_mode", "Molar mass mode", {"automatic": "Automatic from formula", "manual": "Manual override"}),
     ("molar_mass", "Reference molar mass (g/mol)", float), ("x0", "Initial apparent content x₀", float),
     ("electrons", "Electrons per ion", float),
     ("charge_reaction", "Electrode reaction during labelled charge",
@@ -32,7 +35,7 @@ AXES_FIELDS = (
 def _material_values(material, mass):
     values = (material.model_dump() if material is not None else dict(
         ion="Na", formula="", molar_mass=mass, x0=1., electrons=1., charge_reaction="",
-        reference="per_cycle", reference_cycle=1, start_branch="first", overrides=[]))
+        molar_mass_mode="manual" if mass is not None else "automatic", reference="per_cycle", reference_cycle=1, start_branch="first", overrides=[]))
     values["overrides"] = ", ".join(f"{cycle}:{value:g}" for cycle, value in values["overrides"])
 
     return values
@@ -44,11 +47,53 @@ def _material(fields):
         if item.strip():
             cycle, value = item.split(":")
             overrides.append((int(cycle), float(value)))
-    return Composition.model_validate(fields | {"overrides": overrides})
+    mass = molar_mass(fields["formula"]) if fields["molar_mass_mode"] == "automatic" else fields["molar_mass"]
+    return Composition.model_validate(fields | {"overrides": overrides, "molar_mass": mass})
+
+
+def _mass_preview(panel):
+    formula = panel.findChild(QLineEdit, "formula")
+    mass = panel.findChild(QLineEdit, "molar_mass")
+    mode = panel.findChild(QComboBox, "molar_mass_mode")
+    form = mass.parentWidget().layout()
+    note = QLabel()
+    note.setWordWrap(True)
+    note.setProperty("role", "muted")
+    form.insertRow(form.getWidgetPosition(mass)[0] + 1, note)
+    manual_value = mass.text()
+
+    def refresh():
+        automatic = mode.currentData() == "automatic"
+        mass.setReadOnly(automatic)
+        try:
+            calculated = molar_mass(formula.text())
+        except ValueError as exc:
+            if automatic:
+                mass.clear()
+            message = str(exc) if formula.text().strip() or automatic else ""
+        else:
+            if automatic:
+                mass.setText(f"{calculated:.10g}")
+            message = "" if automatic else f"Formula gives {calculated:.6g} g/mol. Manual value is in use."
+        note.setText(message)
+        note.setVisible(bool(message))
+
+    def change_mode():
+        nonlocal manual_value
+        if mode.currentData() == "automatic":
+            manual_value = mass.text()
+        elif manual_value:
+            mass.setText(manual_value)
+        refresh()
+
+    formula.textChanged.connect(refresh)
+    mode.currentIndexChanged.connect(change_mode)
+    refresh()
 
 
 def edit_material(parent, material, mass=None):
-    return edit_fields(parent, "Composition parameters", MATERIAL_FIELDS, _material_values(material, mass), _material)
+    return edit_fields(parent, "Composition parameters", MATERIAL_FIELDS, _material_values(material, mass),
+                       _material, configure=_mass_preview)
 
 
 def edit_profile(parent, axes, material, mass):
@@ -61,7 +106,7 @@ def edit_profile(parent, axes, material, mass):
         return (ProfileAxes.model_validate(angles | axis_updates),
                 _material(chemistry | material_updates) if material_updates else material)
     return edit_fields(parent, "Profile axes and composition", (*AXES_FIELDS, *MATERIAL_FIELDS),
-                       angles | chemistry, validate, changed_only=True, tabs=field_group)
+                       angles | chemistry, validate, changed_only=True, tabs=field_group, configure=_mass_preview)
 
 
 def edit_axes(parent, axes):
