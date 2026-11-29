@@ -8,17 +8,18 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QUndoCommand
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    QLineEdit, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 
 from .panels import Panel
 from ..table import with_potential
 from . import theme
-from .differential_preview import add_preview
+from ..cleaning import exclude_voltage
+from ..differential import LinearInterpolation, detect_branch_voltage_noise
 
 
 class Measurements(QAbstractTableModel):
@@ -140,17 +141,18 @@ class Measurements(QAbstractTableModel):
 
 
 class DraftCommand(QUndoCommand):
-    def __init__(self, view, record, rows):
+    def __init__(self, view, record, rows, automatic):
         super().__init__("Edit voltage exclusions")
         self.view, self.record = view, record
-        self.before, self.after = record.draft_voltage_exclusions, rows
+        self.before = record.draft_voltage_exclusions, record.draft_automatic_voltage_exclusions
+        self.after = rows, automatic
 
-    def _set(self, rows):
+    def _set(self, state):
         if self.record not in self.view.records():
             self.view.status.emit("That file was closed; the step was dropped")
             self.setObsolete(True)
             return
-        self.view.set_draft(self.record, rows)
+        self.view.set_draft(self.record, *state)
 
     def redo(self):
         self._set(self.after)
@@ -161,7 +163,7 @@ class DraftCommand(QUndoCommand):
 
 class CleaningView(QWidget):
     applyRequested = Signal(object)
-    processingRequested = Signal()
+    toleranceChanged = Signal(object, float)
     changed = Signal()
     status = Signal(str)
 
@@ -201,6 +203,21 @@ class CleaningView(QWidget):
         for combo in (self.branch, self.visibility, self.yx):
             filters.addWidget(combo)
         layout.addLayout(filters)
+        detection = QHBoxLayout()
+        self.auto_exclude = QCheckBox("Exclude detected voltage-reversal points")
+        self.auto_exclude.toggled.connect(self._toggle_automatic)
+        detection.addWidget(self.auto_exclude)
+        self.tolerance = QDoubleSpinBox()
+        self.tolerance.setDecimals(3)
+        self.tolerance.setRange(.01, 100.)
+        self.tolerance.setValue(.5)
+        self.tolerance.setSuffix(" mV")
+        self.tolerance.setAccessibleName("Voltage reversal tolerance")
+        self.tolerance.setToolTip("Shared with dQ/dV processing")
+        self.tolerance.editingFinished.connect(self._tolerance_changed)
+        detection.addWidget(self.tolerance)
+        detection.addStretch()
+        layout.addLayout(detection)
 
         split = QSplitter(Qt.Vertical)
         self.graph = pg.PlotWidget(axisItems=theme.plain_axes())
@@ -210,14 +227,17 @@ class CleaningView(QWidget):
         self.interaction.register(self.graph)
         self.interaction.changed.connect(self._mode_changed)
         tools = QHBoxLayout()
-        for icon, label, mode in (("cursor", "Inspect measurements", "inspect"), ("select", "Select points", "select"),
+        for icon, label, mode in (("cursor", "Inspect measurements", "inspect"), ("point", "Select a measurement", "select"),
                                   ("pan", "Pan", "pan"), ("zoom", "Rectangle zoom", "zoom"),
                                   ("crosshair", "Crosshair guides", "guides")):
             tools.addWidget(self.interaction.button(icon, label, mode))
         from .plot_controls import plot_button
         tools.addWidget(plot_button("fit", "Fit measurements", self.graph.enableAutoRange))
+        self.rectangle_tool = plot_button("select", "Rectangle selection", self._rectangle)
+        self.rectangle_tool.setCheckable(True)
+        tools.addWidget(self.rectangle_tool)
         clear = QPushButton("Clear selection")
-        clear.clicked.connect(lambda: self.select_rows(set()))
+        clear.clicked.connect(self.clear_selection)
         tools.addWidget(clear)
         tools.addStretch(1)
         layout.addLayout(tools)
@@ -250,8 +270,7 @@ class CleaningView(QWidget):
         for title, action in (("Exclude selected", lambda: self.edit(self.selected, True)),
                               ("Restore selected", lambda: self.edit(self.selected, False)),
                               ("Restore all", lambda: self.edit(self.record.draft_voltage_exclusions, False) if self.record else None),
-                              ("Rectangle", self._rectangle), ("X range…", self._range),
-                              ("Copy rows", self._copy), ("Compare dQ/dV…", self._compare_derivative),
+                              ("X range…", self._range), ("Copy rows", self._copy),
                               ("Export…", self._export)):
             button = QPushButton(title)
             button.clicked.connect(action)
@@ -284,13 +303,56 @@ class CleaningView(QWidget):
         self.model.populate(tab, run)
         self.model.set_mask(record.draft_voltage_exclusions if tab is not None else ())
 
-    def set_draft(self, record, rows):
+    def set_draft(self, record, rows, automatic=frozenset()):
         if record not in self.records():
             return
         record.draft_voltage_exclusions = rows
+        record.draft_automatic_voltage_exclusions = automatic
         if self.record is record:
             self.model.set_mask(rows)
+            self._counts()
         self.changed.emit()
+
+    def _edit_draft(self, rec, rows, automatic):
+        if (rows, automatic) != (rec.draft_voltage_exclusions, rec.draft_automatic_voltage_exclusions):
+            self.undo.push(DraftCommand(self, rec, rows, automatic))
+
+    def _tolerance_changed(self):
+        rec = self.record
+        if rec is not None and self.tolerance.value() != rec.differential.tolerance_mV:
+            self.toleranceChanged.emit(rec, self.tolerance.value())
+
+    @staticmethod
+    def _detected_rows(rec, manual, settings):
+        run = rec.run
+        if run is None or run.loaded is not rec.loaded or run.settings != rec.effective_settings() or not run.seg.pairs:
+            return None
+        raw = with_potential(run.loaded.tab, run.settings.potential_role)
+        if raw.e is None:
+            return None
+        tab = exclude_voltage(raw, manual)
+        options = LinearInterpolation(auto_clean=True, tolerance_mV=settings.tolerance_mV, keep_rows=settings.keep_rows)
+        return frozenset(point.row for pair in run.seg.pairs for branch in (pair.charge, pair.discharge) if branch is not None
+                         for point in detect_branch_voltage_noise(tab, run.seg, run.settings, branch, options)
+                         if point.excluded)
+
+    def recheck_automatic(self, rec, settings):
+        manual = rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions
+        detected = self._detected_rows(rec, manual, settings)
+        if detected is not None:
+            self._edit_draft(rec, manual | detected, detected)
+
+    def _toggle_automatic(self, enabled):
+        rec = self.record
+        if rec is None:
+            return
+        if enabled:
+            self.recheck_automatic(rec, rec.differential)
+            if not rec.draft_automatic_voltage_exclusions:
+                self.status.emit("No supported voltage-reversal exclusions detected.")
+        else:
+            self._edit_draft(rec, rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions, frozenset())
+        self._counts()
 
     def edit(self, rows, exclude):
         rec = self.record
@@ -300,8 +362,7 @@ class CleaningView(QWidget):
         prior = rec.draft_voltage_exclusions
         rows = frozenset(rows)
         result = prior | rows if exclude else prior - rows
-        if result != prior:
-            self.undo.push(DraftCommand(self, rec, result))
+        self._edit_draft(rec, result, rec.draft_automatic_voltage_exclusions - rows)
 
     def _filter(self):
         try:
@@ -322,10 +383,18 @@ class CleaningView(QWidget):
         total = len(self.model.mask)
         draft = int(np.count_nonzero(self.model.mask))
         applied = len(rec.voltage_exclusions) if rec else 0
-        self.counts.setText(f"{total:,} rows · {total - draft:,} included · {draft:,} draft exclusions · "
+        automatic = len(rec.draft_automatic_voltage_exclusions) if rec else 0
+        self.counts.setText(f"{total:,} rows · {total - draft:,} included · {draft:,} draft ({automatic:,} auto) · "
                             f"{applied:,} applied · {len(self.selected):,} selected")
-        self.apply.setEnabled(bool(rec and self.table_source is not None and self.table_source.e is not None
-                                   and rec.draft_voltage_exclusions != rec.voltage_exclusions))
+        can_clean = rec is not None and self.table_source is not None and self.table_source.e is not None
+        with QSignalBlocker(self.auto_exclude), QSignalBlocker(self.tolerance):
+            self.auto_exclude.setChecked(bool(automatic))
+            self.auto_exclude.setEnabled(bool(can_clean and (automatic or (rec.run and rec.run.seg.pairs))))
+            self.tolerance.setEnabled(can_clean)
+            if can_clean and not self.tolerance.hasFocus():
+                self.tolerance.setValue(rec.differential.tolerance_mV)
+        self.apply.setEnabled(bool(can_clean and (rec.draft_voltage_exclusions != rec.voltage_exclusions
+                                   or rec.draft_automatic_voltage_exclusions != rec.automatic_voltage_exclusions)))
 
     def _apply(self):
         if self.record is not None and self.apply.isEnabled():
@@ -379,6 +448,7 @@ class CleaningView(QWidget):
     def _plot(self, *_):
         self.graph.clear()
         self.rectangle = self.highlight = None
+        self.rectangle_tool.setChecked(False)
         self.rendered_rows = np.empty(0, dtype=int)
         col_x, col_y = self.plots[self.yx.currentText()]
         theme.style_plot(self.graph, xlabel=self.model.headers[col_x], ylabel=self.model.headers[col_y])
@@ -391,8 +461,9 @@ class CleaningView(QWidget):
             rows = self._sample(ids[self.model.mask[ids] == excluded])
             if rows.size:
                 shown.append(rows)
-                self.graph.plot(x[rows], y[rows], pen=None, symbol=symbol, symbolSize=4,
-                                symbolBrush=color, symbolPen=color)
+                item = self.graph.plot(x[rows], y[rows], pen=None, symbol=symbol, symbolSize=4,
+                                       symbolBrush=color, symbolPen=color)
+                item._cyclara_snap = not excluded
         if shown:
             self.rendered_rows = np.concatenate(shown)
         if len(ids) > len(self.rendered_rows):
@@ -408,12 +479,23 @@ class CleaningView(QWidget):
         x, y = self._axes()
         self.highlight = pg.PlotDataItem(x[rows], y[rows], pen=None, symbol="o", symbolSize=9,
                                          symbolPen="#FF9800", symbolBrush=None)
+        self.highlight._cyclara_snap = False
         self.graph.addItem(self.highlight, ignoreBounds=True)
 
-    def _mode_changed(self):
-        if self.interaction.mode != "select" and self.rectangle is not None:
+    def _dismiss_rectangle(self):
+        if self.rectangle is not None:
             self.graph.removeItem(self.rectangle)
             self.rectangle = None
+        self.rectangle_tool.setChecked(False)
+
+    def clear_selection(self):
+        self._dismiss_rectangle()
+        if self.model.arrays:
+            self.select_rows(set())
+
+    def _mode_changed(self):
+        if self.interaction.mode != "select":
+            self._dismiss_rectangle()
 
     def _inspect(self, scene):
         box = self.graph.getViewBox()
@@ -441,18 +523,19 @@ class CleaningView(QWidget):
     def _rectangle(self):
         self.interaction.set_mode("select")
         if not self.model.arrays:
+            self.rectangle_tool.setChecked(False)
             return
         if self.rectangle is None:
             (left, right), (bottom, top) = self.graph.getViewBox().viewRange()
             self.rectangle = pg.RectROI(((left + right) / 2, (bottom + top) / 2),
                                         ((right - left) / 4, (top - bottom) / 4), pen="#FF9800")
             self.graph.addItem(self.rectangle, ignoreBounds=True)
-            self.status.emit("Move or resize the rectangle, then click Rectangle again to select its rows.")
+            self.rectangle_tool.setChecked(True)
+            self.status.emit("Move or resize the rectangle, then click Rectangle selection again to select its rows.")
             return
         left, bottom = self.rectangle.pos()
         width, height = self.rectangle.size()
-        self.graph.removeItem(self.rectangle)
-        self.rectangle = None
+        self._dismiss_rectangle()
         self._select_limits(left, left + width, bottom, bottom + height)
 
     def _numeric_range(self, title):
@@ -472,56 +555,6 @@ class CleaningView(QWidget):
         limits = self._numeric_range("Select X range")
         if limits is not None:
             self._select_limits(*limits)
-
-    def _compare_derivative(self):
-        rec = self.record
-        run = rec.valid_run() if rec else None
-        if run is None or not run.all_cycles or run.tab.e is None:
-            self.status.emit("A current analysis with voltage and paired cycles is needed for dQ/dV.")
-            return
-        cycle, ok = QInputDialog.getInt(self, "Original and cleaned dQ/dV", "Cyclara cycle",
-                                        rec.focus_cycle or run.all_cycles[0], 1, run.all_cycles[-1])
-        if not ok:
-            return
-        pair = next((pair for pair in run.seg.pairs if pair.index == cycle), None)
-        if pair is None:
-            self.status.emit("That cycle is unavailable.")
-            return
-        original = with_potential(run.loaded.tab, run.settings.potential_role)
-        branches = [branch for branch in (pair.charge, pair.discharge) if branch is not None]
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"Cycle {cycle} · Original and applied-cleaning derivative")
-        dialog.resize(720, 480)
-        layout = QVBoxLayout(dialog)
-        add_preview(layout, run, pair, run.dqde_mv, run.interpolation).setCurrentIndex(1)
-        processing = QPushButton("dQ/dV processing…")
-        processing.clicked.connect(dialog.accept)
-        processing.clicked.connect(self.processingRequested)
-        layout.addWidget(processing)
-        locate = QPushButton("Find original measurements by voltage range…")
-        layout.addWidget(locate)
-
-        def locate_rows():
-            limits = self._numeric_range("Find original measurements by voltage")
-            if limits is None:
-                return
-            lo, hi = limits
-            selected = set()
-            for branch in branches:
-                voltage = original.e[branch.rows]
-                selected.update(map(int, branch.start + np.flatnonzero((voltage >= lo) & (voltage <= hi))))
-            self.cycle.clear()
-            self.step.clear()
-            self.branch.setCurrentIndex(0)
-            self.visibility.setCurrentIndex(0)
-            self._filter()
-            self.show_excluded.setChecked(True)
-            self.yx.setCurrentIndex(0)
-            self.select_rows(selected)
-            dialog.accept()
-
-        locate.clicked.connect(locate_rows)
-        dialog.exec()
 
     def _select_limits(self, lo, hi, bottom=-np.inf, top=np.inf):
         if not self.model.arrays:

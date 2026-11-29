@@ -40,6 +40,7 @@ from matplotlib import transforms as mtransforms
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 import numpy as np
 
+from .cleaning import retained_voltage_points
 from .cycling import capacity_basis as basis_of, cumulative_charge, cycle_capacity
 from .composition import chronology, common_transform, primary_label, profile_coordinates, secondary_mapping
 
@@ -438,7 +439,8 @@ def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
             q, content = profile_coordinates(tab, seg, s, branch, entry)
             transforms.append(entry[0])
             missing |= entry[3] < len(q)
-            ax.plot(q if axes.mode == "capacity_bottom" else content, tab.e[branch.rows], color=color,
+            x, voltage, _ = retained_voltage_points(tab, seg, q if axes.mode == "capacity_bottom" else content, branch)
+            ax.plot(x, voltage, color=color,
                     linestyle="-" if branch.direction == "charge" else "--", lw=1.0,
                     gid=f"profiles/{cycle}/{branch.direction}",
                     label=f"Cycle {cycle} {branch.direction}")
@@ -477,7 +479,8 @@ def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", 
                 continue
             q = capacity_basis(cumulative_charge(tab, seg, br, s.use_instrument_dq), s)
             xmax = max(xmax, float(q[-1]))
-            ax.plot(q, tab.e[br.rows], color=color, lw=1.0, solid_capstyle="round", solid_joinstyle="round",
+            x, voltage, _ = retained_voltage_points(tab, seg, q, br)
+            ax.plot(x, voltage, color=color, lw=1.0, solid_capstyle="round", solid_joinstyle="round",
                     zorder=3, label=f"Cycle {c}" if first else None, gid=f"profiles/{c}/{br.direction}")
             first = False
     if ocv_marker and sel:
@@ -671,13 +674,14 @@ def average_voltage(cycles, s, ax=None, width=None, journal="nature"):
     return fig
 
 
-def overview_time(tab, s, width=None, journal="nature"):
+def overview_time(tab, s, width=None, journal="nature", *, seg=None):
     """Potential and current against time for the whole file."""
     apply_style(journal)
     w = width or col_width("double", journal)
     fig, (a1, a2) = plt.subplots(2, 1, sharex=True, figsize=(w, w * 0.42), layout="constrained")
     th = tab.t / 3600.0
-    a1.plot(th, tab.e, color=BLUE, linewidth=0.6, gid="voltage_time/0/")
+    t, voltage, _ = retained_voltage_points(tab, seg, th) if seg is not None else (th, tab.e, None)
+    a1.plot(t, voltage, color=BLUE, linewidth=0.6, gid="voltage_time/0/")
     a2.plot(th, tab.i * 1e3, color=VERMILION, linewidth=0.6, gid="current_time/0/")
     a2.axhline(0, color=GREY, linewidth=0.45, zorder=0)
     box(a1, None, potential_label(tab, s))

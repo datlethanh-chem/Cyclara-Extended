@@ -112,6 +112,7 @@ class ProjectUI:
             [(rec.dataset_id, rec.path, rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
+              rec.automatic_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
               rec.composition, rec.profile_axes, dict(rec.plot_appearance)) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.publication_presets.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
@@ -192,6 +193,9 @@ class ProjectUI:
                 voltage_exclusions=sorted(rec.voltage_exclusions),
                 draft_voltage_exclusions=(sorted(rec.draft_voltage_exclusions)
                                           if rec.draft_voltage_exclusions != rec.voltage_exclusions else None),
+                automatic_voltage_exclusions=sorted(rec.automatic_voltage_exclusions),
+                draft_automatic_voltage_exclusions=(sorted(rec.draft_automatic_voltage_exclusions)
+                                                     if rec.draft_automatic_voltage_exclusions != rec.automatic_voltage_exclusions else None),
                 potential_column=run.tab.labels.get("potential") if run is not None else None,
             ))
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None

@@ -780,7 +780,8 @@ class MainWindow(QMainWindow):
         self.comparison.split.splitterMoved.connect(lambda *_: self._save_comparison_height())
         self.cleaning = CleaningView(self.undo, self.open_records)
         self.cleaning.applyRequested.connect(self._apply_cleaning)
-        self.cleaning.processingRequested.connect(self._edit_differential)
+        self.cleaning.toleranceChanged.connect(
+            lambda rec, value: self.set_differential_settings(rec.dataset_id, replace(rec.differential, tolerance_mV=value)))
         self.cleaning.changed.connect(self._cleaning_changed)
         self.cleaning.status.connect(self._status)
         self.stack.addWidget(self.cleaning)
@@ -1533,6 +1534,8 @@ class MainWindow(QMainWindow):
         """Set per-dataset differential inputs using the existing analysis workflow."""
         rec = self.record_by_id(dataset_id)
         if rec is not None and settings != rec.differential:
+            if rec.draft_automatic_voltage_exclusions and settings.tolerance_mV != rec.differential.tolerance_mV:
+                self.cleaning.recheck_automatic(rec, settings)
             rec.differential = settings
             self.request_analysis(rec)
             if rec is self.rec:
@@ -1544,10 +1547,13 @@ class MainWindow(QMainWindow):
         self._update_chrome()
 
     def _apply_cleaning(self, rec):
-        if rec not in self.records or rec.draft_voltage_exclusions == rec.voltage_exclusions:
+        if rec not in self.records:
             return
+        old_mask, old_interpolation = rec.voltage_exclusions, rec.analysis_interpolation()
         rec.voltage_exclusions = rec.draft_voltage_exclusions
-        self.request_analysis(rec)
+        rec.automatic_voltage_exclusions = rec.draft_automatic_voltage_exclusions
+        if rec.voltage_exclusions != old_mask or rec.analysis_interpolation() != old_interpolation:
+            self.request_analysis(rec)
         self._cleaning_changed()
         if rec is self.rec:
             self._show_record()
@@ -1564,7 +1570,7 @@ class MainWindow(QMainWindow):
         worker.start(worker.Job((rec.dataset_id, revision), workflow.analyse_file, rec.loaded,
                                 rec.effective_settings(), dqde_mv=rec.differential.bin_mV,
                                 excluded_voltage_rows=rec.voltage_exclusions,
-                                interpolation=rec.differential.interpolation, previous_run=rec.run),
+                                interpolation=rec.analysis_interpolation(), previous_run=rec.run),
                      done=self._analysed, failed=self._analysis_failed)
         self._refresh_files()
 
@@ -2297,6 +2303,8 @@ class MainWindow(QMainWindow):
 
     def _exit_plot_mode(self):
         view = self.stack.currentWidget()
+        if view is self.cleaning:
+            view.clear_selection()
         for item in (view, *getattr(view, "children_views", ()), *([view.raw] if hasattr(view, "raw") else [])):
             if tools := getattr(item, "interaction", None):
                 tools.clear()

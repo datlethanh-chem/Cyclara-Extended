@@ -223,6 +223,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     dataset_id: str = field(default_factory=lambda: str(uuid4()), kw_only=True)
     voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     draft_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
+    automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
+    draft_automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     plot_appearance: dict[str, PlotAppearance] = field(default_factory=dict, kw_only=True)
     plot_masks: set[str] = field(default_factory=set, kw_only=True)
     display_label: str = field(default="", kw_only=True)
@@ -300,13 +302,19 @@ class Record:                 # (field comparison reaches numpy arrays and raise
             return f"{n} answer{'s' if n > 1 else ''} needed"
         return "ready to export" if self.current else "analysing"
 
+    def analysis_interpolation(self, differential=None):
+        options = (differential or self.differential).interpolation
+        if self.automatic_voltage_exclusions and isinstance(options, LinearInterpolation) and options.auto_clean:
+            return replace(options, auto_clean=False, keep_rows=())
+        return options
+
     @property
     def current(self) -> bool:
         """A result is shown only for the inputs it was computed from (U01 decision 10)."""
         return (self.run is not None and not self.analysis_error and self.run.loaded is self.loaded
                 and self.run.tab.excluded_voltage_rows == self.voltage_exclusions
                 and self.run_settings == self.effective_settings() and self.run.dqde_mv == self.differential.bin_mV
-                and self.run.interpolation == self.differential.interpolation)
+                and self.run.interpolation == self.analysis_interpolation())
 
     def available_cycles(self) -> list[int]:
         return [p.index for p in self.run.seg.pairs] if self.run else []

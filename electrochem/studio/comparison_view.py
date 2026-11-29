@@ -533,8 +533,9 @@ class ComparisonView(QWidget):
                         band.setZValue(-5)
                         self.plot.addItem(band)
             if visible and appearance.show_excluded and trace.excluded.any():
-                self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
-                               symbolPen="#888888", symbolSize=6)
+                excluded = self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
+                                          symbolPen="#888888", symbolSize=6)
+                excluded._cyclara_snap = False
         for label, group in legend_groups(data):
             representative = next((t for t in group if visible_curve(data, t)), group[0])
             item = self._items[representative.key]

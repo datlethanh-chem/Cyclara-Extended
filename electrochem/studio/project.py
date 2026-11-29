@@ -112,6 +112,8 @@ class Dataset(Model):
     potential_column: str | None = None
     voltage_exclusions: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
     draft_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
+    automatic_voltage_exclusions: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
+    draft_automatic_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
     plot_appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
     plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
@@ -419,6 +421,13 @@ def load_archive(path: Path):
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions
                     rec.draft_voltage_exclusions = rec.voltage_exclusions if draft is None else frozenset(draft)
+                    rec.automatic_voltage_exclusions = frozenset(dataset.automatic_voltage_exclusions)
+                    draft_auto = dataset.draft_automatic_voltage_exclusions
+                    rec.draft_automatic_voltage_exclusions = (rec.automatic_voltage_exclusions
+                                                              if draft_auto is None else frozenset(draft_auto))
+                    if (not rec.automatic_voltage_exclusions <= rec.voltage_exclusions
+                            or not rec.draft_automatic_voltage_exclusions <= rec.draft_voltage_exclusions):
+                        raise ValueError("Automatic cleaning rows must be included in the voltage mask")
                     review_rows = {point.row for point in dataset.ica_voltage_review}
                     if any(row >= loaded.tab.n for row in rec.voltage_exclusions | rec.draft_voltage_exclusions
                            | set(rec.differential.keep_rows) | review_rows):
@@ -428,7 +437,7 @@ def load_archive(path: Path):
                     try:
                         rec.run = workflow.analyse_file(loaded, rec.run_settings, dqde_mv=rec.differential.bin_mV,
                                                         excluded_voltage_rows=rec.voltage_exclusions,
-                                                        interpolation=rec.differential.interpolation)
+                                                        interpolation=rec.analysis_interpolation())
                         rec.run.selected = rec.selected_cycles()
                     except (ValueError, RuntimeError) as exc:
                         rec.analysis_error = str(exc)
@@ -459,5 +468,7 @@ def signature(rec):
         inputs.append({"qv_calculation": "sorted-xy"})
     if rec.voltage_exclusions:
         inputs.append({"scientific_voltage_exclusions": sorted(rec.voltage_exclusions)})
+    if rec.automatic_voltage_exclusions:
+        inputs.append({"automatic_voltage_exclusions": sorted(rec.automatic_voltage_exclusions)})
     raw = json.dumps(inputs, sort_keys=True, allow_nan=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

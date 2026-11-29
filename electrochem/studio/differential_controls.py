@@ -139,6 +139,8 @@ def edit_differential(parent, current, record=None):
             note.setText("")
         elif historical and compatibility.isChecked():
             note.setText("Turn off project compatibility to use sorted XY interpolation.")
+        elif record is not None and record.automatic_voltage_exclusions and auto_clean.isChecked():
+            note.setText("Data Cleaning’s automatic exclusions are already applied. ICA skips a second noise review.")
         else:
             note.setText("Linear Q(V) sorts retained voltage–capacity pairs, then interpolates capacity before differentiation.")
 
@@ -177,7 +179,8 @@ def edit_differential(parent, current, record=None):
                         kept_rows.discard(row)
                 window.accept()
 
-            add_preview(QVBoxLayout(window), run, pair, settings.bin_mV, settings.interpolation, on_review=review)
+            interpolation = record.analysis_interpolation(settings)
+            add_preview(QVBoxLayout(window), run, pair, settings.bin_mV, interpolation, on_review=review)
             window.exec()
 
     for signal in (method.currentIndexChanged, spacing.currentIndexChanged, compatibility.toggled,

@@ -126,17 +126,19 @@ def stage_group_rows(rows, *, aligned=False):
                    **({"start_cycle": None, "end_cycle": None, "contributing_cycles": ""} if aligned else {}))
 
 
-def crossings(x, y, target):
+def crossings(x, y, target, *, connected=None):
     """Interpolate crossing edges only when both adjacent observations are valid."""
     finite = np.isfinite(x) & np.isfinite(y)
     exact = finite & (x == target)
     left, right = x[:-1], x[1:]
     active = finite[:-1] & finite[1:]
-    flat = bool(np.any(exact[:-1] & exact[1:] & (y[:-1] != y[1:])))
+    if connected is not None:
+        active &= connected
+    flat = bool(np.any(active & exact[:-1] & exact[1:] & (y[:-1] != y[1:])))
     idx = np.flatnonzero(active & (((left < target) & (target < right)) | ((right < target) & (target < left))))
     # A repeated identical observation on the target is one crossing, while
     # separate returns to the same coordinate retain their individual identity.
-    same = exact[:-1] & exact[1:] & (y[:-1] == y[1:])
+    same = active & exact[:-1] & exact[1:] & (y[:-1] == y[1:])
     samples = np.flatnonzero(exact & ~np.r_[False, same])
     values = y[idx] + (target - x[idx]) / (x[idx + 1] - x[idx]) * (y[idx + 1] - y[idx])
     order = np.argsort(np.r_[samples * 2, idx * 2 + 1])
@@ -150,7 +152,9 @@ def extract(series, mode, target, x_unit, y_unit):
     for trace in series:
         xx, yy, input_unit, result_unit = ((trace.x, trace.y, x_unit, y_unit) if mode == "voltage_at_capacity"
                                            else (trace.y, trace.x, y_unit, x_unit))
-        values, plateau = crossings(xx, yy, target)
+        # Lines may join around masked voltages for display; crossing measurements still require adjacent raw rows.
+        adjacent = np.diff(trace.point_numbers) == 1 if trace.point_scope == "row:" else None
+        values, plateau = crossings(xx, yy, target, connected=adjacent)
         warning = ("Non-unique plateau at this coordinate" if plateau else
                    "Multiple crossings" if len(values) > 1 else
                    "No supported crossing (gap or out of range)" if not values else "")

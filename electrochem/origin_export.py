@@ -25,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .cleaning import retained_voltage_points
 from .cycling import capacity_basis, cumulative_charge, cycle_capacity
 from . import plotting
 
@@ -104,7 +105,8 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
             if br is None:
                 continue
             q = plotting.capacity_basis(cumulative_charge(tab, seg, br, s.use_instrument_dq), s)
-            cols += [list(map(float, q)), list(map(float, tab.e[br.rows]))]
+            q, voltage, _ = retained_voltage_points(tab, seg, q, br)
+            cols += [list(map(float, q)), list(map(float, voltage))]
             ln += [qlabel.split(" (")[0], elabel]
             un += [qunit, "V"]
             cm += [f"cycle {c} {br.direction}", f"cycle {c} {br.direction}"]

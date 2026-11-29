@@ -554,9 +554,13 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
             path.moveTo(x, 20); path.lineTo(x, 20 - h)
     elif name == "info":
         path.addEllipse(QPointF(12, 12), 9, 9); path.moveTo(12, 11); path.lineTo(12, 16.5); path.moveTo(12, 7.6); path.lineTo(12, 7.8)
-    elif name in ("fit", "focus"):
+    elif name == "fit":
+        path.addRect(3, 4, 18, 16)
+        path.moveTo(6, 16); path.lineTo(10, 11); path.lineTo(14, 13); path.lineTo(18, 8)
+    elif name == "focus":
         for x, y, dx, dy in ((4, 4, 1, 1), (20, 4, -1, 1), (4, 20, 1, -1), (20, 20, -1, -1)):
             path.moveTo(x, y + dy * 5); path.lineTo(x, y); path.lineTo(x + dx * 5, y)
+            path.moveTo(x, y); path.lineTo(x + dx * 5, y + dy * 5)
     elif name in ("select", "zoom"):
         path.addRect(4, 4, 16, 16)
         if name == "select":
@@ -578,7 +582,13 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
             path.moveTo(4, y); path.lineTo(20, y)
             x = 9 if y == 12 else 15
             path.moveTo(x, y - 2); path.lineTo(x, y + 2)
-    elif name in ("annotation", "cursor", "crosshair"):
+    elif name == "cursor":
+        path.moveTo(5, 3); path.lineTo(5, 18); path.lineTo(10, 14)
+        path.lineTo(14, 21); path.lineTo(17, 19); path.lineTo(13, 12); path.lineTo(19, 12)
+        path.closeSubpath()
+    elif name == "point":
+        path.addEllipse(QPointF(12, 12), 7, 7); path.addEllipse(QPointF(12, 12), 2, 2)
+    elif name in ("annotation", "crosshair"):
         path.moveTo(4, 6 if name == "annotation" else 12); path.lineTo(20, 6 if name == "annotation" else 12)
         path.moveTo(12, 6 if name == "annotation" else 4); path.lineTo(12, 20)
     elif name == "copy":

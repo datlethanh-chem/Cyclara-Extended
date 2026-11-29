@@ -629,7 +629,7 @@ def figure_builders(run: Run, o: ExportOptions) -> dict:
         if n_dir >= 2:
             b["dqde_surface"] = lambda: plotting.fig7_dqde_surface(run.dqde_curves(evo), s, tab, units=o.dqde_units, journal=j)
     if tab.e is not None:
-        b["overview_time"] = lambda: plotting.overview_time(tab, s, journal=j)
+        b["overview_time"] = lambda: plotting.overview_time(tab, s, journal=j, seg=seg)
     if any(c.complete for c in an.cycles):
         b["capacity_efficiency"] = lambda: plotting.capacity_efficiency(an.cycles, s, ce_range=o.ce_range, journal=j, show_ce=o.show_ce)
         if s.energy_allowed and tab.e is not None:

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QMenu
 from ..scientific_text import qt_text
 from . import theme
 from .plot_clipboard import xy_columns
+from .plot_interaction import nearest_plot_point
 from .plot_controls import apply_pg_axis, clicked_axis
 from .plot_edit import AxisOptions, CurveOptions, PlotAppearance, SYMBOLS, drawing, safe_spacing
 
@@ -213,26 +214,9 @@ class NativePlotTools:
             self.visibility(traces, not any(t.item.isVisible() for t in traces))
 
     def nearest(self, plot, scene):
-        box = plot.getViewBox()
-        if not box.sceneBoundingRect().contains(scene):
-            return None
-        view = box.mapSceneToView(scene)
-        dx, dy = map(abs, box.viewPixelSize())
-        if not dx or not dy:
-            return None
-        found, distance = None, 100
-        for trace in self.entries(plot):
-            if not trace.item.isVisible():
-                continue
-            xx, yy = trace.item.getData()
-            if xx is None or not len(xx):
-                continue
-            near = (abs(xx - view.x()) <= 10 * dx) & (abs(yy - view.y()) <= 10 * dy)
-            if near.any():
-                step = np.min(((xx[near] - view.x()) / dx) ** 2 + ((yy[near] - view.y()) / dy) ** 2)
-                if step < distance:
-                    found, distance = trace, step
-        return found
+        traces = {trace.item: trace for trace in self.entries(plot)}
+        match = nearest_plot_point(plot, scene, traces, max_pixels=10)
+        return traces[match[0]] if match is not None else None
 
     def _click(self, plot, event):
         if not self.owner.rec or getattr(self.owner, "compact", False):

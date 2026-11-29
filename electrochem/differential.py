@@ -149,6 +149,17 @@ class DqdvPeak:
     bin_mV: float
 
 
+def _branch_capacity(tab, seg, s, branch):
+    q = cumulative_charge(tab, seg, branch, s.use_instrument_dq) / 3.6   # mAh
+    basis = "mAh/V"
+    kind = capacity_basis(s)                  # the same decision as every other capacity
+    if kind == "specific":
+        q = q / (s.active_mass_mg * 1e-3); basis = "mAh/(g V)"
+    elif kind == "areal":
+        q = q / s.area_cm2; basis = "mAh/(cm2 V)"
+    return q, basis
+
+
 def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> DqdvCurve | None:
     """The branch's dQ/dE on a grid of bin_mV (M01 section 9.3), or None. A branch with a curve break (an
     interval where the time goes back, as at a tester's restart, or the current is missing, or the instrument
@@ -159,13 +170,7 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> Dqd
     end of the data."""
     if getattr(branch, "curve_breaks", 0) or getattr(branch, "pauses", 0):
         return None
-    q = cumulative_charge(tab, seg, branch, s.use_instrument_dq) / 3.6   # mAh
-    basis = "mAh/V"
-    kind = capacity_basis(s)                  # the same decision as every other capacity
-    if kind == "specific":
-        q = q / (s.active_mass_mg * 1e-3); basis = "mAh/(g V)"
-    elif kind == "areal":
-        q = q / s.area_cm2; basis = "mAh/(cm2 V)"
+    q, basis = _branch_capacity(tab, seg, s, branch)
     e = tab.e[branch.rows]
     if isinstance(interpolation, LinearInterpolation) and not interpolation.conservative:
         return _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
@@ -315,8 +320,7 @@ def sorted_xy_interruption(tab, seg, branch, rows):
     return None
 
 
-def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
-    """Prepare paired observations, then interpolate Q(V) and differentiate the full grid."""
+def _prepare_voltage_review(tab, seg, branch, voltage, charge, options):
     valid = np.isfinite(voltage) & np.isfinite(charge)
     if tab.mode is not None:
         valid &= ~np.isin(tab.mode[branch.rows], (2, 3))
@@ -327,12 +331,31 @@ def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, op
     diagnostics = []
     sign = int(np.sign(_voltage_trend(voltage[rows], links)))
     noise = _review_noise(voltage, charge, rows, links, branch.start, sign, options, diagnostics)
+    return rows, sign, noise, diagnostics
+
+
+def detect_branch_voltage_noise(tab, seg, settings, branch, options):
+    """The sorted-XY method's acquisition-order review, without building a derivative grid."""
+    if branch.curve_breaks or branch.pauses:
+        return ()
+    charge, _ = _branch_capacity(tab, seg, settings, branch)
+    prepared = _prepare_voltage_review(tab, seg, branch, tab.e[branch.rows], charge, options)
+    return prepared[2] if prepared is not None else ()
+
+
+def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
+    """Prepare paired observations, then interpolate Q(V) and differentiate the full grid."""
+    prepared = _prepare_voltage_review(tab, seg, branch, voltage, charge, options)
+    if prepared is None:
+        return None
+    rows, sign, noise, diagnostics = prepared
+    eligible = len(rows)
     rejected = [point.row - branch.start for point in noise if point.excluded]
     if rejected:
         rows = rows[~np.isin(rows, rejected)]
 
     v, q = voltage[rows], charge[rows]
-    missing = int(valid.size - valid.sum())
+    missing = len(voltage) - eligible
     if missing:
         diagnostics.append(f"{missing} rows without a usable constant-current voltage–capacity pair were skipped.")
     if sign == 0 or np.any(sign * np.diff(v) < -options.tolerance_mV / 1000):
@@ -359,7 +382,7 @@ def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, op
         return None
     qi = np.interp(grid, potential, capacity)
     return DqdvCurve(cycle, branch.index, branch.direction, grid, np.gradient(qi, grid), basis, bin_mV, qi,
-                     np.zeros(len(grid), dtype=bool), tuple(diagnostics), True, noise, int(valid.sum()))
+                     np.zeros(len(grid), dtype=bool), tuple(diagnostics), True, noise, eligible)
 
 
 def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):

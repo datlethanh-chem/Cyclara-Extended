@@ -18,6 +18,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
                                QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider)
 
+from ..cleaning import retained_voltage_points
 from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
 from .composition_controls import CompositionTopAxis, configure_axes
 from ..cycling import CAPACITY_UNITS, capacity_basis as basis_of, cumulative_charge, cycle_capacity
@@ -395,7 +396,7 @@ class ProfilesView(View):
                     unavailable |= entry[3] < len(q)
                 else:
                     q = capacity_basis(cumulative_charge(tab, run.seg, br, s.use_instrument_dq), s)
-                e = tab.e[br.rows]
+                q, e, _ = retained_voltage_points(tab, run.seg, q, br)
                 focus = c == self.focus
                 item = pg.PlotDataItem(q, e, pen=_pen(cols[c], 2.6 if focus else 1.3,
                                                       Qt.DashLine if self.preview(c) else Qt.SolidLine), connect="finite")
@@ -741,10 +742,13 @@ class TimelineView(View):
                           (self.bottom, tab.i * 1e3 if tab.i is not None else None, "#D55E00" if t.name == "light" else "#FF8A3D")):
             if y is None:
                 continue
-            item = pg.PlotDataItem(th, y, pen=_pen(col, 1.0))
+            x = th
+            if w is self.top and rec.run is not None:
+                x, y, _ = retained_voltage_points(tab, rec.run.seg, th)
+            item = pg.PlotDataItem(x, y, pen=_pen(col, 1.0))
             kind = "voltage_time" if w is self.top else "current_time"
             label = f"{rec.label} · {'Potential' if w is self.top else 'Current'}"
-            w.addItem(self.track(w, item, th, y, kind, color=col, label=label))
+            w.addItem(self.track(w, item, x, y, kind, color=col, label=label))
             if big and not (tab.excluded_voltage_rows and w is self.top):
                 # after addItem: pyqtgraph 0.14 looks up the item's view while the scene adopts it, before the
                 # ViewBox is its parent, and clip-to-view then asks the PlotWidget for autoRangeEnabled (an

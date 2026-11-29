@@ -24,6 +24,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 6.4.2 | Replicate clipboard export | Copy mean, sample SD and contributor counts from Comparison. |
 | 6.4.3 | ICA voltage-noise review | Optional local excursion detection, reviewable per-measurement decisions and a shared linear Q(V) grid with legacy project compatibility. |
 | 6.4.4 | Sorted XY differential capacity | Independent voltage cleaning followed by complete linear Q(V) interpolation on compatible branches. |
+| 6.4.5 | Cleaning and plot interaction | Shared voltage-noise controls, retained-pair profile lines, rectangle selection and magnetic guides. |
 | 7 | Advanced electrochemical analysis | Peak tracking, capacity contributions, voltage hysteresis and scientific summary tables. |
 | 8 | Research workflow automation | Analysis templates, batch processing, metadata editing and project recovery. |
 | 9 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |

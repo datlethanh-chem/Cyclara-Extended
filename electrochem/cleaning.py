@@ -15,3 +15,50 @@ def exclude_voltage(table, rows):
     potential = np.array(table.e, dtype=float, copy=True)
     potential[list(rows)] = np.nan
     return replace(table, e=potential, excluded_voltage_rows=rows)
+
+
+def retained_voltage_points(table, seg, x, branch=None):
+    """Plot original retained pairs with a break only at real interruptions.
+
+    A branch's x array is branch-local, while returned row IDs are original
+    dataset coordinates. In a full time trace, skip voltage exclusions only
+    inside a single branch. Source NaNs remain gaps.
+    """
+    start, end = (branch.start, branch.end + 1) if branch is not None else (0, table.n)
+    rows = np.arange(start, end)
+    voltage = table.e[start:end]
+    if branch is None and not table.excluded_voltage_rows:
+        return x, voltage, rows
+
+    masked = np.isin(rows, np.fromiter(table.excluded_voltage_rows, dtype=int)) if table.excluded_voltage_rows else None
+    if masked is not None:
+        if branch is None:
+            inside = np.zeros(len(rows), dtype=bool)
+            for item in seg.branches:
+                inside[item.rows] = True
+            masked &= inside
+        rows, x, voltage = rows[~masked], x[~masked], voltage[~masked]
+
+    breaks = ~seg.edges.supported[start:end - 1]
+    if table.paused is not None:
+        breaks |= table.paused[start + 1:end]
+    if breaks.any():
+        prefix = np.r_[0, np.cumsum(breaks)]
+        separated = np.diff(prefix[rows - start]) > 0
+    else:
+        separated = np.zeros(max(0, len(rows) - 1), dtype=bool)
+    if branch is None:
+        # Never bridge a removed point across a branch boundary.
+        joins = np.diff(rows) > 1
+        if joins.any():
+            in_branch = np.full(table.n, -1)
+            for index, item in enumerate(seg.branches):
+                in_branch[item.rows] = index
+            a, b = in_branch[rows[:-1]], in_branch[rows[1:]]
+            separated |= joins & ((a != b) | (a < 0))
+
+    gaps = np.flatnonzero(separated) + 1
+    if gaps.size:
+        x, voltage = np.insert(x.astype(float), gaps, np.nan), np.insert(voltage.astype(float), gaps, np.nan)
+        rows = np.insert(rows, gaps, -1)
+    return x, voltage, rows

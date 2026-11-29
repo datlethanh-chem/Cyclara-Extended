@@ -12,6 +12,7 @@ from math import isfinite
 import numpy as np
 
 from .. import plotting
+from ..cleaning import retained_voltage_points
 from ..scientific_text import decorate, mpl_text
 from ..composition import ProfileAxes, Transform, chronology, common_transform, profile_coordinates
 from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_capacity
@@ -243,13 +244,7 @@ def _potential_conflict(run):
 
 def _profile(run, branch, settings):
     x = plotting.capacity_basis(cumulative_charge(run.tab, run.seg, branch, run.settings.use_instrument_dq), settings)
-    y = run.tab.e[branch.rows]
-    gaps = np.flatnonzero(~run.seg.edges.supported[branch.start:branch.end]) + 1
-    numbers = np.arange(branch.start, branch.end + 1)
-    if gaps.size:
-        x, y = np.insert(x, gaps, np.nan), np.insert(y, gaps, np.nan)
-        numbers = np.insert(numbers, gaps, -1)
-    return x, y, numbers
+    return retained_voltage_points(run.tab, run.seg, x, branch)
 
 
 def _describe(items):
@@ -512,8 +507,12 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
     if plot in TIME_PLOTS:
         values = run.tab.e if plot == "voltage_time" else run.tab.i
         if values is not None:
-            values = values if plot == "voltage_time" else values * 1e3
-            add(run.tab.t / 3600., values, scope="row:", numbers=np.arange(len(values)))
+            t = run.tab.t / 3600.
+            if plot == "voltage_time":
+                t, values, numbers = retained_voltage_points(run.tab, run.seg, t)
+            else:
+                values, numbers = values * 1e3, np.arange(len(values))
+            add(t, values, scope="row:", numbers=numbers)
     elif plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
         differential = {}

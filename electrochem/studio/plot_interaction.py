@@ -1,8 +1,51 @@
 """Transient plot interaction tools, separate from authored appearance."""
+import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QSignalBlocker, Qt, Signal
 
 from .plot_controls import plot_button, plot_mouse_mode
+
+
+def nearest_plot_point(plot, scene, items=None, *, max_pixels=np.inf):
+    """Find the nearest visible rendered observation in pixel distance."""
+    main = plot.getViewBox()
+    if not main.sceneBoundingRect().contains(scene):
+        return None
+    if items is None:
+        items = list(main.addedItems)
+        if right := getattr(plot, "_trend_right_view", None):
+            if right.isVisible():
+                items.extend(right.addedItems)
+    result, best = None, max_pixels ** 2
+    for item in items:
+        if not item.isVisible() or not getattr(item, "_cyclara_snap", True):
+            continue
+        if isinstance(item, pg.PlotDataItem):
+            if item.opts["pen"] is None and item.opts["symbol"] is None:
+                continue
+            x, y = item.getData()
+        elif isinstance(item, pg.BarGraphItem):
+            x, y = item.opts.get("x"), item.opts.get("height")
+        else:
+            continue
+        if x is None or y is None:
+            continue
+        x, y = np.broadcast_arrays(x, y)
+        box = item.getViewBox() or main
+        area = box.viewRect().normalized()
+        cursor = box.mapSceneToView(scene)
+        dx, dy = map(abs, box.viewPixelSize())
+        if not dx or not dy:
+            continue
+        indices = np.flatnonzero((x >= area.left()) & (x <= area.right()) & (y >= area.top()) & (y <= area.bottom()))
+        if indices.size:
+            distances = ((x[indices] - cursor.x()) / dx) ** 2 + ((y[indices] - cursor.y()) / dy) ** 2
+            index = int(np.argmin(distances))
+            if distances[index] < best:
+                chosen = indices[index]
+                best = distances[index]
+                result = item, box.mapViewToScene(QPointF(x[chosen], y[chosen]))
+    return result
 
 
 class PlotInteraction(QObject):
@@ -34,8 +77,8 @@ class PlotInteraction(QObject):
     def set_guides(self, enabled):
         self.guides = bool(enabled)
         if not self.guides:
-            for plot, _ in self._plots.values():
-                self._hide(plot)
+            for viewport in self._plots:
+                self._hide(viewport)
         self.changed.emit()
 
     def clear(self):
@@ -55,8 +98,8 @@ class PlotInteraction(QObject):
     def button(self, icon, text, mode):
         return self.bind(plot_button(icon, text), mode)
 
-    def _hide(self, plot):
-        pair = self._plots[plot.viewport()][1]
+    def _hide(self, viewport):
+        _, pair = self._plots.get(viewport, (None, None))
         if pair is not None:
             for guide in pair:
                 guide.hide()
@@ -65,16 +108,19 @@ class PlotInteraction(QObject):
         view = plot.getViewBox()
         if not self.guides:
             return
-        if not view.sceneBoundingRect().contains(scene):
-            self._hide(plot)
-            return
         viewport = plot.viewport()
+        if viewport not in self._plots:
+            return
+        found = nearest_plot_point(plot, scene)
+        if found is None:
+            self._hide(viewport)
+            return
         pair = self._plots[viewport][1]
         if pair is None:
             pair = tuple(pg.InfiniteLine(angle=angle, pen=pg.mkPen("#71849b", style=Qt.DotLine))
                          for angle in (90, 0))
             self._plots[viewport] = (plot, pair)
-        point = view.mapSceneToView(scene)
+        point = view.mapSceneToView(found[1])
         for guide, position in zip(pair, (point.x(), point.y())):
             if guide not in view.addedItems:
                 view.addItem(guide, ignoreBounds=True)
@@ -82,6 +128,8 @@ class PlotInteraction(QObject):
             guide.show()
 
     def eventFilter(self, viewport, event):
-        if event.type() in (QEvent.Leave, QEvent.Hide) and viewport in self._plots:
-            self._hide(self._plots[viewport][0])
+        if event.type() in (QEvent.Leave, QEvent.Hide):
+            self._hide(viewport)
+        elif event.type() == QEvent.Destroy:
+            self._plots.pop(viewport, None)
         return False
