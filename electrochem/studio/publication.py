@@ -92,12 +92,12 @@ def _axis_signature(data, side):
     return quantity, unit, style
 
 
-def build_page(page, journal):
+def build_page(page, journal, *, interactive=False):
     from matplotlib import pyplot as plt
     from .. import plotting
 
     if page.grid is None and len(page.panels) == 1:
-        fig = build_figure(page.panels[0], journal)
+        fig = build_figure(page.panels[0], journal, interactive=interactive)
         fig.axes[0]._cyclara_panel = 0
         return fig
     plotting.apply_style(journal)
@@ -113,7 +113,7 @@ def build_page(page, journal):
 
     shared = {}
     for i, (axis, data) in enumerate(zip(panels, page.panels)):
-        build_figure(data, journal, ax=axis, panel=True)
+        build_figure(data, journal, ax=axis, panel=True, interactive=interactive)
         axis._cyclara_panel = i
         if not data.series:
             axis.text(.5, .5, "No compatible current results", ha="center", va="center", transform=axis.transAxes)
@@ -168,6 +168,7 @@ def build_page(page, journal):
 def click_targets(fig):
     """Normalized panel boxes and finite artist paths for the raster preview."""
     from matplotlib.path import Path
+    from matplotlib.transforms import Bbox
     width, height = fig.canvas.get_width_height()
     scale = np.array([width, height])
     if not getattr(fig, "axes", None):
@@ -197,15 +198,23 @@ def click_targets(fig):
         artists.extend((artist, "annotation", int(artist.get_gid().split(":")[1])) for artist in axis.texts
                        if (artist.get_gid() or "").startswith("annotation:"))
         legends = ([axis.get_legend()] if axis.get_legend() is not None else []) + (fig.legends if position == 0 else [])
-        for legend in legends:
+        visible_legends = [legend for legend in legends if legend.get_visible()]
+        for legend in visible_legends:
             artists.append((legend.get_title(), "legend_title", None))
-            artists.extend((text, "legend_entry", getattr(text, "_cyclara_legend_key", text.get_text()))
-                           for text in legend.get_texts())
         texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
                   _text_values(artist)) for artist, kind, key in artists
                  if artist.get_visible() and artist.get_text()]
         texts[:0] = [("legend_box", None, tuple(legend.get_window_extent(renderer).extents / np.tile(scale, 2)), {})
-                     for legend in legends if legend.get_visible()]
+                     for legend in visible_legends]
+        for legend in visible_legends:
+            for handle, label in zip(legend.legend_handles, legend.get_texts()):
+                extent = label.get_window_extent(renderer)
+                if handle is not None:
+                    sample = handle.get_window_extent(renderer)
+                    if np.isfinite(sample.extents).all() and sample.width > 0:
+                        extent = Bbox.union((extent, sample))
+                key = getattr(label, "_cyclara_legend_key", label.get_text())
+                texts.append(("legend_entry", key, tuple(extent.extents / np.tile(scale, 2)), _text_values(label)))
         axes = effective_axes(axis, legends)
         targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets

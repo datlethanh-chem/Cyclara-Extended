@@ -88,6 +88,10 @@ def test_figure_exports_clipboard_and_comparison_save(win, app, workspace, tmp_p
     voltage = replace(hidden, dataset_id="profile-id", label="Measured cell", cycle=2, x=np.array([.1, .2]),
                       y=np.array([3.2, 3.4]), excluded=np.array([False, True]), plot="profiles")
     second = ComparisonData("profiles", "Capacity", "mAh", "Potential", "V", (voltage,))
+    from electrochem.studio.publication import PageOptions
+    studio.page_options = PageOptions(dpi=300, margin_mm=5.)
+    studio.size_override = (100., 80.)
+    studio.annotation = "Complete clipboard figure"
     studio.show_grid(Page((first, second), ("Statistics", "Profile"), GridOptions(rows=1, columns=2)))
     pump(app)
     assert studio.preview_page is not None
@@ -105,6 +109,30 @@ def test_figure_exports_clipboard_and_comparison_save(win, app, workspace, tmp_p
     rows = list(csv.reader(StringIO(QApplication.clipboard().text()), delimiter="\t"))
     assert "Measured cell" in rows[0][4] and "Potential (V)" in rows[0][5]
     assert rows[2][5] == ""
+    from xml.etree import ElementTree
+
+    clipboard = QApplication.clipboard()
+    graph_menu = entries["Copy graph"].menu()
+    svg_action, png_action = graph_menu.actions()
+    assert [svg_action.text(), png_action.text()] == ["Copy SVG", "Copy PNG"]
+    svg_action.trigger()
+    pump(app)
+    mime = clipboard.mimeData()
+    assert mime.hasFormat("image/svg+xml") and not mime.hasImage()
+    svg = ElementTree.fromstring(bytes(mime.data("image/svg+xml")))
+    ns = {"s": "http://www.w3.org/2000/svg"}
+    assert svg.findall(".//s:path", ns) and not svg.findall(".//s:image", ns)
+    assert {"Statistics", "Profile", "Complete clipboard figure"} <= set(svg.itertext())
+    assert abs(float(svg.attrib["width"].removesuffix("pt")) - 100 * 72 / 25.4) < .001
+    png_action.trigger()
+    pump(app)
+    mime = clipboard.mimeData()
+    assert mime.hasFormat("image/png") and mime.hasImage() and not mime.hasFormat("image/svg+xml")
+    image = clipboard.image()
+    assert abs(image.width() - 100 * 300 / 25.4) <= 1
+    assert abs(image.height() - 80 * 300 / 25.4) <= 1
+    assert abs(image.dotsPerMeterX() * .0254 - 300) < .1
+    clipboard.clear()
     assert not messages
 
 
@@ -155,6 +183,15 @@ def test_selected_origin_exports_and_legend_layout(win, app, workspace, tmp_path
     changed = view.data().appearance.legend_layout
     assert changed.width > moved.width and changed.height > moved.height
 
+    interior = view.plot.mapFromScene(legend.mapToScene(QPointF(legend.width() * .8, legend.height() * .5)))
+    QTest.mouseMove(viewport, interior)
+    QTest.mousePress(viewport, Qt.LeftButton, pos=interior)
+    QTest.qWait(35)
+    QTest.mouseMove(viewport, interior + QPoint(24, 14))
+    QTest.qWait(35)
+    QTest.mouseRelease(viewport, Qt.LeftButton, pos=interior + QPoint(24, 14))
+    assert view.data().appearance.legend_layout == changed
+
     label = legend.items[0][1]
     QTest.mouseMove(viewport, view.plot.mapFromScene(label.sceneBoundingRect().center()))
     QTest.mouseClick(viewport, Qt.LeftButton, pos=view.plot.mapFromScene(label.sceneBoundingRect().center()))
@@ -169,7 +206,7 @@ def test_selected_origin_exports_and_legend_layout(win, app, workspace, tmp_path
     box = next(values for _, _, _, texts, _ in editor.targets
                for kind, _, values, _ in texts if kind == "legend_box")
     sheet = win.studio.sheet
-    position = QPoint(round((box[0] + box[2]) * (sheet.width() - 2) / 2),
+    position = QPoint(round(box[0] * (sheet.width() - 2) + 3),
                       round((1 - (box[1] + box[3]) / 2) * (sheet.height() - 2)))
     QTest.mouseMove(sheet, position)
     assert editor.legend_outline.isVisible()
@@ -179,6 +216,20 @@ def test_selected_origin_exports_and_legend_layout(win, app, workspace, tmp_path
     pump(app)
     publication = win.studio.editable_page().panels[0].appearance.legend_layout
     assert publication.left > changed.left and publication.top > changed.top
+    # A hidden group stays clickable in the preview so it can be restored.
+    def click_figure_entry(key):
+        bounds = next(values for _, _, _, texts, _ in editor.targets
+                      for kind, name, values, _ in texts if kind == "legend_entry" and name == key)
+        pos = QPoint(round((bounds[0] + bounds[2]) * (sheet.width() - 2) / 2),
+                     round((1 - (bounds[1] + bounds[3]) / 2) * (sheet.height() - 2)))
+        QTest.mouseClick(sheet, Qt.LeftButton, pos=pos)
+        pump(app)
+
+    for visible in (True, False):
+        click_figure_entry(third)
+        panel, = win.studio.editable_page().panels
+        group = [trace for trace in panel.series if trace.cycle == 3]
+        assert len(group) == 2 and all(panel.appearance.curves[trace.key].visible == visible for trace in group)
     project.save_figure("Edited legend", "Synthetic comparison")
 
     project.save_comparison("Legend order")

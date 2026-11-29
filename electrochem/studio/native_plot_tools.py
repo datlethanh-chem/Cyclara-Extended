@@ -192,6 +192,7 @@ class NativePlotTools:
                 plot.getPlotItem().showAxis("top", False)
 
     def _legend_click(self, event, plot, traces):
+        event._cyclara_legend = True
         event.accept()
         if event.button() == Qt.RightButton:
             self.menu(plot, traces, event.screenPos())
@@ -217,6 +218,8 @@ class NativePlotTools:
         return traces[match[0]] if match is not None else None
 
     def _click(self, plot, event):
+        if getattr(event, "_cyclara_legend", False):
+            return
         if not self.owner.rec or getattr(self.owner, "compact", False):
             return
         if event.button() == Qt.RightButton or event.double():

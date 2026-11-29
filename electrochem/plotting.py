@@ -383,22 +383,31 @@ def finalize(fig, letters: dict | None = None):
     return fig
 
 
-def save(fig, stem, formats=("pdf", "svg", "png"), *, dpi=None) -> list[Path]:
-    """Save at the figure's exact size (no tight bounding box)."""
+def save_figure(fig, destination, format, *, dpi=None):
+    """Write one figure at its exact size, to a file or a binary buffer."""
     from . import CREDIT, __author__
+
+    metadata = {"Creator": CREDIT}
+    if format == "pdf":
+        metadata["Author"] = __author__
+    options = {"dpi": dpi} if format == "png" and dpi is not None else {}
+    fig.savefig(destination, format=format, metadata=metadata, **options)
+
+
+def save(fig, stem, formats=("pdf", "svg", "png"), *, dpi=None) -> list[Path]:
+    """Save the requested files and release the figure."""
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
-    if fig.get_layout_engine() is not None:
-        finalize(fig)
     out = []
-    for f in formats:
-        p = stem.with_suffix("." + f)
-        meta = {"Creator": CREDIT}
-        if f == "pdf":
-            meta["Author"] = __author__
-        fig.savefig(p, format=f, metadata=meta, **({"dpi": dpi} if f == "png" and dpi is not None else {}))
-        out.append(p)
-    plt.close(fig)
+    try:
+        if fig.get_layout_engine() is not None:
+            finalize(fig)
+        for format in formats:
+            path = stem.with_suffix("." + format)
+            save_figure(fig, path, format, dpi=dpi)
+            out.append(path)
+    finally:
+        plt.close(fig)
     return out
 
 

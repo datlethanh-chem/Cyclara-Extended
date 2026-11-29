@@ -3,6 +3,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
 
+from .legend_item import drag_zone, legend_cursor
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
                             edit_fields)
 from .plot_clipboard import figure_columns
@@ -18,6 +19,7 @@ class FigureEditor(QObject):
         self.drag = None
         self.presets = None
         self.legend_drag = None
+        self.legend_press = None
         self.legend_outline = QRubberBand(QRubberBand.Rectangle, studio.sheet)
         self.legend_outline.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.legend_handle = QLabel(studio.sheet)
@@ -43,9 +45,14 @@ class FigureEditor(QObject):
         copy_data = menu.addAction("Copy visible curves as XY columns", lambda: self.copy_data(panel))
         copy_all = menu.addAction("Copy all panels as XY columns", lambda: self.copy_data())
 
+        copy_graph = menu.addMenu("Copy graph")
+        copy_graph.addAction("Copy SVG", lambda: self.studio.copy_graph("svg"))
+        copy_graph.addAction("Copy PNG", lambda: self.studio.copy_graph("png"))
+
         def sync_copy():
             page = self.studio.preview_page
             available = bool(page and any(data.series for data in page.panels))
+            copy_graph.setEnabled(self.studio.displayed_figure is not None)
             copy_data.setEnabled(available)
             copy_all.setVisible(bool(available and panel is not None and len(page.panels) > 1))
 
@@ -109,34 +116,54 @@ class FigureEditor(QObject):
         kind = event.type()
         if kind == QEvent.Leave and self.legend_drag is None:
             self.outline()
+            watched.unsetCursor()
         if kind in {QEvent.MouseMove, QEvent.ContextMenu, QEvent.MouseButtonPress,
                     QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick}:
             pos = event.pos() if kind == QEvent.ContextMenu else event.position().toPoint()
             box = self.legend_at(pos)
+            zone = drag_zone(box[1], pos) if box else None
             if kind == QEvent.MouseMove:
                 preview = self.dragged_legend(pos) if self.legend_drag else box[1] if box else None
                 self.outline(preview)
                 if self.legend_drag:
+                    zone = "resize" if self.legend_drag[-1] else "move"
+                watched.setCursor(legend_cursor(zone))
+                if self.legend_drag or self.legend_press:
                     return True
-            if box and (kind == QEvent.ContextMenu or kind == QEvent.MouseButtonDblClick):
-                self.legend_drag = None
-                self.outline()
+            if box and kind == QEvent.ContextMenu:
+                self.legend_press = None
                 self.general(box[0], tab="Legend")
                 return True
+            if box and kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
+                self.legend_press = self.legend_drag = None
+                if zone:
+                    self.general(box[0], tab="Legend")
+                return True
             if box and kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self.drag = None
                 panel, bounds, plot = box
-                corner = bounds.bottomRight()
-                resize = abs(corner.x() - pos.x()) <= 10 and abs(corner.y() - pos.y()) <= 10
-                self.legend_drag = panel, bounds, plot, pos, resize
+                hit = self.text_at(pos)
+                if hit and hit[1] == "legend_entry" and zone != "resize":
+                    self.legend_press = hit[0], hit[2], pos
+                elif zone:
+                    self.legend_drag = panel, bounds, plot, pos, zone == "resize"
                 return True
-            if kind == QEvent.MouseButtonRelease and self.legend_drag:
-                panel, _, plot, start, resize = self.legend_drag
-                rect = self.dragged_legend(pos)
-                self.legend_drag = None
-                self.outline()
-                if (pos - start).manhattanLength() > 4:
-                    self.move_legend(panel, plot, rect, resize)
-                return True
+            if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                if self.legend_press:
+                    panel, label, start = self.legend_press
+                    self.legend_press = None
+                    hit = self.text_at(pos)
+                    if hit and hit[:3] == (panel, "legend_entry", label) and (pos - start).manhattanLength() <= 4:
+                        self.toggle_legend(panel, label)
+                    return True
+                if self.legend_drag:
+                    panel, _, plot, start, resize = self.legend_drag
+                    rect = self.dragged_legend(pos)
+                    self.legend_drag = None
+                    self.outline()
+                    if (pos - start).manhattanLength() > 4:
+                        self.move_legend(panel, plot, rect, resize)
+                    return True
         if event.type() == QEvent.ContextMenu:
             hit = self.text_at(event.pos())
             panel, curve, side = self.at(event.pos())
@@ -218,6 +245,42 @@ class FigureEditor(QObject):
             fields = {"left": round(100 * (rect.left() - plot.left()) / plot.width(), 2),
                       "top": round(100 * (rect.top() - plot.top()) / plot.height(), 2)}
         self.change(index, legend_layout=data.appearance.legend_layout.model_copy(update=fields))
+
+    def toggle_legend(self, panel, label):
+        page = self.studio.editable_page()
+        if page is None or not 0 <= panel < len(page.panels):
+            return
+        name = self.studio.current
+        twins = {"capacity_efficiency": ((0, 1),), "average_voltage": ((0, 1),),
+                 "summary": ((1, 4), (3, 5))}.get(name, ())
+        indices = next((pair for pair in twins if panel in pair and max(pair) < len(page.panels)), (panel,))
+        if page.dual_ce:
+            indices = (0, 1)
+        if page.grid and page.grid.shared_legend:
+            indices = range(len(page.panels))
+        changes = []
+        for index in indices:
+            data = page.panels[index]
+            keys = [trace.key for key, group in legend_groups(data) if key == label for trace in group]
+            if not keys:
+                # Native paper figures use short cycle labels and separate branch handles.
+                keys = [trace.key for trace in data.series if
+                        (trace.cycle is not None and label == f"Cycle {trace.cycle}")
+                        or (label in {"Charge", "Discharge"} and trace.branch == label.lower())
+                        or (label == "Coulombic efficiency" and data.plot == "efficiency")
+                        or (label.startswith("Hysteresis,") and data.plot == "hysteresis")]
+            if keys:
+                changes.append((index, data.appearance, keys))
+        if not changes:
+            return
+        show = not any(appearance.curves.get(key, CurveOptions()).visible
+                       for _, appearance, keys in changes for key in keys)
+        for index, appearance, keys in changes:
+            curves = dict(appearance.curves)
+            for key in keys:
+                curves[key] = curves.get(key, CurveOptions()).model_copy(update={"visible": show})
+            self.studio.publication_styles[page.style_key(name, index)] = appearance.model_copy(update={"curves": curves})
+        self.studio.publication_changed()
 
     def text_at(self, pos):
         (x, y), _ = self.position(pos)

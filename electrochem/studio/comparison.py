@@ -750,7 +750,7 @@ def draw_annotations(ax, notes):
     ax.set_ylim(ylim)
 
 
-def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
+def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interactive=False):
     """Use Cyclara's publication style and the same numeric arrays as PyQtGraph and CSV."""
     from matplotlib import pyplot as plt
     from matplotlib.ticker import MaxNLocator
@@ -907,7 +907,29 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
         default_legend = {"loc": "best" if panel or data.secondary else "lower left", "ncols": min(3, len(data.series))}
         if not panel and not data.secondary:
             default_legend["bbox_to_anchor"] = (0, 1.01)
-    mpl_legend(ax, list(zip(*ax.get_legend_handles_labels())), appearance, default_legend)
+    entries = list(zip(*ax.get_legend_handles_labels()))
+    if interactive:
+        from matplotlib.lines import Line2D
+
+        labels = {label for _, label in entries}
+        groups = legend_groups(data)
+        for label, group in groups:
+            if label in labels:
+                continue
+            trace = next((t for t in group if not appearance.curves.get(t.key, CurveOptions()).visible
+                          and (not data.statistics_available or
+                               (appearance.statistics.mean if t.sd is not None else appearance.statistics.individuals)
+                               or (t.sd is not None and appearance.statistics.sd != "none"))), None)
+            if trace is not None:
+                options, color, line, (_, marker), filled, _ = curve_presentation(data, trace)
+                sample = Line2D([], [], color=color, linestyle=mpl_line(line), marker=marker,
+                                markerfacecolor=color if filled else "none", markersize=options.size,
+                                linewidth=options.width, alpha=.35)
+                entries.append((sample, label))
+                labels.add(label)
+        order = {label: i for i, (label, _) in enumerate(groups)}
+        entries.sort(key=lambda entry: order.get(entry[1], len(order)))
+    mpl_legend(ax, entries, appearance, default_legend)
     if appearance.font or appearance.font_size:
         from matplotlib.text import Text
         for label in ax.findobj(Text):

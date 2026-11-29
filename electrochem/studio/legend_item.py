@@ -6,6 +6,25 @@ from PySide6.QtGui import QColor
 from . import theme
 
 
+# Qt coordinates are device-independent pixels on both plot surfaces.
+LEGEND_GRIP = 7
+
+
+def drag_zone(rect, pos):
+    if not rect.contains(pos):
+        return None
+    right, bottom = rect.right() - pos.x(), rect.bottom() - pos.y()
+    if right <= LEGEND_GRIP and bottom <= LEGEND_GRIP:
+        return "resize"
+    if min(right, bottom, pos.x() - rect.left(), pos.y() - rect.top()) <= LEGEND_GRIP:
+        return "move"
+    return None
+
+
+def legend_cursor(zone):
+    return {"move": Qt.SizeAllCursor, "resize": Qt.SizeFDiagCursor}.get(zone, Qt.ArrowCursor)
+
+
 class PlotLegend(pg.LegendItem):
     def __init__(self, plot):
         super().__init__()
@@ -116,32 +135,56 @@ class PlotLegend(pg.LegendItem):
         painter.setBrush(QColor("#6484ac"))
         painter.drawRect(QRectF(box.right() - 8, box.bottom() - 8, 6, 6))
 
+    def entry_at(self, position):
+        for sample, caption in self.items:
+            if getattr(caption, "_cyclara_key", None) is None:
+                continue
+            if any(widget.isVisible() and widget.contains(widget.mapFromScene(position))
+                   for widget in (sample, caption)):
+                return caption
+        return None
+
     def hoverEvent(self, event):
-        super().hoverEvent(event)
         self.active = not event.isExit()
-        if self.active and not any(widget.isVisible() and widget.sceneBoundingRect().contains(event.scenePos())
-                                   for pair in self.items for widget in pair):
+        zone = drag_zone(self.boundingRect(), event.pos()) if self.active else None
+        if self.active:
             event.acceptClicks(Qt.RightButton)
             event.acceptClicks(Qt.LeftButton)
+            if zone:
+                event.acceptDrags(Qt.LeftButton)
+        if self.active:
+            self.setCursor(legend_cursor(zone))
+        else:
+            self.unsetCursor()
         self.update()
 
     def mouseClickEvent(self, event):
-        if event.button() == Qt.RightButton or event.double():
+        if not self.boundingRect().contains(event.pos()):
+            return
+        event._cyclara_legend = True
+        entry = self.entry_at(event.scenePos())
+        if entry is not None:
+            entry.mouseClickEvent(event)
+        elif event.button() == Qt.RightButton or (event.double() and drag_zone(self.boundingRect(), event.pos())):
             event.accept()
             self.edit()
+        else:
+            event.accept()
 
     def mouseDragEvent(self, event):
         if event.button() != Qt.LeftButton or self.layout_options is None:
             return
-        event.accept()
         parent = self.parentItem()
         rect = parent.boundingRect()
         if event.isStart():
-            local = self.mapFromScene(event.buttonDownScenePos())
-            resize = self.width() - local.x() <= 10 and self.height() - local.y() <= 10
-            self.drag_origin = self.pos(), self.layout.effectiveSizeHint(Qt.PreferredSize), (self.width(), self.height()), resize
+            zone = drag_zone(self.boundingRect(), self.mapFromScene(event.buttonDownScenePos()))
+            if not zone:
+                return
+            self.drag_origin = (self.pos(), self.layout.effectiveSizeHint(Qt.PreferredSize),
+                                (self.width(), self.height()), zone == "resize")
         if self.drag_origin is None or min(rect.width(), rect.height()) <= 0:
             return
+        event.accept()
         start, minimum, size, resize = self.drag_origin
         delta = parent.mapFromScene(event.scenePos()) - parent.mapFromScene(event.buttonDownScenePos())
         if resize:

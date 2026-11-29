@@ -11,8 +11,8 @@ import io
 from dataclasses import replace
 import threading
 
-from PySide6.QtCore import QSize, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPixmap
+from PySide6.QtCore import QMimeData, QSize, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget, QToolButton)
@@ -78,24 +78,43 @@ SHAPES = {"summary": ("double", 0.80), "overview_time": ("double", 0.42), "dqde_
           "dqde_surface": ("double", 0.28)}
 
 
+def _publication_figure(run, opts, name, *, interactive=False):
+    if opts.publication_source is not None:
+        from .native_publication import apply_overrides
+        fig = apply_overrides(workflow.figure_builders(run, opts)[name](), opts.publication_source,
+                              opts.publication_page or opts.publication_source)
+    elif opts.publication_page is not None:
+        fig = build_page(opts.publication_page, opts.journal, interactive=interactive)
+    elif name == "comparison":
+        from .comparison import build_figure
+        fig = build_figure(run, opts.journal, interactive=interactive)
+    else:
+        builders = workflow.figure_builders(run, opts)
+        if name not in builders:
+            raise ValueError(f"{NAMES.get(name, name)} is not available for this record")
+        fig = builders[name]()
+    return workflow.configure_figure(fig, opts.annotation, opts.figure_size_mm, page_options=opts.page_options)
+
+
+def _graph_bytes(run, opts, name, format):
+    from matplotlib import pyplot as plt
+
+    with RENDER_LOCK:
+        fig = _publication_figure(run, opts, name)
+        try:
+            if fig.get_layout_engine() is not None:
+                plotting.finalize(fig)
+            buffer = io.BytesIO()
+            plotting.save_figure(fig, buffer, format, dpi=(opts.page_options or PageOptions()).dpi)
+            return buffer.getvalue()
+        finally:
+            plt.close(fig)
+
+
 def render(run, opts, name, dpi):
     """Draw the preview and record curve and axis hit locations in the worker."""
     with RENDER_LOCK:
-        if opts.publication_source is not None:
-            from .native_publication import apply_overrides
-            fig = apply_overrides(workflow.figure_builders(run, opts)[name](), opts.publication_source,
-                                  opts.publication_page or opts.publication_source)
-        elif opts.publication_page is not None:
-            fig = build_page(opts.publication_page, opts.journal)
-        elif name == "comparison":
-            from .comparison import build_figure
-            fig = build_figure(run, opts.journal)
-        else:
-            builders = workflow.figure_builders(run, opts)
-            if name not in builders:
-                raise ValueError(f"{NAMES.get(name, name)} is not available for this record")
-            fig = builders[name]()
-        workflow.configure_figure(fig, opts.annotation, opts.figure_size_mm, page_options=opts.page_options)
+        fig = _publication_figure(run, opts, name, interactive=True)
         fig.set_dpi(dpi)
         checks = plotting.check_figure(fig, opts.journal)
         w, h = fig.get_size_inches() * 25.4
@@ -139,6 +158,8 @@ class FigureStudio(QWidget):
         self._option_labels = {}
         self.preview_page = None
         self.preview_name = None
+        self.displayed_figure = None
+        self._clipboard_token = 0
         self.current = "summary"
         self.picked = None                        # the figure you chose; kept while it stays available
         self.ticks = {}                           # per record: figure -> exported or not, as you left it (r05)
@@ -566,6 +587,7 @@ class FigureStudio(QWidget):
         self.measured_size = None
         self.preview_page = None
         self.preview_name = None
+        self.displayed_figure = None
         self.editor.targets = []
         self.sheet.setPixmap(QPixmap())
         self.sheet.setText(why or "")
@@ -766,13 +788,44 @@ class FigureStudio(QWidget):
         self._scale = (ppm, calibrated, zoom)
         name = NAMES.get(self.current, "Multi-panel figure" if self.grid_page is not None else "Comparison overlay")
         self.status.emit(f"Drawing {name.lower()}…")
-        worker.start(worker.Job(token, render, run, opts, self.current, dpi),
+        self._render_request = run, opts, self.current
+        worker.start(worker.Job(token, render, *self._render_request, dpi),
                      done=self._rendered, failed=self._failed)
+
+    def copy_graph(self, format):
+        if self.displayed_figure is None:
+            return
+        self._clipboard_token += 1
+        self.status.emit(f"Preparing {format.upper()}…")
+        worker.start(worker.Job((self._clipboard_token, format), _graph_bytes, *self.displayed_figure, format),
+                     done=self._graph_copied, failed=self._graph_copy_failed)
+
+    def _graph_copied(self, token, payload):
+        number, format = token
+        if number != self._clipboard_token:
+            return
+        mime = QMimeData()
+        if format == "png":
+            image = QImage.fromData(payload, "PNG")
+            if image.isNull():
+                self.status.emit("Could not copy the PNG image.")
+                return
+            mime.setImageData(image)
+            mime.setData("image/png", payload)
+        else:
+            mime.setData("image/svg+xml", payload)
+        QGuiApplication.clipboard().setMimeData(mime)
+        self.status.emit(f"Copied graph as {format.upper()}")
+
+    def _graph_copy_failed(self, token, message, _traceback):
+        if token[0] == self._clipboard_token:
+            self.status.emit(f"Could not copy graph: {message}")
 
     def _rendered(self, token, out):
         if token != self._token:
             return
         png, checks, (w, h), self.editor.targets, self.preview_page = out
+        self.displayed_figure = self._render_request
         self.preview_name = self.current
         self.measured_size = (self.current, self.journal.currentData(), (float(w), float(h)))
         pm = QPixmap()

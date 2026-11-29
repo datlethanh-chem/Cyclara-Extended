@@ -1032,6 +1032,7 @@ class ComparisonView(QWidget):
             entry.mouseClickEvent = lambda ev, group=tuple(traces): self._legend_click(ev, group)
 
     def _legend_click(self, event, traces):
+        event._cyclara_legend = True
         event.accept()
         keys = tuple(t.key for t in traces)
         if event.button() == Qt.RightButton:
@@ -1211,6 +1212,8 @@ class ComparisonView(QWidget):
         return result
 
     def _plot_click(self, event):
+        if getattr(event, "_cyclara_legend", False):
+            return
         if event.double() or event.button() == Qt.RightButton:
             axis = clicked_axis(self.plot, event.scenePos())
             if axis is not None:
