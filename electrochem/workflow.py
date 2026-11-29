@@ -732,10 +732,7 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
             fig = configure_figure(figure, o.annotation, size, page_options=o.page_options)
             checks[name] = [asdict(c) for c in plotting.check_figure(fig, o.journal)]
             if o.origin and o.origin_options is not None and o.publication_name == name and o.publication_page is not None:
-                from .studio.publication import click_targets
-
-                origin_export.write_plot_package(out, o.publication_page.panels, o.origin_options,
-                                                 axes=[target[4] for target in click_targets(fig)],
+                origin_export.write_plot_package(out, o.publication_page.panels, o.origin_options, figure=fig,
                                                  title=name, dual_ce=o.publication_page.dual_ce)
             figures[FILE_STEMS[name]] = plotting.save(fig, out / FILE_STEMS[name], o.formats, dpi=o.page_options.dpi if o.page_options else None)
 

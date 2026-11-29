@@ -151,7 +151,7 @@ def test_group_editor_assignments_persistence_and_dash_exports(win, app, workspa
         assert style["filled"] is False and style["width"] == 2.75
         labtalk = (folder / "build_origin_project.ogs").read_text(encoding="utf-8-sig")
         assert f"-d {origin_line(key)};" in labtalk and "-kf 1;" in labtalk and "-kf 0;" in labtalk
-        assert "transparency=45;" in labtalk and "cyNote0.style=7;" in labtalk
+        assert "transparency=45;" in labtalk and "draw -n cyNote0 -a 2 -d 7" in labtalk
         compile((folder / "build_origin_project.py").read_text(), "build_origin_project.py", "exec")
     finally:
         plt.close(fig)

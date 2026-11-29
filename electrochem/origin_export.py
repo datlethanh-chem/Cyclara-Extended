@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
 
@@ -121,6 +122,8 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
                 "size": override.size if override and (override.size != 6 or "size" in override.explicit_sizes) else 3.,
                 "filled": override.filled if override and override.filled is not None else True,
                 "opacity": override.opacity if override else 1.,
+                "edge_color": override.edge_color if override and override.edge_color else to_hex(color),
+                "edge_width": override.edge_width if override else .8, "every": override.every if override else 1,
                 "visible": override.visible if override else True}
 
     cols, ln, un, cm = [], [], [], []
@@ -186,17 +189,27 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
 
 
 def _origin_text(text):
-    import re
-    return re.sub(r"<(sub|sup)>([^<>]*)</\1>", lambda match:
-                  (r"\-" if match[1] == "sub" else r"\+") + "(" + match[2] + ")", text)
+    """Translate Cyclara scripts and simple Matplotlib math text to Origin escapes."""
+    def math_text(match):
+        value = match[1]
+        value = re.sub(r"\\(?:mathit|mathbf|mathrm|mathdefault)\{([^{}]*)\}", r"\1", value)
+        value = re.sub(r"([_^])\{([^{}]*)\}", lambda m: rf"\{'+' if m[1] == '^' else '-'}({m[2]})", value)
+        symbols = {"mu": "µ", "Delta": "Δ", "alpha": "α", "beta": "β", "times": "×", "cdot": "·",
+                   "pm": "±", "circ": "°", "leq": "≤", "geq": "≥"}
+        value = re.sub(r"\\([A-Za-z]+)", lambda m: symbols.get(m[1], m[1]), value)
+        return value.replace(r"\,", " ").replace(r"\;", " ").replace(r"\%", "%").replace("{}", "")
+
+    text = re.sub(r"\$([^$]+)\$", math_text, text)
+    return re.sub(r"<(sub|sup)>([^<>]*)</\1>", lambda m: rf"\{'-' if m[1] == 'sub' else '+'}({m[2]})", text)
 
 
-def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots", dual_ce=False):
+def write_plot_package(out, panels, options, *, axes=None, figure=None, title="Cyclara plots", dual_ce=False):
     """Add editable scientific XY graphs to the same Origin package used by single-cell export."""
     from shutil import copyfile
     from . import CREDIT
     from .composition import secondary_mapping
     from .studio.plot_edit import curve_presentation, legend_groups, sd_bounds, visible_curve, visible_uncertainty
+    from .studio.rate_plot import band_sections
     from .studio.waterfall import tick_labels
 
     if not panels:
@@ -207,6 +220,15 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
     spec = json.loads(filename.read_text(encoding="utf-8")) if filename.exists() else {"software": CREDIT, "cell": title}
     spec["version"] = 2
     charts = spec.setdefault("graphs", [])
+    first_chart = len(charts)
+    size_mm = None
+    if figure is not None:
+        from .studio.publication import origin_appearance
+
+        axes, size_mm = origin_appearance(figure)
+    elif axes is not None:
+        axes = dict(enumerate(axes))
+    axes = axes or {}
     if options.graphs and options.template:
         template_file = Path(options.template)
         if template_file.suffix.lower() not in {".otpu", ".otp"}:
@@ -215,6 +237,10 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
         copyfile(template_file, odir / template)
     else:
         template = ""
+
+    def exported_notes(panel):
+        return [note.model_dump() | {"text": _origin_text(note.text), "origin_line": origin_line(note.line)}
+                for note in panel.appearance.annotations if note.visible]
 
     def add(a, b=None):
         data = panels[a]
@@ -226,7 +252,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                  "legend_style": data.appearance.legend_style.model_dump(), "title": _origin_text(data.appearance.title),
                  "title_style": data.appearance.title_style.model_dump(),
                  "notes": list(dict.fromkeys(note for entry in entries for note in entry.warnings)),
-                 "annotations": [note.model_dump() for note in data.appearance.annotations if note.visible],
+                 "annotations": exported_notes(data),
                  "stages": [stage.model_dump() | {"display": label} for stage, label in data.stages],
                  "waterfall": data.waterfall.model_dump() if data.waterfall else None,
                  "rate": data.rate.model_dump() if data.rate else None,
@@ -234,29 +260,40 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                  "waterfall_ticks": tick_labels(data), "make_graph": options.graphs and not data.stack_regions,
                  "template": template, "background": data.appearance.background, "grid": data.appearance.grid}
 
-        if axes and axes[a].get("legend_style"):
-            graph["legend_style"] = axes[a]["legend_style"]
-        for note in graph["annotations"]:
-            note["text"] = _origin_text(note["text"])
-            note["origin_line"] = origin_line(note["line"])
+        effective = axes.get(a, {})
+        if effective:
+            for key in ("background", "legend_style", "legend_anchor", "legend_columns", "bounds"):
+                if key in effective:
+                    graph[key] = effective[key]
+            if "legend_title" in effective:
+                graph["legend_title"] = _origin_text(effective["legend_title"])
+            for key in ("title", "panel_label"):
+                if key in effective:
+                    text = effective[key]
+                    graph[key], graph[f"{key}_style"] = _origin_text(text["text"]), text
+            if effective.get("legend_hidden"):
+                graph["legend"] = "hidden"
+        graph["frame"] = data.appearance.frame
 
         def axis_config(panel, side, index):
-            options = getattr(panel.appearance, side)
-            effective = axes[index].get(side, {}) if axes and index < len(axes) else {}
-            return options.model_dump() | effective | {
-                "label": _origin_text(effective.get("label") or options.label or (panel.xlabel if side == "x" else panel.ylabel)),
-                "reverse": options.reversed or (panel.profile_axes.reverse if side == "x" else False)}
+            axis = getattr(panel.appearance, side)
+            values = axes.get(index, {}).get(side, {})
+            fallback = panel.xlabel if side == "x" else panel.ylabel
+            return axis.model_dump() | values | {
+                "label": _origin_text(values.get("label", axis.label or fallback)),
+                "reverse": axis.reversed or (panel.profile_axes.reverse if side == "x" else False)}
         graph["x"] = axis_config(data, "x", a)
         graph["y"] = axis_config(data, "y", a)
         if b is not None:
             graph["right"] = axis_config(panels[b], "y", b)
+            graph["right_annotations"] = exported_notes(panels[b])
         if data.secondary is not None:
             top_name, forward, _ = secondary_mapping(data.secondary, data.profile_axes.mode)
             top = axis_config(data, "top", a)
             top["label"] = _origin_text(data.profile_axes.top_label or top_name)
             limits = graph["x"].get("limits")
             top.update(slope=float(forward(1) - forward(0)), intercept=float(forward(0)),
-                       limits=list(map(float, forward(limits))) if limits else None)
+                       limits=top.get("limits") or (list(map(float, forward(limits))) if limits else None))
             graph["top"] = top
 
         def column(values, name, unit, comment, axis="n"):
@@ -275,21 +312,42 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                     continue
                 style, color, line, (_, marker), filled, _ = curve_presentation(panel, trace)
                 index = b if layer else a
-                artists = axes[index].get("curves", {}) if axes and index < len(axes) else {}
-                stroke = style.model_dump() | {"color": color, "line": line, "marker": marker, "filled": filled}
-                stroke.update(artists.get(trace.key, artists.get(trace.key.split("/", 1)[-1], {})))
-                stroke["visible"] = visible_curve(panel, trace)
+                layer_appearance = axes.get(index, {})
+                artists = layer_appearance.get("curves", {})
+                stroke = style.model_dump() | {"color": color, "line": line, "marker": marker, "filled": filled,
+                                               "fill_color": color if filled else ""}
+                artist = artists.get(trace.key, artists.get(trace.key.split("/", 1)[-1], {}))
+                if style.draw == "column":
+                    # The Matplotlib line with the curve ID is a non-drawing data holder.
+                    artist = {}
+                stroke.update(artist)
+                stroke["visible"] = visible_curve(panel, trace) and artist.get("visible", True)
+                stats = panel.appearance.statistics
                 stroke["origin_line"] = origin_line(stroke["line"])
                 label = groups.get(trace.key, trace.legend)
+                legend_order = style.legend_order
+                legend_group = f"{layer}:{label}"
+                labels = layer_appearance.get("curve_labels", {})
+                artist_label = labels.get(trace.key, labels.get(trace.key.split("/", 1)[-1]))
+                entries = layer_appearance.get("legend_entries", {})
+                if artist_label in entries:
+                    legend_order, label = entries[artist_label]
+                    legend_group = f"{layer}:{artist_label}"
+                elif entries and artist_label and artist_label.startswith("_") and style.draw != "column":
+                    legend_group = None
+                else:
+                    label = panel.appearance.legend_labels.get(label, label)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
                 record = {
                     "x": column(x, panel.x_quantity, panel.x_unit, comment, "x"),
                     "y": column(trace.plotted_y, panel.y_quantity, panel.y_unit, comment, "y"),
-                    "style": stroke, "layer": layer, "legend_group": f"{layer}:{label}",
-                    "label": _origin_text(panel.appearance.legend_labels.get(label, label)),
+                    "style": stroke, "layer": layer, "legend_group": legend_group, "legend_order": legend_order,
+                    "label": _origin_text(label),
                     "id": trace.key, "dataset_id": trace.dataset_id, "cycle": trace.cycle, "branch": trace.branch,
                     "processing": trace.interpolation, "bin_mV": trace.bin_mV, "offset": trace.offset,
+                    "uncertainty": (stats.model_dump() | {"color": stats.color or stroke["color"]}
+                                    if visible_uncertainty(panel, trace) else None),
                 }
                 for values, field, long_name, unit, designation in (
                     (trace.raw_differential, "raw", "Unshifted signed derivative",
@@ -314,6 +372,8 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                     lo, hi = sd_bounds(trace)
                     record["band_low"] = column(lo, "Mean − sample SD", panel.y_unit, comment)
                     record["band_high"] = column(hi, "Mean + sample SD", panel.y_unit, comment)
+                    record["band_segments"] = [(int(idx[0]) + 1, int(idx[-1]) + 1)
+                                               for idx in band_sections(trace, x, lo, hi)]
                 curves.append(record)
         if not curves:
             return
@@ -322,11 +382,33 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
         _write_origin_csv(odir / graph["worksheet"], columns, names, units, comments)
         charts.append(graph)
 
-    if dual_ce and len(panels) == 2:
-        add(0, 1)
-    else:
-        for i in range(len(panels)):
-            add(i)
+    used = set()
+    for i in range(len(panels)):
+        if i in used:
+            continue
+        bounds = axes.get(i, {}).get("bounds")
+        twin = next((j for j in range(i + 1, len(panels))
+                     if bounds and axes.get(j, {}).get("bounds") and
+                     np.allclose(bounds, axes[j]["bounds"], rtol=0, atol=1e-6)), None)
+        if dual_ce and len(panels) == 2:
+            twin = 1
+        if twin is not None:
+            used.add(twin)
+        add(i, twin)
+    if size_mm and len(charts) > first_chart:
+        from matplotlib.colors import to_hex
+        from .studio.publication import _text_values
+
+        title_artist = figure._suptitle
+        face = figure.get_facecolor()
+        page = {"name": title, "width_mm": float(size_mm[0]), "height_mm": float(size_mm[1]),
+                "background": to_hex(face) if face[3] else "",
+                "shared_legend": any(legend.get_visible() for legend in figure.legends),
+                "graphs": [graph["worksheet"] for graph in charts[first_chart:]]}
+        if title_artist is not None and title_artist.get_visible() and title_artist.get_text():
+            page["title"] = _text_values(title_artist)
+            page["title"]["text"] = _origin_text(page["title"]["text"])
+        spec.setdefault("pages", []).append(page)
     for kind, field in (("peak_tracking", "peak_results"), ("capacity_regions", "region_results"),
                         ("polarisation", "polarisation_results")):
         rows = list(dict.fromkeys(row for panel in panels for row in getattr(panel, field)))
@@ -452,15 +534,17 @@ later must be installed; Windows only). By hand instead:
 
 Standalone LabTalk (no Python):
   1. Start a fresh Origin project and open Window > Script Window.
-  2. Enter this command on one line, with the actual folder and trailing slash:
-     run.section("C:/Export/origin/build_origin_project.ogs", Main, "C:/Export/origin/");
+  2. Paste the command from RUN_IN_ORIGIN.txt. If you moved the export folder,
+     update both paths and keep the trailing slash on the CSV directory.
   3. Review the editable sheets and graphs, then use File > Save Project As.
 
-The standalone script uses Origin's built-in templates and error bars for SD
-on visible means. Mean ± SD band boundaries remain in the worksheet. Custom templates, exact
-legend placement, annotation styling, background shading and other publication
-layout details may need to be adjusted in Origin. The Python builder is also
-available. Extended dash patterns use the nearest supported Origin line style. Native execution of the standalone script has not been verified.
+The standalone script uses built-in graph layers and keeps XY curves, SD bands
+and multi-panel layouts editable. When a publication page is present, LabTalk
+builds that figure and retains the analysis worksheets. Origin substitutes
+fonts it cannot find.
+Approximate elements include custom dash lengths, annotation and legend spacing,
+and marker edges for some symbol shapes. Stacked regions are data-only. Use the
+optional Python builder for custom Origin templates.
 """
 
 _SCRIPT = r'''"""Build an editable Origin project from the exported tables.
@@ -829,7 +913,7 @@ def custom_graph(graph):
         plot_props(plot, style["color"], **props)
         plot.transparency = round(100 * (1 - style["opacity"]))
         if edge := rgb(style.get("edge_color")):
-            lt(gl, f"set %({counts[layer]}) -k {edge};")
+            lt(gl, f"range cyEdge=!{counts[layer]};", f"set cyEdge -cse {edge};")
         if style.get("visible") is False:
             lt(gl, f"set %({counts[layer]}) -s 0;")
         if curve["legend_group"] not in used and style.get("visible", True):

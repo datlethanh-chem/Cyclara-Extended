@@ -2538,7 +2538,6 @@ class MainWindow(QMainWindow):
         from .comparison import build_figure, write_tables
         from .figures import RENDER_LOCK
         from .origin_options import OriginOptions
-        from .publication import click_targets
         from .. import plotting
 
         write_tables(out, data, "comparison")
@@ -2546,7 +2545,7 @@ class MainWindow(QMainWindow):
             fig = workflow.configure_figure(build_figure(data, journal), annotation, size_mm, page_options=page_options)
             checks = plotting.check_figure(fig, journal)
             origin_export.write_plot_package(out, (data,), OriginOptions(),
-                                             axes=[target[4] for target in click_targets(fig)], title="Comparison")
+                                             figure=fig, title="Comparison")
             plotting.save(fig, out / "comparison", formats, dpi=page_options.dpi if page_options else None)
         notes = [*data.warnings, "", *(f"{check.status}: {check.name}. {check.detail}" for check in checks)]
         (out / "comparison_notes.txt").write_text("\n".join(notes) + "\n", encoding="utf-8")

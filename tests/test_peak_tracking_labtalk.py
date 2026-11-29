@@ -63,9 +63,10 @@ def test_labtalk_uses_saved_xy_sd_columns_and_preserves_missing_values(tmp_path)
     mean, ce = graph["curves"]
     script = (folder / "build_origin_project.ogs").read_text(encoding="utf-8-sig")
     assert script.startswith("[Main]\n") and "originpro" not in script
-    assert f'({mean["x"] + 1},{mean["y"] + 1},{mean["error"] + 1})' in script
-    assert f'wks.col{mean["error"] + 1}.type=3;' in script
-    assert "template:=DoubleY" in script
+    assert f'({mean["x"] + 1},{mean["y"] + 1})' in script
+    assert f'wks.col{mean["error"] + 1}.type=2;' in script
+    assert "layer -n Y;" in script
+    assert "-pfv 8;" not in script  # one finite SD point does not form a band
     assert 'option:=lname sheet:=1 chkname:=0' in script
     assert 'options.FileStruct.NumSep:=1' in script
     assert '.unit$="%";' in script

@@ -210,33 +210,85 @@ def click_targets(fig):
         texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
                   _text_values(artist)) for artist, kind, key in artists
                  if artist.get_visible() and artist.get_text()]
-        axes = {"curves": effective_curves(axis)}
-        for side, target in (("x", axis), ("y", axis), *(("top", child) for child in axis.child_axes if hasattr(child, "xaxis"))):
-            dimension = "x" if side == "top" else side
-            mpl_axis = getattr(target, f"{dimension}axis")
-            low, high = sorted(getattr(target, f"get_{dimension}lim")())
-            interval = np.diff(mpl_axis.get_majorticklocs())
-            titles = _text_values(mpl_axis.label)
-            ticks = mpl_axis.get_ticklabels()
-            axes[side] = {
-                "text_style": {key: value for key, value in titles.items() if key != "text"},
-                "tick_style": {key: value for key, value in _text_values(ticks[0]).items() if key != "text"} if ticks else {},
-                "label": getattr(mpl_axis.label, "_cyclara_text", mpl_axis.label.get_text()),
-                "low": float(low), "high": float(high),
-                "interval": float(interval[0]) if len(interval) and mpl_axis.get_scale() == "linear" and interval[0] > 0 else None,
-                "minor_interval": _minor_interval(mpl_axis), "scale": mpl_axis.get_scale(),
-                "limits": getattr(target, f"get_{dimension}lim")(),
-                "show_title": mpl_axis.label.get_visible(),
-                "show_labels": any(t.label1.get_visible() or t.label2.get_visible() for t in mpl_axis.majorTicks),
-                "show_major": any(t.tick1line.get_visible() or t.tick2line.get_visible() for t in mpl_axis.majorTicks),
-                "show_minor": any(t.tick1line.get_visible() or t.tick2line.get_visible() for t in mpl_axis.minorTicks),
-                "show_spine": target.spines[mpl_axis.get_label_position()].get_visible()}
-        if legends:
-            label = next(iter(legends[0].get_texts()), legends[0].get_title())
-            axes["legend_style"] = {key: value for key, value in _text_values(label).items() if key != "text"}
+        axes = effective_axes(axis, legends)
         targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets
 
+
+def effective_axes(axis, legends):
+    from matplotlib.colors import to_hex
+
+    face = axis.get_facecolor()
+    axes = {"curves": effective_curves(axis),
+            "background": to_hex(face) if axis.patch.get_visible() and face[3] else "",
+            "title": _text_values(axis.title), "panel_label": _text_values(axis._left_title)}
+    for side, target in (("x", axis), ("y", axis), *(("top", child) for child in axis.child_axes if hasattr(child, "xaxis"))):
+        dimension = "x" if side == "top" else side
+        mpl_axis = getattr(target, f"{dimension}axis")
+        primary = mpl_axis.get_label_position()
+        opposite = {"left": "right", "right": "left", "bottom": "top", "top": "bottom"}[primary]
+        spine = target.spines[primary]
+        limits = getattr(target, f"get_{dimension}lim")()
+        interval = np.diff(mpl_axis.get_majorticklocs())
+        titles = _text_values(mpl_axis.label)
+        ticks = mpl_axis.get_ticklabels()
+        major = mpl_axis.majorTicks[0]
+        minor = mpl_axis.minorTicks[0]
+        ticks_side = "tick1line" if primary in {"left", "bottom"} else "tick2line"
+        major_line, minor_line = getattr(major, ticks_side), getattr(minor, ticks_side)
+        axes[side] = {
+            "text_style": {key: value for key, value in titles.items() if key != "text"},
+            "tick_style": {key: value for key, value in _text_values(ticks[0]).items() if key != "text"} if ticks else {},
+            "label": titles["text"], "limits": limits, "low": min(limits), "high": max(limits),
+            "interval": float(interval[0]) if len(interval) and mpl_axis.get_scale() == "linear" and interval[0] > 0 else None,
+            "minor_interval": _minor_interval(mpl_axis), "scale": mpl_axis.get_scale(),
+            "axis_width": spine.get_linewidth(), "major_width": major_line.get_markeredgewidth(),
+            "minor_width": minor_line.get_markeredgewidth(),
+            "line_color": to_hex(spine.get_edgecolor()),
+            "length": major_line.get_markersize(), "minor_length": minor_line.get_markersize(),
+            "direction": major.get_tickdir(),
+            "show_title": mpl_axis.get_visible() and mpl_axis.label.get_visible(),
+            "show_labels": mpl_axis.get_visible() and bool(ticks),
+            "show_major": mpl_axis.get_visible() and any(t.tick1line.get_visible() or t.tick2line.get_visible()
+                                                         for t in mpl_axis.majorTicks),
+            "show_minor": mpl_axis.get_visible() and any(t.tick1line.get_visible() or t.tick2line.get_visible()
+                                                         for t in mpl_axis.minorTicks),
+            "show_spine": spine.get_visible(), "show_opposite": target.spines[opposite].get_visible(),
+        }
+    if legends:
+        legend = legends[0]
+        label = next(iter(legend.get_texts()), legend.get_title())
+        axes["legend_style"] = {key: value for key, value in _text_values(label).items() if key != "text"}
+        axes["legend_title"] = _text_values(legend.get_title())["text"]
+    return axes
+
+
+def origin_appearance(fig):
+    """Read final style and geometry. The worksheet values come from the Page."""
+    fig.canvas.draw()
+    axes = {}
+    visible_legends = [*fig.legends, *(ax.get_legend() for ax in fig.axes if ax.get_legend() is not None)]
+    entries = {}
+    for legend in visible_legends:
+        if legend.get_visible():
+            for text in legend.get_texts():
+                label = _text_values(text)["text"]
+                entries.setdefault(getattr(text, "_cyclara_legend_key", text.get_text()), (len(entries), label))
+    for index, axis in enumerate(fig.axes):
+        legend = axis.get_legend()
+        legends = ([legend] if legend is not None else []) or (fig.legends if index == 0 else [])
+        style = effective_axes(axis, legends)
+        style["bounds"] = tuple(axis.get_position().bounds)
+        style["legend_entries"] = entries
+        style["curve_labels"] = {line.get_gid(): line.get_label() for line in axis.lines if line.get_gid()}
+        if legends and legends[0].get_visible():
+            bbox = legends[0].get_window_extent(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
+            style["legend_anchor"] = (float(bbox.x0), float(bbox.y1))
+            style["legend_columns"] = getattr(legends[0], "_ncols", 1)
+        if legend is not None and not legend.get_visible():
+            style["legend_hidden"] = True
+        axes[getattr(axis, "_cyclara_panel", index)] = style
+    return axes, tuple(fig.get_size_inches() * 25.4)
 
 def effective_curves(axis):
     from matplotlib.colors import to_hex, to_rgba
@@ -255,6 +307,8 @@ def effective_curves(axis):
         marker_edge = line.get_markeredgecolor()
         styles[key] = {"color": color, "line": mpl_key(line), "width": line.get_linewidth(),
                        "marker": marker, "size": line.get_markersize(), "edge_color": to_hex(marker_edge),
+                       "fill_color": to_hex(face) if to_rgba(face)[3] else "",
+                       "every": line.get_markevery() if isinstance(line.get_markevery(), int) else 1,
                        "edge_width": line.get_markeredgewidth(), "filled": to_rgba(face)[3] > 0 and to_hex(face) != "#ffffff",
                        "symbol": next((name for name, value in SYMBOLS.items() if value[1] == marker), "none"),
                        "opacity": line.get_alpha() if line.get_alpha() is not None else 1.,
@@ -292,9 +346,7 @@ def export_page(page, out, journal, formats, annotation, size, page_options, ori
             workflow.configure_figure(fig, annotation, size, page_options=page_options)
             if origin_options is not None and page is not None:
                 from ..origin_export import write_plot_package
-                fig.canvas.draw()
-                axes = [target[4] for target in click_targets(fig)]
-                write_plot_package(out, page.panels, origin_options, axes=axes, title=title, dual_ce=page.dual_ce)
+                write_plot_package(out, page.panels, origin_options, figure=fig, title=title, dual_ce=page.dual_ce)
             if formats:
                 plotting.save(fig, out / "figure", formats, dpi=page_options.dpi)
         finally:
