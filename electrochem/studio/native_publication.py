@@ -1,6 +1,8 @@
 """Reuse the comparison formatter for customised single-dataset figures."""
 from dataclasses import replace
 
+import numpy as np
+
 from ..cycling import capacity_basis
 from ..composition import ProfileAxes
 from .comparison import ComparisonSettings, Member, collect
@@ -26,13 +28,11 @@ GROUPS = {
     "capacity_efficiency": ("capacity", "efficiency"),
     "average_voltage": ("average_voltage", "hysteresis"),
     "overview_time": ("voltage_time", "current_time"),
-    "summary": ("profiles", "capacity", "differential", "average_voltage"),
+    "summary": ("profiles", "capacity", "differential", "average_voltage", "efficiency", "hysteresis"),
 }
 
 
 def native_differential(data, units):
-    import numpy as np
-
     magnitude = max((float(np.nanmax(np.abs(trace.y))) for trace in data.series), default=1.) or 1.
     divisor = magnitude if units == "au" else 1.
     series = tuple(replace(trace, x=trace.y / divisor, y=trace.x) for trace in data.series)
@@ -59,17 +59,31 @@ def single_panels(run, options, name):
     borrowed = replace(rec, run=run, composition=options.composition)
     panels = []
     for kind in GROUPS[name]:
-        if kind == "efficiency" and not options.show_ce:
+        if kind == "efficiency" and name != "summary" and not options.show_ce:
             continue
         settings = single_settings(borrowed, run.selected, kind, options.profile_axes or ProfileAxes())
+        if kind in {"profiles", "differential"} and not run.selected:
+            settings.members[borrowed.dataset_id].cycles = ""
         data = collect([borrowed], settings)
+        if kind in {"capacity", "efficiency", "average_voltage", "hysteresis"}:
+            # Match the same complete-cycle rows used by the native publication builders.
+            cycles = [c.cycle for c in run.an.cycles if c.complete and
+                      (kind in {"capacity", "efficiency"} or
+                       c.average_charge_voltage_V is not None and c.average_discharge_voltage_V is not None)]
+            traces = []
+            for trace in data.series:
+                keep = np.isin(trace.x, cycles)
+                traces.append(replace(trace, x=trace.x[keep], y=trace.y[keep], point_numbers=trace.point_numbers[keep],
+                                      excluded=trace.excluded[keep]))
+            data = replace(data, series=tuple(trace for trace in traces if np.isfinite(trace.y).any()))
         if kind == "differential":
             initial = rec.plot_appearance.get("differential")
             data = native_differential(data, options.dqde_units)
             if initial is not None:
                 data = replace(data, appearance=initial)
         if kind in {"efficiency", "hysteresis"} and panels:
-            right = panels[0].appearance.right
+            primary = (1 if kind == "efficiency" else 3) if name == "summary" else 0
+            right = panels[primary].appearance.right
             if right != AxisOptions():
                 data = replace(data, appearance=data.appearance.model_copy(update={"y": right}))
         if kind == "efficiency" and options.ce_range == "full":
@@ -77,13 +91,14 @@ def single_panels(run, options, name):
             if app.y.low is None:
                 data = replace(data, appearance=app.model_copy(update={"y": app.y.model_copy(update={"low": 0., "high": 100.})}))
         panels.append(data)
-    return Page(tuple(panels), grid=GridOptions(rows=2, columns=2) if name == "summary" else None,
+    labels = ("(a)", "(b)", "(c)", "(d)", "(b)", "(d)") if name == "summary" else ()
+    return Page(tuple(panels), labels=labels, grid=GridOptions(rows=2, columns=2) if name == "summary" else None,
                 dual_ce=name == "capacity_efficiency" and options.show_ce)
 
 
 def figure_builders(run, options, native):
     rec = options.studio_plot_record
-    if rec is None or not rec.plot_appearance:
+    if rec is None or not (rec.plot_appearance or rec.plot_masks):
         return native
     axes = options.profile_axes or ProfileAxes()
     base_options = replace(options, studio_plot_record=replace(rec, plot_appearance={}))
@@ -95,7 +110,8 @@ def figure_builders(run, options, native):
         return apply_overrides(build(), before, edited)
 
     for name, kinds in GROUPS.items():
-        if name in native and any((profile if k == "profiles" else k) in rec.plot_appearance for k in kinds):
+        if name in native and (rec.plot_masks or
+                               any((profile if k == "profiles" else k) in rec.plot_appearance for k in kinds)):
             build = native[name]
             native[name] = lambda name=name, build=build: render(name, build)
     return native
@@ -207,6 +223,8 @@ def apply_overrides(fig, base, page):
             if line is None:
                 continue
             line.set_gid(trace.key)
+            if trace.excluded.any():
+                line.set_data(trace.x, trace.plotted_y)
             old, new = (app.curves.get(trace.key, CurveOptions()) for app in (before, after))
             edits = {name: getattr(new, key) for key, name in names.items()
                      if getattr(old, key) != getattr(new, key) and getattr(new, key) not in ("", "default")}

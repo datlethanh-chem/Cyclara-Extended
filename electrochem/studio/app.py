@@ -542,6 +542,7 @@ class MainWindow(QMainWindow):
         worker.collect_on_gui_thread()
         self._build()
         self.project = ProjectUI(self)
+        self.comparison.saveRequested.connect(self.project.save_comparison_dialog)
         self.studio.editor.presets = self.project
         self.studio.composeRequested.connect(self.project.compose_figure_dialog)
         self.studio.saveFigureRequested.connect(self.project.save_figure_dialog)
@@ -2443,8 +2444,7 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- export
     def export(self, opts=None):
         page = self.studio.publication_page() if self.stack.currentWidget() is self.studio else None
-        if page is not None and (self.studio.grid_page is not None or
-                                 self.studio.comparison is not None and self.studio.publication_styles):
+        if page is not None and (self.studio.grid_page is not None or self.studio.comparison is not None):
             return self._export_publication_page(page, opts or self.studio.options())
         if self.stack.currentWidget() is self.comparison or self.studio.comparison is not None:
             return self._export_comparison(opts)

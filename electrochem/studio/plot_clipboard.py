@@ -5,6 +5,8 @@ from itertools import zip_longest
 
 import numpy as np
 
+from .plot_edit import legend_groups, visible_curve, visible_uncertainty
+
 
 def _cell(value):
     if isinstance(value, str):
@@ -30,7 +32,37 @@ def xy_columns(curves, xlabel, ylabel):
 
 
 def comparison_columns(data, traces):
+    return _tabular(_curve_columns(data, traces))
+
+
+def figure_columns(page, panels):
     columns = []
+    for index in panels:
+        data = page.panels[index]
+        prefix = ""
+        if len(page.panels) > 1:
+            label = data.appearance.panel_label
+            if label is None:
+                label = page.labels[index] if index < len(page.labels) else ""
+            prefix = f"{label or f'Panel {index + 1}'} · "
+        traces = [trace for trace in data.series if visible_curve(data, trace) or visible_uncertainty(data, trace)]
+        labels = {}
+        for label, group in legend_groups(data):
+            alias = data.appearance.legend_labels.get(label)
+            if alias is not None:
+                labels.update({trace.key: f"{alias} · {trace.branch}" if len(group) > 1 and trace.branch else alias
+                               for trace in group})
+        for trace in traces:
+            style = data.appearance.curves.get(trace.key)
+            if style and style.label:
+                labels.setdefault(trace.key, style.label)
+        columns.extend(_curve_columns(data, traces, prefix=prefix, labels=labels))
+    return _tabular(columns)
+
+
+def _curve_columns(data, traces, *, prefix="", labels=None):
+    columns = []
+    labels = labels or {}
     sd_label = f"Sample SD ({data.y_unit})" if data.y_unit else "Sample SD"
     for trace in traces:
         values = [(data.xlabel, trace.x)]
@@ -49,5 +81,6 @@ def comparison_columns(data, traces):
                 items = [getattr(point, attr) for point in trace.rate_points]
                 if any(item is not None and item != "" for item in items):
                     values.append((label, items))
-        columns.extend((f"{trace.legend} · {label}", items) for label, items in values)
-    return _tabular(columns)
+        label = labels.get(trace.key, trace.legend)
+        columns.extend((f"{prefix}{label} · {quantity}", items) for quantity, items in values)
+    return columns

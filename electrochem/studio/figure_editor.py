@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
                             edit_fields)
+from .plot_clipboard import figure_columns
 from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, curve_effective, legend_groups
 from .publication import PageOptions, StylePreset
 
@@ -30,6 +31,19 @@ class FigureEditor(QObject):
         menu.addAction("Axis properties…", lambda: self.axis("x", panel))
         menu.addAction("Plot appearance…", lambda: self.general(panel))
         menu.addAction("Cycles and data…", lambda: self.cycles(panel))
+        copy_data = menu.addAction("Copy visible curves as XY columns", lambda: self.copy_data(panel))
+        copy_all = menu.addAction("Copy all panels as XY columns", lambda: self.copy_data())
+
+        def sync_copy():
+            page = self.studio.preview_page
+            available = bool(page and any(data.series for data in page.panels))
+            copy_data.setEnabled(available)
+            copy_all.setVisible(bool(available and panel is not None and len(page.panels) > 1))
+
+        sync_copy()
+        menu.aboutToShow.connect(sync_copy)
+        self.studio.add_export_actions(menu)
+        menu.addSeparator()
         notes = menu.addMenu("Annotations")
         notes.addAction("Add annotation…", lambda: self.annotate(panel))
         notes.addAction("Edit or delete annotation…", lambda: self.manage_annotations(panel))
@@ -58,6 +72,27 @@ class FigureEditor(QObject):
             widths.addAction(f"{width} mm", lambda _=False, width=width: self.width(width))
         menu.addAction("Reset to source appearance", lambda: self.reset(panel))
         return menu
+
+    def copy_data(self, panel=None):
+        page = self.studio.preview_page
+        if page is None:
+            return
+        indices = range(len(page.panels)) if panel is None else (panel,)
+        name = self.studio.preview_name
+        # Overlaid axes belong to the same visible panel.
+        twins = {"capacity_efficiency": ((0, 1),), "average_voltage": ((0, 1),),
+                 "summary": ((1, 4), (3, 5))}.get(name, ())
+        if page.dual_ce:
+            twins = ((0, 1),)
+        for pair in twins:
+            if panel in pair and max(pair) < len(page.panels):
+                indices = pair
+                break
+        if text := figure_columns(page, indices):
+            QApplication.clipboard().setText(text)
+            self.studio.status.emit("Copied plotted columns")
+        else:
+            self.studio.status.emit("There are no visible curves to copy.")
 
     def eventFilter(self, watched, event):
         if self.studio.current is None:

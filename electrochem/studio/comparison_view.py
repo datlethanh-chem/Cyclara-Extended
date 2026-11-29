@@ -39,6 +39,7 @@ from .plot_controls import (ANNOTATION_FIELDS, MaskCommand, ReadableCombo, apply
 
 class ComparisonView(QWidget):
     publicationRequested = Signal()
+    saveRequested = Signal()
     detachRequested = Signal()
     appearanceEdited = Signal()
     focusRequested = Signal()
@@ -81,7 +82,7 @@ class ComparisonView(QWidget):
             controls.addWidget(widget)
         controls.addStretch()
         self.csv = plot_button("export", "Export CSV…", lambda: self._export_csv())
-        self.figure = plot_button("figure", "Publication figure…", self.publicationRequested)
+        self.figure = plot_button("figure", "Create publication figure…", self.publicationRequested)
         controls.addWidget(self.csv)
         controls.addWidget(self.figure)
         self.controls_panel = QWidget()
@@ -119,43 +120,9 @@ class ComparisonView(QWidget):
         apply_all.clicked.connect(self._apply_all)
         shortcut.addWidget(self.shared_cycles, 1)
         shortcut.addWidget(apply_all)
-        tools = plot_button("more", "More plotting actions")
+        tools = self.more_button = plot_button("more", "More plotting actions")
         tools.setPopupMode(QToolButton.InstantPopup)
-        menu = QMenu(tools)
-        for title, action in (
-            ("Show only the active cell", self._active_cell_only),
-            ("Start / use selection rectangle", self._rectangle_selection),
-            ("Select X range…", self._select_range),
-            ("Exclude selected points from plots", lambda: self.mask_selected(True)),
-            ("Restore selected points", lambda: self.mask_selected(False)),
-            ("Restore all points in enabled cells", self._restore_all),
-            ("Clear selection", self._clear_selection),
-            ("Copy selected values", self._copy_selection),
-            ("X axis…", lambda: self._edit_axis("x")),
-            ("Composition parameters…", self._edit_composition),
-            ("Profile horizontal axes…", self._edit_profile_axes),
-            ("Y axis…", lambda: self._edit_axis("y")),
-            ("Reset axis limits to automatic", self._reset_limits),
-            ("Data properties…", self._choose_curve),
-            ("Show all curves", lambda: self._legend_all(True)),
-            ("Hide all curves", lambda: self._legend_all(False)),
-            ("Plot appearance…", self._edit_general),
-            ("Add annotation…", self._annotate),
-            ("Clear annotations", lambda: self._change_appearance(annotations=[])),
-            ("Reset appearance", self._reset_appearance),
-            ("dQ/dV processing…", self._change_processing),
-            ("Copy visible curves as XY columns", self._copy_visible),
-            ("Copy plot image", self._copy_plot_image),
-            ("Export original plotted values…", lambda: self._export_csv(original=True)),
-        ):
-            entry = menu.addAction(title, action)
-            if detached and title.startswith(("Exclude selected", "Restore", "Composition parameters", "dQ/dV processing")):
-                entry.setEnabled(False)
-        self._reference_menu(menu)
-        self.show_excluded = menu.addAction("Show excluded points")
-        self.show_excluded.setCheckable(True)
-        self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
-        tools.setMenu(menu)
+        tools.setMenu(self._plot_actions_menu(tools))
         shortcut.addWidget(tools)
         analysis = self.analysis_button = plot_button("properties", "Analysis")
         analysis.setPopupMode(QToolButton.InstantPopup)
@@ -201,6 +168,9 @@ class ComparisonView(QWidget):
                 self.plot_toolbar.addWidget(self.interaction.button(key, label, mode))
             else:
                 self.plot_toolbar.addWidget(plot_button(key, label, handler))
+        if not detached and not embedded:
+            self.save_button = plot_button("save", "Save comparison…", self.saveRequested)
+            self.plot_toolbar.addWidget(self.save_button)
         self.rate_picker = self._combo({"actual": "Actual cycles", "aligned": "Aligned stages", "summary": "Stage summary"})
         self.rate_picker.setAccessibleName("Rate capability coordinate")
         self.rate_metric = self._combo({"mean": "Mean capacity", "final": "Final-cycle capacity"})
@@ -260,6 +230,83 @@ class ComparisonView(QWidget):
         if embedded:
             for widget in (self.controls_panel, self.cells_panel, self.analysis_panel, self.count):
                 widget.hide()
+
+    def _plot_actions_menu(self, button):
+        menu = QMenu(button)
+        if not self.detached and not self.embedded:
+            menu.addAction(theme.icon("save"), "Save comparison…", self.saveRequested.emit)
+            publish = menu.addAction(theme.icon("figure"), "Create publication figure…", self.publicationRequested.emit)
+            menu.addSeparator()
+        else:
+            publish = None
+
+        appearance = menu.addMenu("Plot appearance")
+        appearance.addAction("Plot appearance…", self._edit_general)
+        appearance.addAction("Data properties…", self._choose_curve)
+        appearance.addAction("X axis…", lambda: self._edit_axis("x"))
+        appearance.addAction("Y axis…", lambda: self._edit_axis("y"))
+        profile_axes = appearance.addAction("Profile horizontal axes…", self._edit_profile_axes)
+        composition = appearance.addAction("Composition parameters…", self._edit_composition)
+        processing = appearance.addAction("dQ/dV processing…", self._change_processing)
+        appearance.addSeparator()
+        appearance.addAction("Add annotation…", self._annotate)
+        appearance.addAction("Clear annotations", lambda: self._change_appearance(annotations=[]))
+        appearance.addAction("Reset appearance", self._reset_appearance)
+
+        copy = menu.addMenu("Copy data")
+        copy.addAction(theme.icon("copy"), "Copy visible curves as XY columns", self._copy_visible)
+        copy.addAction("Copy selected values", self._copy_selection)
+        copy.addAction("Copy plot image", self._copy_plot_image)
+
+        selection = menu.addMenu("Selection and display exclusions")
+        selection.addAction("Start / use selection rectangle", self._rectangle_selection)
+        selection.addAction("Select X range…", self._select_range)
+        selection.addAction("Clear selection", self._clear_selection)
+        selection.addSeparator()
+        mask_actions = (
+            selection.addAction("Exclude selected points from plots", lambda: self.mask_selected(True)),
+            selection.addAction("Restore selected points", lambda: self.mask_selected(False)),
+            selection.addAction("Restore all points in enabled cells", self._restore_all),
+        )
+        self.show_excluded = selection.addAction("Show excluded points")
+        self.show_excluded.setCheckable(True)
+        self.show_excluded.toggled.connect(lambda value: self._change_appearance(show_excluded=value))
+
+        self._reference_menu(menu)
+        view = menu.addMenu("View and navigation")
+        view.addAction(theme.icon("fit"), "Fit plot", self.fit)
+        view.addAction(theme.icon("focus"), "Focus plot", self.focusRequested.emit)
+        if not self.detached or self.embedded:
+            view.addAction(theme.icon("detach"), "Open in Separate Window", self.detachRequested.emit)
+        view.addAction("Reset axis limits to automatic", self._reset_limits)
+        view.addAction("Show only the active cell", self._active_cell_only)
+        view.addAction("Show all curves", lambda: self._legend_all(True))
+        view.addAction("Hide all curves", lambda: self._legend_all(False))
+
+        export = menu.addMenu("Export")
+        export.addAction(theme.icon("export"), "Export CSV…", lambda: self._export_csv())
+        export.addAction("Export original plotted values…", lambda: self._export_csv(original=True))
+
+        def sync():
+            plot = self.settings.plot
+            profile_axes.setVisible(plot == "profiles")
+            composition.setVisible(not self.detached and plot in {"profiles", "polarisation", "capacity_regions"})
+            processing.setVisible(not self.detached and (
+                plot in {"differential", "waterfall", "peak_tracking"} or
+                (plot == "polarisation" and self.settings.polarisation.mode == "peaks")))
+            data = self.data()
+            can_mask = (plot not in {"polarisation", "capacity_regions", "peak_tracking"} and
+                        any(trace.point_scope for trace in data.series))
+            self.show_excluded.setVisible(can_mask)
+            for action in mask_actions:
+                action.setEnabled(can_mask and not self.detached)
+            ready = bool(data.series)
+            export.setEnabled(ready)
+            if publish is not None:
+                publish.setEnabled(ready)
+
+        menu.aboutToShow.connect(sync)
+        return menu
 
     def _toggle_cells(self, opened):
         if not opened and self.split.sizes()[0] > Panel.extent:

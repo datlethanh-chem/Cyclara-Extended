@@ -6,7 +6,6 @@ from PySide6.QtWidgets import QFileDialog, QMainWindow, QToolBar
 from . import theme
 from .comparison import PLOTS, ComparisonSettings, Member
 from .comparison_view import ComparisonView
-from .project import Study
 from .strip import compress
 from ..cycling import capacity_basis
 
@@ -57,7 +56,7 @@ class PlotWindow(QMainWindow):
         full.setShortcut("F11")
         full.toggled.connect(lambda on: self.showFullScreen() if on else self.showNormal())
         toolbar.addAction(full)
-        toolbar.addAction("Save as comparison…", self._save_study)
+        toolbar.addAction(theme.icon("save"), "Save comparison…", self._save_study)
         toolbar.addAction("Export to Origin…", lambda: self.studio.export_plot_origin(self.view))
         toolbar.addAction(theme.icon("figure"), "Open in Figures", lambda: self.studio.open_detached_publication(self.view))
         self._pending = QTimer(self, singleShot=True, interval=20)
@@ -149,12 +148,7 @@ class PlotWindow(QMainWindow):
         self.view.refresh(True)
 
     def _save_study(self):
-        project = self.studio.project
-        name = project._name("Save detached comparison", project.comparisons)
-        if name:
-            project.comparisons[name] = Study.model_validate(self.view.settings.to_dict())
-            project.enabled = True
-            project.changed()
+        self.studio.project.save_comparison_dialog(settings=self.view.settings)
 
     def _export(self):
         data = self.view.data()

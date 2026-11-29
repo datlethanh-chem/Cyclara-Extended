@@ -14,7 +14,7 @@ import threading
 from PySide6.QtCore import QSize, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
-                               QLabel, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget, QToolButton)
 
 from .. import plotting, workflow
@@ -104,7 +104,7 @@ def render(run, opts, name, dpi):
         import matplotlib.pyplot as plt
         targets = click_targets(fig)
         plt.close(fig)
-        return buf.getvalue(), checks, (w, h), targets
+        return buf.getvalue(), checks, (w, h), targets, opts.publication_page or opts.publication_source
 
 
 class FigureStudio(QWidget):
@@ -137,6 +137,8 @@ class FigureStudio(QWidget):
         self.follow_comparison = True
         self._single_appearance = None
         self._option_labels = {}
+        self.preview_page = None
+        self.preview_name = None
         self.current = "summary"
         self.picked = None                        # the figure you chose; kept while it stays available
         self.ticks = {}                           # per record: figure -> exported or not, as you left it (r05)
@@ -163,6 +165,8 @@ class FigureStudio(QWidget):
         self.list.currentRowChanged.connect(lambda r: self._pick(r) if self.list.hasFocus() else None)
         self.list.itemChanged.connect(self._ticked)
         self.list.setAccessibleName("Figures")
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._figure_list_menu)
         sl.addWidget(self.list)
 
         def combo(label, items, attr):
@@ -224,12 +228,20 @@ class FigureStudio(QWidget):
         sl.addWidget(self.origin)
         self.origin.toggled.connect(self.configurationChanged.emit)
         sl.addStretch(1)
-        self.export_btn = QPushButton("Export…")
-        self.export_btn.setToolTip("Export selected figures and numerical tables")
+        self.export_current_btn = QPushButton("Export current…")
+        self.export_current_btn.setAccessibleName("Export current figure")
+        self.export_current_btn.setToolTip("Export the displayed figure with the current file settings")
+        self.export_current_btn.clicked.connect(self.export_current)
+        self.export_btn = QPushButton("Export selected…")
+        self.export_btn.setAccessibleName("Export selected figures")
+        self.export_btn.setToolTip("Export the checked figures and numerical tables")
         self.export_btn.setProperty("kind", "primary")
-        self.export_btn.setIcon(theme.icon("export", theme.tokens().primary_text))
+        self.restyle()
         self.export_btn.clicked.connect(lambda: self.exportRequested.emit(self.options()))
-        brow = QHBoxLayout(); brow.setContentsMargins(12, 4, 12, 12); brow.addWidget(self.export_btn)
+        brow = QVBoxLayout()
+        brow.setContentsMargins(8, 4, 8, 8)
+        brow.addWidget(self.export_current_btn)
+        brow.addWidget(self.export_btn)
         spl.addLayout(brow)
         self.list_panel = Panel(side_panel, "Figure List", edge="left")
         root.addWidget(self.list_panel)
@@ -407,6 +419,7 @@ class FigureStudio(QWidget):
         self._token += 1
         self._clear("Waiting for a current analysis.")
         self.export_btn.setEnabled(False)
+        self.export_current_btn.setEnabled(False)
 
     def _ticked(self, it):
         if self.rec is not None:
@@ -551,6 +564,8 @@ class FigureStudio(QWidget):
     def _clear(self, why):
         """Nothing can be drawn for this record: no figure of another file stays on the sheet (r20)."""
         self.measured_size = None
+        self.preview_page = None
+        self.preview_name = None
         self.editor.targets = []
         self.sheet.setPixmap(QPixmap())
         self.sheet.setText(why or "")
@@ -561,6 +576,7 @@ class FigureStudio(QWidget):
         self.verdict.setText(" ")
 
     def restyle(self):
+        self.export_current_btn.setIcon(theme.icon("export"))
         self.export_btn.setIcon(theme.icon("export", theme.tokens().primary_text))
 
     def _why_missing(self, name, rec):
@@ -578,12 +594,35 @@ class FigureStudio(QWidget):
         return "Not available for this file."
 
     def _sync_export(self):
+        standalone = self.grid_page is None and self.comparison is None
+        checked = standalone and any(self.list.item(row).checkState() == Qt.Checked for row in range(self.list.count()))
         ok = (any(data.series for data in self.grid_page.panels) if self.grid_page is not None else
               bool(self.comparison.series) if self.comparison is not None else
-              self.rec is not None and self.rec.run is not None and bool(self.options().plots))
-        self.export_btn.setEnabled(ok)
+              bool(self.current and self.rec and self.rec.current))
+        self.export_current_btn.setEnabled(ok)
+        self.export_btn.setEnabled(ok and checked)
         self._sidebar()
         self.processing_btn.setEnabled(ok)
+
+    def export_current(self):
+        if self.export_current_btn.isEnabled():
+            self.exportRequested.emit(replace(self.options(), plots={self.current}))
+
+    def add_export_actions(self, menu):
+        current = menu.addAction("Export current…", self.export_current)
+        selected = menu.addAction("Export selected…", self.export_btn.click)
+
+        def sync():
+            current.setEnabled(self.export_current_btn.isEnabled())
+            selected.setEnabled(self.export_btn.isEnabled())
+
+        sync()
+        menu.aboutToShow.connect(sync)
+
+    def _figure_list_menu(self, position):
+        menu = QMenu(self)
+        self.add_export_actions(menu)
+        menu.exec(self.list.viewport().mapToGlobal(position))
 
     def _pick(self, row):
         if row < 0 or self.comparison is not None or self.grid_page is not None:
@@ -591,8 +630,12 @@ class FigureStudio(QWidget):
         it = self.list.item(row)
         if not (it.flags() & Qt.ItemIsEnabled):
             return
-        self.current = it.data(Qt.UserRole)
-        self._sidebar()
+        name = it.data(Qt.UserRole)
+        if name != self.current:
+            self._token += 1
+            self._clear("Drawing figure…")
+        self.current = name
+        self._sync_export()
         self.picked = self.current
         self.configurationChanged.emit()
         self._timer.start()
@@ -645,7 +688,8 @@ class FigureStudio(QWidget):
             options = self.options()
             key = (id(self.rec.run), self.current, tuple(self.selected_cycles(self.rec)),
                    options.profile_axes, options.dqde_units, options.ce_range, options.show_ce, options.composition, options.palette,
-                   dict(options.studio_plot_record.plot_appearance))
+                   dict(options.studio_plot_record.plot_appearance), frozenset(self.rec.plot_masks), self.rec.label,
+                   self.rec.display_color)
             if self._page_cache is None or self._page_cache[0] != key:
                 run = replace(self.rec.run, selected=list(key[2]))
                 self._page_cache = key, single_panels(run, options, self.current)
@@ -717,7 +761,8 @@ class FigureStudio(QWidget):
     def _rendered(self, token, out):
         if token != self._token:
             return
-        png, checks, (w, h), self.editor.targets = out
+        png, checks, (w, h), self.editor.targets, self.preview_page = out
+        self.preview_name = self.current
         self.measured_size = (self.current, self.journal.currentData(), (float(w), float(h)))
         pm = QPixmap()
         pm.loadFromData(png, "PNG")
@@ -735,7 +780,7 @@ class FigureStudio(QWidget):
     def _failed(self, token, msg, tb):
         if token != self._token:
             return
-        self.sheet.setText(msg)
+        self._clear(msg)
         self.status.emit(msg)
 
     def _show_checks(self, checks):

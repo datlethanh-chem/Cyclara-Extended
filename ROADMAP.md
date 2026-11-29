@@ -28,6 +28,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 7.1 | Peak tracking and LabTalk | Track named voltage windows on current dQ/dV curves, review and export the results, and generate a standalone LabTalk builder from the existing Origin package. Add categorized publication palettes with swatches, portable appearance groups and reusable dash patterns. Native Origin verification is pending. |
 | 7.2 | Voltage and composition regions | Quantify capacity, contribution and retention from supported measured profiles. Compare matching regions and export tables and figures. |
 | 7.3 | Advanced polarisation and hysteresis | Align measured branches on a shared coulometric anchor. Track positions, manually paired peaks and composition regions, and compare compatible replicate results. |
+| 7.3.1 | Figures and Comparison workflow | Export the current or checked figures, copy preview XY data, and save comparisons from the plot toolbar. |
 | 7.4 | Scientific summary tables | Summarize selected electrochemical parameters and replicate statistics. |
 | 8.1–8.4 | Research workflow automation | Analysis templates, batch processing, metadata editing, project recovery and report generation. |
 | 9.1–9.3 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, performance optimization, and a standalone installer. |

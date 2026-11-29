@@ -518,8 +518,8 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
         path.moveTo(3, 7); path.lineTo(3, 19); path.lineTo(21, 19); path.lineTo(21, 9); path.lineTo(11, 9)
         path.lineTo(9, 6); path.lineTo(3, 6); path.closeSubpath()
     elif name == "export":
-        path.moveTo(12, 15); path.lineTo(12, 3); path.moveTo(7.5, 7.5); path.lineTo(12, 3); path.lineTo(16.5, 7.5)
-        path.moveTo(5, 13); path.lineTo(5, 21); path.lineTo(19, 21); path.lineTo(19, 13)
+        path.moveTo(12, 3); path.lineTo(12, 15); path.moveTo(7.5, 10.5); path.lineTo(12, 15); path.lineTo(16.5, 10.5)
+        path.moveTo(4, 15); path.lineTo(4, 21); path.lineTo(20, 21); path.lineTo(20, 15)
     elif name == "search":
         path.addEllipse(QPointF(10.5, 10.5), 6.5, 6.5); path.moveTo(15.5, 15.5); path.lineTo(21, 21)
     elif name == "sun":
@@ -531,8 +531,10 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
         path.moveTo(19, 14.5)
         path.cubicTo(17, 19, 11, 21, 7, 18); path.cubicTo(3, 15, 3, 8, 8, 5); path.cubicTo(6, 10, 10, 17, 19, 14.5)
     elif name == "figure":
-        path.addRoundedRect(QRectF(3, 4, 18, 16), 2, 2)
-        path.moveTo(6, 16); path.lineTo(10, 11); path.lineTo(13, 14); path.lineTo(18, 8)
+        path.moveTo(5, 3); path.lineTo(13, 3); path.lineTo(19, 9); path.lineTo(19, 21); path.lineTo(5, 21)
+        path.closeSubpath()
+        path.moveTo(13, 3); path.lineTo(13, 9); path.lineTo(19, 9)
+        path.moveTo(8, 17); path.lineTo(11, 13); path.lineTo(13, 15); path.lineTo(16, 12)
     elif name == "check":
         path.moveTo(5, 12.5); path.lineTo(10, 17.5); path.lineTo(19, 7)
     elif name == "warn":
@@ -555,8 +557,8 @@ def icon(name: str, color: str | None = None, size: int = 18) -> QIcon:
     elif name == "info":
         path.addEllipse(QPointF(12, 12), 9, 9); path.moveTo(12, 11); path.lineTo(12, 16.5); path.moveTo(12, 7.6); path.lineTo(12, 7.8)
     elif name == "fit":
-        path.addRect(3, 4, 18, 16)
-        path.moveTo(6, 16); path.lineTo(10, 11); path.lineTo(14, 13); path.lineTo(18, 8)
+        path.addRoundedRect(QRectF(3, 4, 18, 16), 1.5, 1.5)
+        path.addRect(7.5, 8, 9, 8)
     elif name == "focus":
         for x, y, dx, dy in ((4, 4, 1, 1), (20, 4, -1, 1), (4, 20, 1, -1), (20, 20, -1, -1)):
             path.moveTo(x, y + dy * 5); path.lineTo(x, y); path.lineTo(x + dx * 5, y)

@@ -328,15 +328,18 @@ class ProjectUI:
         self.win.show_view(self.win.stack.indexOf(self.win.comparison))
         self.changed()
 
-    def save_comparison_dialog(self):
-        name = self._name("Save current comparison", self.comparisons, self.active_comparison or "")
+    def save_comparison_dialog(self, *, settings=None):
+        default = (self.active_comparison or "") if settings is None else ""
+        name = self._name("Save comparison", self.comparisons, default)
         if name:
-            self.save_comparison(name)
+            self.save_comparison(name, settings=settings)
 
-    def save_comparison(self, name):
+    def save_comparison(self, name, *, settings=None):
+        study = self._live_study() if settings is None else project.Study.model_validate(settings.to_dict())
         self.enabled = True
-        self.comparisons[name] = self._live_study()
-        self.active_comparison = name
+        self.comparisons[name] = study
+        if settings is None:
+            self.active_comparison = name
         self.win._update_chrome()
         self.changed()
 
