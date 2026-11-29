@@ -24,6 +24,7 @@ from .comparison import (BASES, BRANCHES, CURVES, PLOTS, REPLICATE_PLOTS, TIME_P
                          ComparisonSettings, Member, collect, write_csv)
 from .comparison_setup import RateStageDialog, ReplicateDialog
 from .quantitative import write_rows
+from .polarisation import MODES
 from .strip import compress
 from .line_styles import qt_pen
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
@@ -172,6 +173,7 @@ class ComparisonView(QWidget):
             ("Measurement results…", lambda: self._results("Measurement results", self.data().extraction)),
             ("Capacity region results…", lambda: self._results("Capacity regions",
                     [asdict(row) for row in self.data().region_results])),
+            ("Polarisation results…", self._polarisation_results),
             ("Clear measurement", lambda: self._set_measurement(None)),
             ("Export individual and group values…", lambda: self._export_csv(original=True)),
         ):
@@ -214,9 +216,14 @@ class ComparisonView(QWidget):
         self.region_metric = self._combo(REGION_METRICS)
         self.region_metric.setAccessibleName("Capacity region result")
         self.region_metric.currentIndexChanged.connect(self._options_changed)
+        self.polarisation_mode = self._combo(MODES)
+        self.polarisation_mode.setAccessibleName("Polarisation plot type")
+        self.polarisation_setup = QPushButton("Plot settings…")
+        self.polarisation_setup.clicked.connect(self._edit_polarisation)
         self.rate_setup_button = QPushButton("Configure rate stages…")
         self.rate_setup_button.clicked.connect(self._edit_stages)
-        for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric, self.region_metric):
+        for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric, self.region_metric,
+                       self.polarisation_mode, self.polarisation_setup):
             setup.addWidget(widget)
         setup.addStretch()
         self.setup_panel = QWidget()
@@ -286,6 +293,9 @@ class ComparisonView(QWidget):
             self.plot_picker.setCurrentIndex(self.plot_picker.findData(settings.plot))
             self.basis.setCurrentIndex(self.basis.findData(settings.normalization))
             self.history.setChecked(settings.complete_history)
+        with QSignalBlocker(self.polarisation_mode):
+            mode = settings.polarisation.mode
+            self.polarisation_mode.setCurrentIndex(self.polarisation_mode.findData("curve" if mode == "overview" else mode))
         with QSignalBlocker(self.region_metric):
             self.region_metric.setCurrentIndex(self.region_metric.findData(settings.region_metric))
         with QSignalBlocker(self.rate_picker), QSignalBlocker(self.rate_metric):
@@ -316,7 +326,8 @@ class ComparisonView(QWidget):
         options.pop("journal")
         options.pop("formats")
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
-                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking, rec.capacity_regions) for rec in records))
+                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking, rec.capacity_regions,
+                               rec.polarisation) for rec in records))
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key
@@ -331,10 +342,14 @@ class ComparisonView(QWidget):
         self.settings.complete_history = self.history.isChecked()
         if hasattr(self, "rate_picker"):
             self.settings.region_metric = self.region_metric.currentData()
+            if self.settings.plot == "polarisation" and hasattr(self, "polarisation_mode"):
+                self.settings.polarisation = self.settings.polarisation.model_copy(
+                    update={"mode": self.polarisation_mode.currentData()})
             self.settings.rate = RateOptions(mode=self.rate_picker.currentData(), metric=self.rate_metric.currentData())
             self._show_rate_controls()
+        self.table.setColumnHidden(5, self.settings.plot == "polarisation")
         self.history.setEnabled(self.settings.plot not in CURVES | TIME_PLOTS)
-        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention", "average_voltage", "hysteresis"} | TIME_PLOTS and
+        self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention", "average_voltage", "hysteresis", "polarisation"} | TIME_PLOTS and
                               not (self.settings.plot == "profiles" and self.settings.profile_axes.mode != "capacity"))
         self._timer.start(0)
 
@@ -343,6 +358,9 @@ class ComparisonView(QWidget):
         supported = self.settings.plot in REPLICATE_PLOTS
         self.setup_panel.setVisible(supported and not self.embedded)
         self.region_metric.setVisible(self.settings.plot == "capacity_regions")
+        self.polarisation_mode.setVisible(self.settings.plot == "polarisation")
+        self.polarisation_setup.setVisible(self.settings.plot == "polarisation" and
+                                          self.settings.polarisation.mode not in {"energy", "average_voltage"})
         self.replicate_button.setVisible(supported)
         self.rate_setup_button.setVisible(rate)
         self.rate_picker.setVisible(rate)
@@ -774,6 +792,18 @@ class ComparisonView(QWidget):
     def _set_measurement(self, value):
         self.settings.extraction_value = value
         self.redraw()
+
+    def _edit_polarisation(self):
+        from .polarisation_controls import edit_settings
+
+        if config := edit_settings(self, self.settings.polarisation):
+            self.settings.polarisation = config
+            self._timer.start(0)
+
+    def _polarisation_results(self):
+        from .polarisation_controls import show_results
+
+        show_results(self, self.data().polarisation_results, self.status.emit)
 
     def _results(self, title, rows):
         if not rows:
@@ -1255,8 +1285,8 @@ class ComparisonView(QWidget):
         self._draw_selection()
 
     def mask_selected(self, exclude):
-        if self.settings.plot == "capacity_regions":
-            self.status.emit("Use the legend to hide region curves. Region results follow the applied scientific cleaning.")
+        if self.settings.plot in {"capacity_regions", "polarisation"}:
+            self.status.emit("Use the legend to hide curves. These results follow the applied scientific cleaning.")
             return
         updates = {}
         for rec in self.records():

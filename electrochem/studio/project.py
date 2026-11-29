@@ -23,6 +23,7 @@ from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
 from .plot_edit import CurveOptions, PlotAppearance
 from .capacity_regions import RegionMetric, RegionSettings
+from .polarisation import PolarisationSettings
 from .peak_tracking import TrackingSettings
 from .quantitative import RateStage, validate_stages
 from .waterfall import Waterfall
@@ -107,6 +108,7 @@ class Dataset(Model):
     differential: Processing
     peak_tracking: TrackingSettings = Field(default_factory=TrackingSettings)
     capacity_regions: RegionSettings = Field(default_factory=RegionSettings)
+    polarisation: PolarisationSettings = Field(default_factory=PolarisationSettings)
     evolution_mode: Literal["map", "waterfall"] = "map"
     evolution_branch: Literal["charge", "discharge"] = "charge"
     ica_voltage_review: list[IcaVoltageDecision] = Field(default_factory=list)
@@ -140,7 +142,7 @@ class MemberSettings(Model):
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking", "capacity_regions"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking", "capacity_regions", "polarisation"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -157,6 +159,8 @@ class Study(Model):
     peak_tracking: TrackingSettings | None = None
     region_metric: RegionMetric = "capacity"
     region_definitions: dict[str, RegionSettings] = Field(default_factory=dict)
+    polarisation: PolarisationSettings = Field(default_factory=lambda: PolarisationSettings(mode="curve"))
+    polarisation_definitions: dict[str, PolarisationSettings] = Field(default_factory=dict)
 
     @field_validator("journal")
     @classmethod
@@ -429,6 +433,7 @@ def load_archive(path: Path):
                                  profile_axes=dataset.profile_axes)
                     rec.peak_tracking = dataset.peak_tracking
                     rec.capacity_regions = dataset.capacity_regions
+                    rec.polarisation = dataset.polarisation
                     rec.evolution_mode, rec.evolution_branch = dataset.evolution_mode, dataset.evolution_branch
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions

@@ -744,7 +744,7 @@ class MainWindow(QMainWindow):
             w.publicationRequested.connect(self.open_native_publication)
             w.plotAppearanceChanged.connect(self.update_plot_appearance)
             w.interaction.changed.connect(self._sync_modes)
-            if isinstance(w, EvolutionView):
+            if isinstance(w, (EvolutionView, VoltageView)):
                 w.configurationChanged.connect(self._refresh_plot_windows)
                 w.configurationChanged.connect(lambda: self.project.changed())
             if hasattr(w, "compositionRequested"):
@@ -828,9 +828,13 @@ class MainWindow(QMainWindow):
         evolution.peakResultsChanged.connect(self.results.set_peak_rows)
         evolution.peakSelected.connect(self.results.show_peak)
         evolution.regionResultsChanged.connect(self.results.regions.set_rows)
+        polarisation = next(view for view in self.views if isinstance(view, VoltageView))
+        polarisation.polarisationResultsChanged.connect(self.results.polarisation.set_rows)
+        polarisation.originRequested.connect(lambda: self.export_plot_origin(polarisation.polarisation.view))
         self.results.bar.currentChanged.connect(
             lambda index: evolution.tracking.update_results() if index == self.results.peak_tab else
-            evolution.regions.update_results() if index == self.results.region_tab else None)
+            evolution.regions.update_results() if index == self.results.region_tab else
+            polarisation.polarisation.update_results() if index == self.results.polarisation_tab else None)
         self.results.peaks.rowActivated.connect(lambda row: self._show_tracked_peak(evolution, row))
         self.results.peakCorrection.connect(evolution.tracking.correct)
         self.results.cycleActivated.connect(self.set_focus_cycle)
@@ -1799,7 +1803,8 @@ class MainWindow(QMainWindow):
                       "waterfall" if isinstance(current, EvolutionView) and current.mode.currentData() == "waterfall" else
                       "differential" if isinstance(current, (DifferentialView, EvolutionView)) else
                       "capacity" if isinstance(current, CapacityView) else
-                      "average_voltage" if isinstance(current, VoltageView) else
+                      ("polarisation" if current.polarisation.settings() else "average_voltage")
+                      if isinstance(current, VoltageView) else
                       None)
         if source not in PLOTS and source not in {"comparison"}:
             choices = {**PLOTS, "comparison": "Current comparison"}
@@ -1957,6 +1962,8 @@ class MainWindow(QMainWindow):
         if self.studio.comparison is None and self.studio.grid_page is None:
             self.studio.show_record(rec)
         self.results.show_record(rec)
+        if self.results.currentIndex() == self.results.polarisation_tab:
+            next(view.polarisation for view in self.views if isinstance(view, VoltageView)).update_results()
         self.inspector.show_record(rec, rec.focus_cycle)
         if rec.focus_cycle is not None:
             self.results.cycles.select_where("cycle", rec.focus_cycle)
@@ -2239,10 +2246,14 @@ class MainWindow(QMainWindow):
 
     def open_native_publication(self, kind):
         from .native_publication import GROUPS
-        if kind in {"waterfall", "peak_tracking", "capacity_regions"}:
-            view = next(view for view in self.views if isinstance(view, EvolutionView))
-            settings = {"waterfall": view.waterfall_settings, "peak_tracking": view.peak_settings,
-                        "capacity_regions": view.region_settings}[kind]()
+        if kind in {"waterfall", "peak_tracking", "capacity_regions", "polarisation"}:
+            if kind == "polarisation":
+                view = next(view for view in self.views if isinstance(view, VoltageView))
+                settings = view.polarisation.settings()
+            else:
+                view = next(view for view in self.views if isinstance(view, EvolutionView))
+                settings = {"waterfall": view.waterfall_settings, "peak_tracking": view.peak_settings,
+                            "capacity_regions": view.region_settings}[kind]()
             if settings is not None:
                 from .comparison import collect
                 self._open_publication_snapshot(collect(self.records, settings), settings)
@@ -2263,7 +2274,7 @@ class MainWindow(QMainWindow):
 
     def _comparison_figure(self):
         data = self.comparison.data()
-        if data.plot == "capacity_regions":
+        if data.plot in {"capacity_regions", "polarisation"}:
             self._open_publication_snapshot(data, self.comparison.settings)
             return
         if data.series:
@@ -2279,10 +2290,14 @@ class MainWindow(QMainWindow):
         self._open_publication_snapshot(view.data(), settings)
 
     def _open_publication_snapshot(self, data, settings):
-        if data.plot == "capacity_regions":
+        if data.plot in {"capacity_regions", "polarisation"}:
             region_definitions = {rec.dataset_id: settings.region_definitions.get(rec.dataset_id, rec.capacity_regions)
                                   for rec in self.records if rec.dataset_id in settings.members}
             settings = replace(settings, region_definitions=region_definitions)
+        if data.plot == "polarisation":
+            definitions = {rec.dataset_id: settings.polarisation_definitions.get(rec.dataset_id, rec.polarisation)
+                           for rec in self.records if rec.dataset_id in settings.members}
+            settings = replace(settings, polarisation_definitions=definitions)
         if data.series:
             self.project.leave_figure()
             self.studio.publication_styles.pop("comparison:0", None)
@@ -2340,6 +2355,8 @@ class MainWindow(QMainWindow):
             return view._edit_general()
         if view is self.studio:
             return self.studio.editor.general(None)
+        if isinstance(view, VoltageView) and view.polarisation.settings():
+            return view.polarisation.view._edit_general()
         if hasattr(view, "plot_tools"):
             traces = [trace for entries in view.plot_tools.traces.values() for trace in entries.values()]
             if traces:
@@ -2353,6 +2370,9 @@ class MainWindow(QMainWindow):
 
         view = origin_view if origin_view is not None else self.stack.currentWidget()
         native = None
+        if isinstance(view, VoltageView) and view.polarisation.settings():
+            view.polarisation.update_results()
+            view = view.polarisation.view
         if isinstance(view, ComparisonView):
             page = Page((view.data(),))
             journal = view.settings.journal

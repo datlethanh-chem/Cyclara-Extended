@@ -622,6 +622,9 @@ class DifferentialView(View):
 # ------------------------------------------------------------------ average voltage
 
 class VoltageView(View):
+    configurationChanged = Signal()
+    polarisationResultsChanged = Signal(list)
+    originRequested = Signal()
     title = "Average voltage"
 
     def __init__(self, parent=None, compact=False):
@@ -629,8 +632,13 @@ class VoltageView(View):
         self.compact = compact
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
         if not compact:
+            from .polarisation_controls import PolarisationControls
             from .trend_plot import TrendPlot
-            self.flexible = TrendPlot(self, lay, "average_voltage", "hysteresis", ('Show average potential', 'Charge', 'Discharge', 'Show voltage hysteresis'))
+
+            self.polarisation = PolarisationControls(self, lay)
+            legacy = QVBoxLayout(self.polarisation.legacy)
+            legacy.setContentsMargins(0, 0, 0, 0)
+            self.flexible = TrendPlot(self, legacy, "average_voltage", "hysteresis", ('Show average potential', 'Charge', 'Discharge', 'Show voltage hysteresis'))
             self.top = self.flexible.plot
             return
         self.top = self.new_plot(cycles_x=True)
@@ -639,9 +647,18 @@ class VoltageView(View):
         lay.addWidget(self.top, 1 if compact else 3)
         lay.addWidget(self.bottom, 1 if compact else 2)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.compact:
+            self.polarisation.update_results()
+
     def redraw(self):
         if not self.compact:
-            self.flexible.redraw()
+            if not self.polarisation.refresh():
+                self.flexible.redraw()
+                if message := self.empty.text():
+                    self.set_empty(None)
+                    self.set_note([message])
             return
         for w in (self.top, self.bottom):
             w.getPlotItem().clear()

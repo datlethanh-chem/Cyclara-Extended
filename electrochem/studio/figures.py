@@ -474,7 +474,8 @@ class FigureStudio(QWidget):
         self.list.blockSignals(True)
         self.list.clear()
         item = QListWidgetItem({"waterfall": "dQ/dV waterfall", "peak_tracking": "Peak tracking",
-                                "capacity_regions": "Capacity contributions"}.get(data.plot, "Comparison overlay"))
+                                "capacity_regions": "Capacity contributions",
+                                "polarisation": "Polarisation"}.get(data.plot, "Comparison overlay"))
         item.setData(Qt.UserRole, "comparison")
         self.list.addItem(item)
         self.list.setCurrentRow(0)

@@ -80,6 +80,11 @@ class PlotWindow(QMainWindow):
     def _main_settings(self):
         if self.source == "comparison":
             return self.studio.comparison.settings.to_dict()
+        if self.source == "polarisation":
+            from .views import VoltageView
+
+            view = next(view for view in self.studio.views if isinstance(view, VoltageView))
+            return (view.polarisation.settings() or ComparisonSettings(plot=self.source)).to_dict()
         if self.source in {"waterfall", "peak_tracking", "capacity_regions"}:
             from .views import EvolutionView
             view = next(view for view in self.studio.views if isinstance(view, EvolutionView))
@@ -131,7 +136,8 @@ class PlotWindow(QMainWindow):
                 self.view.set_settings(ComparisonSettings.from_dict(current))
         self.view.table.setEnabled(not self.linked)
         for widget in (self.view.plot_picker, self.view.shared_cycles, self.view.apply_all_button,
-                       self.view.analysis_button, self.view.replicate_button, self.view.rate_setup_button):
+                       self.view.analysis_button, self.view.replicate_button, self.view.rate_setup_button,
+                       self.view.polarisation_mode, self.view.polarisation_setup):
             widget.setEnabled(not self.linked)
         if self.linked:
             self.view.basis.setEnabled(False)

@@ -23,6 +23,7 @@ from .line_styles import mpl_line
 from .plot_cache import differential_curves
 from .capacity_regions import RegionMetric, RegionResult, RegionSettings
 from .peak_tracking import PeakResult, TrackingSettings
+from .polarisation import PolarisationResult, PolarisationSettings
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
 from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
@@ -45,9 +46,10 @@ PLOTS = {
     "waterfall": "dQ/dV waterfall",
     "peak_tracking": "Peak tracking",
     "capacity_regions": "Capacity regions",
+    "polarisation": "Polarisation",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
-REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate", "capacity_regions"}
+REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate", "capacity_regions", "polarisation"}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
 BRANCHES = {"both": ("charge", "discharge"), "charge": ("charge",), "discharge": ("discharge",)}
 CURVES = {"profiles", "differential"}
@@ -87,9 +89,13 @@ class ComparisonSettings:
     peak_tracking: TrackingSettings | None = None
     region_metric: RegionMetric = "capacity"
     region_definitions: dict[str, RegionSettings] = field(default_factory=dict)
+    polarisation: PolarisationSettings = field(default_factory=lambda: PolarisationSettings(mode="curve"))
+    polarisation_definitions: dict[str, PolarisationSettings] = field(default_factory=dict)
 
     @property
     def appearance_key(self):
+        if self.plot == "polarisation":
+            return f"polarisation:{self.polarisation.mode}:{self.polarisation.axis}"
         return (f"profiles:{self.profile_axes.mode}" if self.plot == "profiles" and self.profile_axes.mode != "capacity"
                 else self.plot)
 
@@ -100,6 +106,9 @@ class ComparisonSettings:
         data["rate"] = self.rate.model_dump()
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
         data["region_definitions"] = {key: config.model_dump(mode="json") for key, config in self.region_definitions.items()}
+        data["polarisation"] = self.polarisation.model_dump(mode="json")
+        data["polarisation_definitions"] = {
+            key: config.model_dump(mode="json") for key, config in self.polarisation_definitions.items()}
         data["peak_tracking"] = self.peak_tracking.model_dump(mode="json") if self.peak_tracking else None
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
@@ -116,6 +125,10 @@ class ComparisonSettings:
         if fields.get("peak_tracking") is not None:
             fields["peak_tracking"] = TrackingSettings.model_validate(fields["peak_tracking"])
         fields["region_definitions"] = {key: RegionSettings.model_validate(config) for key, config in fields.get("region_definitions", {}).items()}
+        fields["polarisation"] = PolarisationSettings.model_validate(fields.get("polarisation", {"mode": "curve"}))
+        fields["polarisation_definitions"] = {
+            key: PolarisationSettings.model_validate(config)
+            for key, config in fields.get("polarisation_definitions", {}).items()}
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
             for key, member in fields.get("members", {}).items()
@@ -206,6 +219,7 @@ class ComparisonData:
     rate: RateOptions | None = None
     peak_results: tuple[PeakResult, ...] = ()
     region_results: tuple[RegionResult, ...] = ()
+    polarisation_results: tuple[PolarisationResult, ...] = ()
     stack_regions: bool = False
     nonstackable: frozenset[tuple[str, str]] = frozenset()
 
@@ -271,6 +285,9 @@ def _describe(items):
 
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
+    if options.plot == "polarisation":
+        from .polarisation import comparison_data
+        return comparison_data(records, options)
     if options.plot == "capacity_regions":
         from .capacity_regions import comparison_data
         return comparison_data(records, options)
@@ -688,6 +705,7 @@ def write_tables(out, data, stem):
 
     write_rows(out / f"{stem}_peak_tracking.csv", [asdict(row) for row in data.peak_results])
     write_rows(out / f"{stem}_capacity_regions.csv", [asdict(row) for row in data.region_results])
+    write_rows(out / f"{stem}_polarisation.csv", [asdict(row) for row in data.polarisation_results])
     if any(trace.excluded.any() for trace in data.series):
         write_csv(out / f"{stem}_original.csv", data, original=True)
     metadata = {"appearance": data.appearance.model_dump(mode="json"),
@@ -813,7 +831,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
             if appearance.x.low is None:
                 ax.set_xlim(*xlim)
             ax.set_xticks(range(1, len(data.stages) + 1))
-    elif data.plot not in CURVES | TIME_PLOTS | {"waterfall"} and not appearance.x.logarithmic:
+    elif data.x_quantity == "Cycle" and not appearance.x.logarithmic:
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     for axis, settings, scale, limits, current, side, opposite in (
         (ax.xaxis, appearance.x, ax.set_xscale, ax.set_xlim, ax.get_xlim, "bottom", "top"),

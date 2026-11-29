@@ -327,7 +327,8 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
     else:
         for i in range(len(panels)):
             add(i)
-    for kind, field in (("peak_tracking", "peak_results"), ("capacity_regions", "region_results")):
+    for kind, field in (("peak_tracking", "peak_results"), ("capacity_regions", "region_results"),
+                        ("polarisation", "polarisation_results")):
         rows = list(dict.fromkeys(row for panel in panels for row in getattr(panel, field)))
         if rows:
             tables = spec.setdefault("result_tables", [])
@@ -339,6 +340,12 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                 capacity_units = {row.capacity_unit for row in rows}
                 if len(capacity_units) == 1:
                     units["capacity"] = next(iter(capacity_units))
+            elif kind == "polarisation":
+                units = {"charge_V": "V", "discharge_V": "V", "difference_V": "V", "difference_mV": "mV",
+                         "energy_efficiency_pct": "%"}
+                coordinate_units = {row.coordinate_unit for row in rows if row.coordinate_unit}
+                if len(coordinate_units) == 1:
+                    units.update(dict.fromkeys(("coordinate", "lower", "upper"), next(iter(coordinate_units))))
             _table(odir / path, [asdict(row) for row in rows], units)
             tables.append({"worksheet": path, "name": kind.replace("_", " ").capitalize()})
     filename.write_text(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
