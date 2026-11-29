@@ -169,7 +169,8 @@ def test_original_row_ids_survive_sort_filter_apply_and_project_reopen(win, app,
         rendered = workflow.figure_builders(a.run, options)["dqde"]()
         from matplotlib import pyplot as plt
         try:
-            assert any(item.get_label() == "Reconstructed" for item in rendered.axes[0].collections)
+            # Publication plots omit the review markers by default. CSV retains provenance.
+            assert all(item.get_label() != "Reconstructed" for item in rendered.axes[0].collections)
         finally:
             plt.close(rendered)
         output = tmp_path / "differential"
@@ -205,7 +206,8 @@ def test_original_row_ids_survive_sort_filter_apply_and_project_reopen(win, app,
             win.project.staging.cleanup()
 
 
-def test_processing_dialog_suggests_5_mv_and_allows_presets(app):
+def test_processing_dialog_shares_fixed_point_and_interval_settings(app):
+    from PySide6.QtWidgets import QCheckBox
     from electrochem.studio.differential_controls import edit_differential
     from electrochem.studio.model import DifferentialSettings
 
@@ -214,20 +216,20 @@ def test_processing_dialog_suggests_5_mv_and_allows_presets(app):
     def configure():
         dialog = app.activeModalWidget()
         try:
-            method, presets, *_ = dialog.findChildren(QComboBox)
-            bin_width, gap, *_ = dialog.findChildren(QDoubleSpinBox)
-            assert not gap.isEnabled()
-            method.setCurrentIndex(method.findData("linear"))
-            shown.append(bin_width.value())
+            method, presets, spacing, *_ = dialog.findChildren(QComboBox)
+            assert method.count() == 2
+            method.setCurrentIndex(method.findData("qv"))
+            spacing.setCurrentIndex(spacing.findData("interval"))
             presets.activated.emit(presets.findData(2))
-            gap.setValue(8)
-            buttons = dialog.findChild(QDialogButtonBox)
-            buttons.button(QDialogButtonBox.Ok).click()
+            toggle = next(box for box in dialog.findChildren(QCheckBox) if box.text().startswith("Review short"))
+            toggle.setChecked(True)
+            shown.append(toggle.isVisible())
+            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).click()
         finally:
             if dialog.isVisible():
                 dialog.reject()
 
     QTimer.singleShot(0, configure)
     result = edit_differential(None, DifferentialSettings())
-    assert shown == [5]
-    assert result == DifferentialSettings(bin_mV=2, method="linear", max_gap_mV=8)
+    assert shown == [True]
+    assert result == DifferentialSettings(bin_mV=2, method="qv", spacing="interval", auto_clean=True)

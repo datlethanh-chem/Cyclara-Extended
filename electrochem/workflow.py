@@ -21,6 +21,10 @@ import os
 import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from io import StringIO
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import numpy as np
 
 from . import CREDIT, __version__, citation, differential, methods_text, origin_export, plotting
 from .cleaning import exclude_voltage
@@ -288,6 +292,11 @@ class Run:
         curves, withheld = self.dqde_and_withheld(cycles)
         return differential.plateau_analysis(curves, window_mV=self.peak_pair_window_mV, withheld=withheld)
 
+    def ica_voltage_review(self):
+        if not isinstance(self.interpolation, differential.LinearInterpolation) or not self.interpolation.auto_clean:
+            return ()
+        return tuple(point for _, cv in self.dqde_curves(self.all_cycles) for point in cv.voltage_noise)
+
     def evolution_grids(self, cycles=None) -> list:
         """The charge and discharge evolution grids (differential.evolution_grid), every cycle by default."""
         curves = self.dqde_curves(self.all_cycles if cycles is None else cycles)
@@ -382,14 +391,21 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
     available = [p.index for p in seg.pairs]
     selected = [c for c in wanted if c in available] or available[:5]
     run = Run(loaded, replace(s), seg, an, selected, dqde_mv, warnings, tab, interpolation)
-    if same_source and interpolation is not None and previous_run.interpolation == interpolation and previous_run.dqde_mv == dqde_mv:
-        changed = sorted(previous_run.tab.excluded_voltage_rows ^ excluded_voltage_rows)
+    previous = previous_run.interpolation if same_source else None
+    override_changes = set()
+    matching_method = previous == interpolation
+    if isinstance(previous, differential.LinearInterpolation) and isinstance(interpolation, differential.LinearInterpolation):
+        matching_method = replace(previous, keep_rows=()) == replace(interpolation, keep_rows=())
+        override_changes = set(previous.keep_rows) ^ set(interpolation.keep_rows)
+    if same_source and interpolation is not None and matching_method and previous_run.dqde_mv == dqde_mv:
+        changed = sorted((previous_run.tab.excluded_voltage_rows ^ excluded_voltage_rows) | override_changes)
         untouched = set()
         for branch in seg.branches:
             index = bisect_left(changed, branch.start)
             if index == len(changed) or changed[index] > branch.end:
                 untouched.add(branch.index)
-        run._curve_cache = {key: cv for key, cv in previous_run._curve_cache.copy().items() if key[1] in untouched}
+        run._curve_cache = {(*key[:3], interpolation): cv for key, cv in previous_run._curve_cache.copy().items()
+                            if key[1] in untouched}
         run._cached_grid_points = sum(len(cv.voltage_V) for cv in run._curve_cache.values() if cv is not None)
     if interpolation is not None:
         run.plateaus()
@@ -397,14 +413,58 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
 
 
 # ---------------------------------------------------------------- exporting
+def _write_record_rows(handle, records):
+    records = iter(records)
+    first = next(records, None)
+    if first is not None:
+        writer = csv.DictWriter(handle, fieldnames=list(first))
+        writer.writeheader()
+        writer.writerow(first)
+        writer.writerows(records)
+
+
 def write_csv(path, records):
-    if not records:
-        Path(path).write_text("")
-        return
-    with open(path, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(records[0].keys()))
-        w.writeheader()
-        w.writerows(records)
+    with open(path, "w", newline="") as handle:
+        _write_record_rows(handle, records)
+
+
+def ica_measurement_rows(run, curves):
+    """Original voltage and uncompressed transferred capacity beside each ICA decision."""
+    original = with_potential(run.loaded.tab, run.settings.potential_role)
+    branches = {branch.index: branch for branch in run.seg.branches}
+    for cycle, cv in curves:
+        branch = branches[cv.branch]
+        capacity = plotting.capacity_basis(cumulative_charge(run.tab, run.seg, branch, run.settings.use_instrument_dq),
+                                           run.settings)
+        review = {point.row: point for point in cv.voltage_noise}
+        for row in range(branch.start, branch.end + 1):
+            voltage = original.e[row]
+            point = review.get(row)
+            status, reason = "retained", ""
+            if row in run.tab.excluded_voltage_rows:
+                status, reason = "excluded", "Manual voltage exclusion"
+            elif point is not None:
+                status, reason = ("excluded" if point.excluded else "retained by override"), point.reason
+            elif original.mode is not None and original.mode[row] in (2, 3):
+                status, reason = "outside ICA", "Constant voltage or rest"
+            elif not np.isfinite(voltage):
+                status, reason = "outside ICA", "Missing measured voltage"
+            yield {"cycle": cycle, "branch": cv.direction, "measurement_id": row + 1,
+                   "voltage_V": voltage if np.isfinite(voltage) else "", "capacity": capacity[row - branch.start],
+                   "capacity_unit": cv.capacity_unit, "status": status, "reason": reason}
+
+
+def export_ica_review(path, run, curves, interpolation, interval_mV):
+    """Write the input measurements and resulting Q(V)/dQ/dV to a single ZIP."""
+    with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+        for name, rows in (
+            ("ica_voltage_review.csv", ica_measurement_rows(run, curves)),
+            ("interpolated_voltage_capacity.csv",
+             (row for _, cv in curves for row in differential.resampled_rows(cv, interpolation, interval_mV))),
+        ):
+            output = StringIO()
+            _write_record_rows(output, rows)
+            archive.writestr(name, output.getvalue())
 
 
 def curve_rows(tab, seg, s, selected):
@@ -629,6 +689,8 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
         if isinstance(run.interpolation, differential.OriginInterpolation):
             write_csv(out / "interpolated_voltage_capacity.csv",
                       [row for cycle, cv in dq_objs for row in differential.resampled_rows(cv, run.interpolation, run.dqde_mv)])
+        if isinstance(run.interpolation, differential.LinearInterpolation):
+            write_csv(out / "ica_voltage_review.csv", ica_measurement_rows(run, dq_objs))
         write_csv(out / "dqde_peaks.csv", plateaus.peak_rows())        # every cycle: presence needs them all
         write_csv(out / "dqde_pairs.csv", plateaus.pair_rows())
         evo = run.all_cycles if o.evolution_cycles == "all" else selected

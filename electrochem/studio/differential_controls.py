@@ -15,11 +15,14 @@ def edit_differential(parent, current, record=None):
     dialog.setWindowTitle("Differential capacity processing")
     form = QFormLayout(dialog)
     method = QComboBox()
-    method.addItem("Existing method · preserve cleaning gaps", "existing")
-    method.addItem("Linear Q(V) in measurement order", "linear")
-    method.addItem("Linear interpolation (Origin-style)", "origin")
-    method.setCurrentIndex(method.findData(current.method))
+    method.addItem("Original Cyclara (Legacy)", "existing")
+    method.addItem("Linear Q(V) interpolation", "qv")
+    method.setCurrentIndex(method.findData("existing" if current.method == "existing" else "qv"))
     form.addRow("Calculation method", method)
+    historical = current.method in {"linear", "origin"}
+    compatibility = QCheckBox("Keep this project’s previous interpolation")
+    compatibility.setChecked(historical)
+    form.addRow(compatibility)
 
     interval = QDoubleSpinBox()
     interval.setDecimals(3)
@@ -43,12 +46,15 @@ def edit_differential(parent, current, record=None):
     count = QSpinBox()
     count.setRange(1, 1000)
     count.setValue(current.max_excluded)
+    conservative = QCheckBox("Use conservative gap limits (advanced)")
+    conservative.setChecked(current.conservative)
+    form.addRow(conservative)
     form.addRow("Maximum cleaning gap (mV)", gap)
     form.addRow("Maximum consecutive excluded rows", count)
     spacing = QComboBox()
     spacing.addItem("Number of points", "points")
     spacing.addItem("Voltage interval", "interval")
-    spacing.setCurrentIndex(spacing.findData(current.spacing))
+    spacing.setCurrentIndex(spacing.findData("interval" if current.method == "linear" else current.spacing))
     form.addRow("Generate voltage grid by", spacing)
     points = QSpinBox()
     points.setRange(3, 100_001)
@@ -80,6 +86,14 @@ def edit_differential(parent, current, record=None):
 
     lower, auto_lo, lo = voltage_limit("X minimum (V)", current.minimum_V)
     upper, auto_hi, hi = voltage_limit("X maximum (V)", current.maximum_V)
+    auto_clean = QCheckBox("Review short voltage excursions automatically")
+    auto_clean.setChecked(current.auto_clean)
+    tolerance = QDoubleSpinBox()
+    tolerance.setDecimals(3)
+    tolerance.setRange(.01, 100.)
+    tolerance.setValue(current.tolerance_mV)
+    form.addRow(auto_clean)
+    form.addRow("Voltage reversal tolerance (mV)", tolerance)
     note = QLabel("Gap width is measured between the retained points on either side. "
                   "Reconstructed derivative bins are estimates and can affect peak results.")
     note.setWordWrap(True)
@@ -99,29 +113,42 @@ def edit_differential(parent, current, record=None):
     preview.setEnabled(pair is not None)
     form.addRow(buttons)
     result = None
+    kept_rows = set(current.keep_rows)
 
-    def update(change=False):
-        linear = method.currentData() == "linear"
-        origin = method.currentData() == "origin"
-        fixed_points = origin and spacing.currentData() == "points"
+    def selected_method():
+        if method.currentData() == "qv" and historical and compatibility.isChecked():
+            return current.method
+        return method.currentData()
+
+    def update(*_):
+        selected = selected_method()
+        fixed_grid = selected in {"origin", "qv"}
+        modern = selected == "qv"
+        fixed_points = fixed_grid and spacing.currentData() == "points"
+        form.setRowVisible(compatibility, historical and method.currentData() == "qv")
         for row in (spacing, lower, upper):
-            form.setRowVisible(row, origin)
+            form.setRowVisible(row, fixed_grid)
         form.setRowVisible(point_row, fixed_points)
         form.setRowVisible(grid, not fixed_points)
-        form.setRowVisible(gap, not origin)
-        form.setRowVisible(count, not origin)
-        gap.setEnabled(linear)
-        count.setEnabled(linear and gap.value() > 0)
-        if linear and change and current.method == "existing" and interval.value() == current.bin_mV:
-            interval.setValue(5.)
+        form.setRowVisible(conservative, modern)
+        use_gap_limits = selected == "linear" or modern and conservative.isChecked()
+        for row in (gap, count):
+            form.setRowVisible(row, use_gap_limits)
+            row.setEnabled(use_gap_limits)
+        count.setEnabled(use_gap_limits and gap.value() > 0)
+        form.setRowVisible(auto_clean, modern)
+        form.setRowVisible(tolerance, modern)
+        tolerance.setEnabled(modern and auto_clean.isChecked())
 
     def proposed():
         try:
-            return replace(current, method=method.currentData(), bin_mV=interval.value(),
+            return replace(current, method=selected_method(), bin_mV=interval.value(),
                            max_gap_mV=gap.value(), max_excluded=count.value(),
-                           spacing=spacing.currentData(), points=points.value(),
-                           minimum_V=None if auto_lo.isChecked() else lo.value(),
-                           maximum_V=None if auto_hi.isChecked() else hi.value())
+                           spacing=spacing.currentData() if selected_method() in {"qv", "origin"} else current.spacing,
+                           points=points.value(), minimum_V=None if auto_lo.isChecked() else lo.value(),
+                           maximum_V=None if auto_hi.isChecked() else hi.value(),
+                           auto_clean=auto_clean.isChecked(), tolerance_mV=tolerance.value(),
+                           conservative=conservative.isChecked(), keep_rows=tuple(sorted(kept_rows)))
         except ValueError as exc:
             error.setText(str(exc))
             return None
@@ -138,13 +165,22 @@ def edit_differential(parent, current, record=None):
             window = QDialog(dialog)
             window.setWindowTitle(f"Processing preview · cycle {pair.index}")
             window.resize(760, 570)
-            add_preview(QVBoxLayout(window), run, pair, settings.bin_mV, settings.interpolation)
+
+            def review(choices):
+                for row, keep in choices.items():
+                    if keep:
+                        kept_rows.add(row)
+                    else:
+                        kept_rows.discard(row)
+                window.accept()
+
+            add_preview(QVBoxLayout(window), run, pair, settings.bin_mV, settings.interpolation, on_review=review)
             window.exec()
 
-    method.currentIndexChanged.connect(lambda _: update(True))
-    spacing.currentIndexChanged.connect(lambda _: update())
+    for signal in (method.currentIndexChanged, spacing.currentIndexChanged, compatibility.toggled, conservative.toggled,
+                   gap.valueChanged, auto_clean.toggled):
+        signal.connect(update)
     preview.clicked.connect(show_preview)
-    gap.valueChanged.connect(lambda _: update())
     buttons.accepted.connect(save)
     buttons.rejected.connect(dialog.reject)
     update()

@@ -178,17 +178,21 @@ class ProjectUI:
             profile = rec.import_mapping
             # LANHE's native reader reports its provenance in the same metadata slot as user mappings.
             mapping = project.ImportProfile.model_validate(profile) if profile and "bindings" in profile else None
+            run = rec.valid_run()
+            review = ([project.IcaVoltageDecision(**asdict(point)) for point in run.ica_voltage_review()]
+                      if run is not None else [])
             datasets.append(project.Dataset(
                 dataset_id=UUID(rec.dataset_id), source=asset, sidecar=sidecar, mapping=mapping,
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
+                ica_voltage_review=review,
                 composition=rec.composition, profile_axes=rec.profile_axes, plot_appearance=rec.plot_appearance,
                 explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
                 voltage_exclusions=sorted(rec.voltage_exclusions),
                 draft_voltage_exclusions=(sorted(rec.draft_voltage_exclusions)
                                           if rec.draft_voltage_exclusions != rec.voltage_exclusions else None),
-                potential_column=rec.valid_run().tab.labels.get("potential") if rec.valid_run() else None,
+                potential_column=run.tab.labels.get("potential") if run is not None else None,
             ))
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None
         return project.Manifest(datasets=datasets, comparison=self._live_study(), comparisons=self.comparisons,

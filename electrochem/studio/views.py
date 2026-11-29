@@ -585,6 +585,18 @@ class DifferentialView(View):
         origin = any(cv.origin_style for _, cv in curves)
         grid_description = ("Uniform Q(V) grid per branch" if origin else f"Capacity interpolated on a {run.dqde_mv:g} mV grid")
         diagnostics = list(dict.fromkeys(reason for _, cv in curves for reason in cv.diagnostics))
+        reviewed = [(c, cv) for c, cv in curves if cv.eligible_voltage_rows]
+        if reviewed:
+            details = [f"Cycle {c} {cv.direction}: {reason}" for c, cv in reviewed for reason in cv.diagnostics]
+            self.note.setToolTip("\n".join(details))
+            diagnostics = []
+            if details:
+                exclusions = sum(point.excluded for _, cv in reviewed for point in cv.voltage_noise)
+                if getattr(run.interpolation, "auto_clean", False):
+                    diagnostics.append(f"{exclusions} automatic ICA exclusions across the displayed branches.")
+                diagnostics.append("Hover for processing details. Open Processing preview to review points.")
+        else:
+            self.note.setToolTip("")
         self.set_note([] if self.compact else
                       [f"{grid_description}; constant-voltage stages excluded; "
                        + ("open circles mark reconstructed bins. Gaps indicate insufficient support."

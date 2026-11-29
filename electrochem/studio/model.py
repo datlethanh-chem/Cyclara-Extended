@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from .plot_edit import PlotAppearance
 from ..composition import Composition, ProfileAxes
-from ..differential import Interpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
+from ..differential import Interpolation, LinearInterpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
 
@@ -172,18 +172,30 @@ class DifferentialSettings:
     points: int = 200
     minimum_V: float | None = None
     maximum_V: float | None = None
+    auto_clean: bool = False
+    tolerance_mV: float = 0.5
+    conservative: bool = False
+    keep_rows: tuple[int, ...] = ()
 
     @property
     def interpolation(self):
+        if self.method == "qv":
+            return LinearInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V,
+                                       self.auto_clean, self.tolerance_mV, self.conservative,
+                                       self.max_gap_mV, self.max_excluded, self.keep_rows if self.auto_clean else ())
         if self.method == "origin":
             return OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
         return Interpolation(self.max_gap_mV, self.max_excluded) if self.method == "linear" else None
 
     def __post_init__(self):
-        if self.method not in {"existing", "linear", "origin"}:
+        if self.method not in {"existing", "linear", "origin", "qv"}:
             raise ValueError("Unknown differential capacity method")
         Interpolation(self.max_gap_mV, self.max_excluded)
         OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
+        keep = tuple(sorted(set(self.keep_rows)))
+        object.__setattr__(self, "keep_rows", keep)
+        if self.method == "qv":
+            self.interpolation  # validate the opt-in processing settings
         if self.method != "existing" and not 0.1 <= self.bin_mV <= 1000:
             raise ValueError("The linear voltage grid must be between 0.1 and 1000 mV")
         for value in (self.bin_mV, self.peak_pair_window_mV):

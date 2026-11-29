@@ -74,13 +74,23 @@ class ScientificAnswers(Model):
 class Processing(Model):
     bin_mV: Positive
     peak_pair_window_mV: Positive
-    method: Literal["existing", "linear", "origin"] = "existing"
+    method: Literal["existing", "linear", "origin", "qv"] = "existing"
     max_gap_mV: Annotated[float, Field(ge=0, le=1000, allow_inf_nan=False)] = 0.0
     max_excluded: Annotated[int, Field(ge=1, le=1000)] = 3
     spacing: Literal["points", "interval"] = "points"
     points: Annotated[int, Field(ge=3, le=100_001)] = 200
     minimum_V: Annotated[float, Field(allow_inf_nan=False)] | None = None
     maximum_V: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    auto_clean: StrictBool = False
+    tolerance_mV: Annotated[float, Field(ge=0.01, le=100, allow_inf_nan=False)] = 0.5
+    conservative: StrictBool = False
+    keep_rows: tuple[Annotated[int, Field(ge=0)], ...] = ()
+
+
+class IcaVoltageDecision(Model):
+    row: Annotated[int, Field(ge=0)]
+    reason: Literal["Isolated voltage spike", "Isolated voltage dip", "Short voltage excursion"]
+    excluded: StrictBool
 
 
 class Dataset(Model):
@@ -93,6 +103,7 @@ class Dataset(Model):
     default_color: Color
     answers: ScientificAnswers
     differential: Processing
+    ica_voltage_review: list[IcaVoltageDecision] = Field(default_factory=list)
     composition: Composition | None = None
     profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
     cycles: str
@@ -408,7 +419,9 @@ def load_archive(path: Path):
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions
                     rec.draft_voltage_exclusions = rec.voltage_exclusions if draft is None else frozenset(draft)
-                    if any(row >= loaded.tab.n for row in rec.voltage_exclusions | rec.draft_voltage_exclusions):
+                    review_rows = {point.row for point in dataset.ica_voltage_review}
+                    if any(row >= loaded.tab.n for row in rec.voltage_exclusions | rec.draft_voltage_exclusions
+                           | set(rec.differential.keep_rows) | review_rows):
                         raise ValueError("A cleaning row is outside the original measurements")
                     rec._cycles_explicit = dataset.explicit_cycles
                     rec.run_settings = rec.effective_settings()
@@ -433,9 +446,13 @@ def load_archive(path: Path):
 
 def signature(rec):
     """Fingerprint scientific inputs independently of presentation and machine paths."""
+    processing = Processing.model_validate(asdict(rec.differential)).model_dump()
+    if rec.differential.method != "qv":
+        for key in ("auto_clean", "tolerance_mV", "conservative", "keep_rows"):
+            del processing[key]  # keep fingerprints of figures created with the historical methods
     inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
                       rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(),
-                      Processing.model_validate(asdict(rec.differential)).model_dump()]
+                      processing]
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json")})
     if rec.voltage_exclusions:

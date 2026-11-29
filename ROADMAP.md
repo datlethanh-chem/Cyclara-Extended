@@ -21,6 +21,8 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 6.3 | Unified plot properties and interactions | Grouped data and palette editing, shared axis and plot properties, flexible cycling plots, and persistent reference lines. |
 | 6.4 | Rate capability and plot usability | Tabbed property editors, configurable replicate SD bands, aligned rate stages and per-cell stage summaries with matching publication and numerical exports. |
 | 6.4.1 | Replicate and rate setup | Direct replicate-group controls, a shared rate protocol generator, per-cell stage editing and rate plot guidance. |
+| 6.4.2 | Replicate clipboard export | Copy mean, sample SD and contributor counts from Comparison. |
+| 6.4.3 | ICA voltage-noise review | Optional local excursion detection, reviewable per-measurement decisions and a shared linear Q(V) grid with legacy project compatibility. |
 | 7 | Advanced electrochemical analysis | Peak tracking, capacity contributions, voltage hysteresis and scientific summary tables. |
 | 8 | Research workflow automation | Analysis templates, batch processing, metadata editing and project recovery. |
 | 9 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, followed by a standalone installer. |
