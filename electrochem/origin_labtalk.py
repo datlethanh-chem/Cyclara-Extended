@@ -167,8 +167,7 @@ def _curve_plot(curve):
     return (201 if marker and line is None else 202 if marker else 200), marker, line
 
 
-def _style_plot(plot, layer, index, style, code, marker, line, *, error_only=False):
-    yield f"range {plot}=[%(cyGraph$)]{layer}!$({index});"
+def _style_plot(plot, index, style, code, marker, line, *, error_only=False):
     yield f"set {plot} -c {_color(style['color'])};"
     if code == 203:
         yield f"set {plot} -pfb {_color(style['color'])};"
@@ -177,7 +176,8 @@ def _style_plot(plot, layer, index, style, code, marker, line, *, error_only=Fal
         yield f"set {plot} -k 0;"
     else:
         if line is not None and code != 201:
-            yield f"set {plot} -l 1; set {plot} -d {line}; set {plot} -w {round(500 * style.get('width', 1.5))};"
+            yield f"set {plot} -d {line};"
+            yield f"set {plot} -w {round(500 * style.get('width', 1.5))};"
         if marker:
             yield f"set {plot} -k {marker}; set {plot} -kf {0 if style.get('filled', True) else 1};"
             yield f"set {plot} -z {style.get('size', 5):.12g};"
@@ -190,7 +190,8 @@ def _style_plot(plot, layer, index, style, code, marker, line, *, error_only=Fal
             if code == 202 and style.get("every", 1) > 1:
                 yield f"set {plot} -skip {style['every']};"
             yield f"set {plot} -paas 1;"
-    yield f"layer.plot$({index}).transparency={round(100 * (1 - style.get('opacity', 1)))};"
+    if style.get("opacity", 1) < 1:
+        yield f"layer.plot$({index}).transparency={round(100 * (1 - style['opacity']))};"
 
 
 def _format_layer(layer, bounds, background=None):
@@ -254,114 +255,172 @@ def _legend(graph, entries):
         yield f'label -al {graph["legend_columns"]};'
 
 
+def _optional(commands):
+    # LabTalk resumes outside a brace block if a command inside it fails.
+    for command in commands:
+        yield f"{{ {command} }}"
+
+
 def _plot_page(page, graphs, sheets, number):
-    graphs = [g for g in graphs if g["make_graph"] and any(
-        c["style"].get("visible", True) or c.get("uncertainty") for c in g["curves"])]
-    if not graphs:
+    graphs = [g for g in graphs if g["make_graph"]]
+    curves, bounds = [], {}
+    layer_keys = []
+    for panel, graph in enumerate(graphs):
+        layer_keys.append((panel, 0))
+        if "right" in graph:
+            layer_keys.append((panel, 1))
+        if "top" in graph:
+            layer_keys.append((panel, 2))
+        for j, curve in enumerate(graph["curves"]):
+            style = curve["style"]
+            key = (panel, curve["layer"])
+            band = curve.get("uncertainty") or {}
+            code, marker, line = _curve_plot(curve)
+            bars = "error" in curve and band.get("sd") == "bars"
+            show = style.get("visible", True)
+            if (show and (marker or line is not None or code == 203)) or bars:
+                columns = [curve["x"], curve["y"]]
+                if bars:
+                    columns.append(curve["error"])
+                curves.append((panel, j, key, columns, code if show else 201, marker, line, not show))
+            if band.get("sd") == "band" and curve.get("band_segments"):
+                bounds[panel, j] = (key, curve, band)
+    if not (curves or bounds):
         return
+
+    # Origin creates layer 1 with the first real plot. Use that layer even if
+    # the first visible trace happens to be on a secondary axis or later panel.
+    first_key = curves[0][2] if curves else next(iter(bounds.values()))[0]
+    layer_keys.remove(first_key)
+    layer_keys.insert(0, first_key)
+    layers = {key: i for i, key in enumerate(layer_keys, 1)}
     yield f'type "Cyclara: building {_text(page["name"])}";'
-    yield "win -t plot line;"
-    yield "cyGraph$=page.name$;"
+
+    count_plots = 0
+
+    def insert(panel, key, columns, code, color, segment=None):
+        nonlocal count_plots
+        count_plots += 1
+        plot = f"cyP{number}_{count_plots}"
+        index = plot + "Index"
+        book = sheets[graphs[panel]["worksheet"]]
+        layer = layers[key]
+        row_range = f"[{segment[0]}:{segment[1]}]" if segment else ""
+        xy = ",".join(f"{col+1}{row_range}" for col in columns)
+        command = f"plotxy iy:=[{book}$]1!({xy}) plot:={code}"
+        if code != 203:
+            command += f" color:={_color(color)}"
+
+        yield f"int {index}=0;"
+        if count_plots == 1:
+            # Start from a known worksheet so a failed plot cannot reuse the
+            # previously active graph. The XY range itself is fully qualified.
+            yield f"win -a %({book}$);"
+            yield "cyBefore$=page.name$;"
+            yield from _optional((command + ";",))
+            yield "cyGraph$=page.name$;"
+            yield 'if ("%(cyGraph$)" != "%(cyBefore$)" && exist(cyGraph$) == 3) {'
+            yield f"  layer -a; layer -c; if (count > 0) {{ {index}=1; }};"
+            yield "};"
+            yield f"if ({index} == 0) {{"
+            yield f'  type "Cyclara: could not start graph {_text(page["name"])}.";'
+            yield "} else {"
+            for level, (frame, axis) in enumerate(layer_keys[1:], 2):
+                parent = layers[frame, 0]
+                if axis == 0 or parent >= level:
+                    command = "layer -n;"
+                else:
+                    kind = "Y" if axis == 1 else "X"
+                    command = f"layer -s {parent}; layer -n {kind};"
+                yield f"  if (page.nLayers == {level-1}) {{ {command} }};"
+        else:
+            # Read the actual index. One XY insertion may also add an error-bar
+            # dataset to the same layer.
+            yield f"if (page.nLayers >= {layer}) {{"
+            yield f"  win -a %(cyGraph$); layer -s {layer}; layer -c; {index}=count+1;"
+            yield f"  {{ {command} ogl:={layer}!; }}"
+            yield f"  win -a %(cyGraph$); layer -s {layer}; layer -c;"
+            yield f"  if (count < {index}) {{ {index}=0; }};"
+            yield "};"
+            yield f'if ({index} == 0) {{ type "Cyclara: could not create plot {count_plots}."; }};'
+        return plot, index
+
+    refs, styles, bands = {}, [], []
+    for panel, j, key, columns, code, marker, line, error_only in curves:
+        style = graphs[panel]["curves"][j]["style"]
+        ref = yield from insert(panel, key, columns, code, style["color"])
+        refs[panel, j] = ref
+        styles.append((key, ref, style, code, marker, line, error_only))
+    for (panel, j), (key, curve, band) in bounds.items():
+        for segment in curve["band_segments"]:
+            high = yield from insert(panel, key, (curve["x"], curve["band_high"]), 200, band["color"], segment)
+            low = yield from insert(panel, key, (curve["x"], curve["band_low"]), 200, band["color"], segment)
+            refs.setdefault((panel, j), high)
+            bands.append((key, high, low, band))
+
+    for level in layers.values():
+        yield f"if (page.nLayers >= {level}) {{ layer -s {level}; layer -a; layer -c; }};"
+    for key, (plot, index), stroke, code, marker, line, error_only in styles:
+        yield f"if ({index} > 0) {{"
+        yield f"layer -s {layers[key]}; layer -c;"
+        yield f"if (count >= {index}) {{"
+        target = "1" if plot == f"cyP{number}_1" else f"$({index})"
+        yield f"range {plot}=!{target};"
+        yield from _optional(_style_plot(plot, index, stroke, code, marker, line, error_only=error_only))
+        yield "}; };"
+    for key, (plot, index), (low, low_index), band in bands:
+        yield f"if ({index} > 0 && {low_index} == {index}+1) {{"
+        yield f"layer -s {layers[key]}; layer -c;"
+        yield f"if (count >= {low_index}) {{"
+        yield f"range {plot}=!$({index}); range {low}=!$({low_index});"
+        edge = {"color": band["color"], "width": .6 if band["boundaries"] else 0}
+        yield from _optional(_style_plot(plot, index, edge, 200, 0, 0))
+        yield from _optional(_style_plot(low, low_index, edge, 200, 0, 0))
+        if not band["boundaries"]:
+            yield f"{{ layer.plot$({low_index}).transparency=100; }}"
+        yield from _optional((
+            f"set {plot} -pf 1; set {plot} -pfv 8; set {plot} -lfp 0; set {plot} -pfn 1;",
+            f"set {plot} -pfb {_color(band['color'])}; set {plot} -paaf 1;",
+            f"layer.plot$({index}).transparency={round(100 * (1 - band['opacity']))};",
+        ))
+        yield "}; };"
+
+    legends = []
+    for panel, graph in enumerate(graphs):
+        entries, groups = [], set()
+        for j, curve in enumerate(graph["curves"]):
+            ref, group = refs.get((panel, j)), curve["legend_group"]
+            if ref is None or group is None or group in groups:
+                continue
+            groups.add(group)
+            _, index = ref
+            label = _text(curve["label"])
+            stroke = curve["style"]
+            _, marker, line = _curve_plot(curve)
+            key = (label, stroke["color"], marker, line, stroke.get("filled"))
+            level = layers[panel, curve["layer"]]
+            entries.append((curve.get("legend_order", 0), key, rf"\l({level}.$({index})) " + label))
+        legends.append(sorted(entries, key=lambda entry: entry[0]))
+
+    yield f"if (page.nLayers == {len(layers)}) {{"
+    yield from _optional(_format_page(page, graphs, layers, legends))
+    yield "};"
+    yield "};"
+
+
+def _format_page(page, graphs, layers, legends):
     yield f'page.label$="{_text(page["name"])}"; page.title=1;'
+    yield "page.connect=0;"
     if page.get("width_mm"):
         yield f"page.width={page['width_mm']/25.4:.12g}*page.resx; page.height={page['height_mm']/25.4:.12g}*page.resy;"
     if "background" in page:
         color = _color(page["background"]) if page["background"] else "0"
         yield f"page.basecolor={color};"
-    yield "page.connect=0;"
-    frames = []
-    next_layer = 1
-    for primary, graph in enumerate(graphs):
-        if primary:
-            yield "layer -n;"
-            next_layer += 1
-        layer = next_layer
-        if "right" in graph:
-            yield f"layer -s {layer}; layer -n Y;"
-            next_layer += 1
-        if "top" in graph:
-            yield f"layer -s {layer}; layer -n X;"
-            next_layer += 1
-        frames.append((graph, layer))
+    for panel, (graph, entries) in enumerate(zip(graphs, legends)):
+        layer = layers[panel, 0]
+        right, top_level = layers.get((panel, 1)), layers.get((panel, 2))
+        # Use the actual panel layer numbers, including secondary-only charts.
         yield from _format_layer(layer, graph.get("bounds"), graph.get("background"))
-        if "right" in graph:
-            yield from _format_layer(layer + 1, graph.get("bounds"))
-            yield f"layer.link={layer}; layer.color=0;"
-        if "top" in graph:
-            top = layer + 1 + ("right" in graph)
-            yield from _format_layer(top, graph.get("bounds"))
-            yield "layer.link=0; layer.color=0;"
-
-    count_plots = 0
-
-    def insert(sheet, layer, columns, code, segment=None):
-        nonlocal count_plots
-        count_plots += 1
-        name = f"cyP{number}_{count_plots}"
-        index = name + "Index"
-        # An attached Y-error plot can also consume a plot index. Read the
-        # layer's count before every insertion instead of assuming +1 per XY.
-        yield f"layer -s {layer}; layer -c; int {index}=count+1;"
-        colrange = f"[{segment[0]}:{segment[1]}]" if segment else ""
-        arg = ",".join(f"{col+1}{colrange}" for col in columns)
-        yield f"plotxy iy:=%({sheet})({arg}) plot:={code} rescale:=0 legend:=0 ogl:=[%(cyGraph$)]{layer}!;"
-        yield f"win -a %(cyGraph$); layer -s {layer}; layer -c;"
-        yield f'if (count < {index}) {{ type "Cyclara: could not create plot {count_plots}."; return 0; }};'
-        return name, index
-
-    bands, styles, legends = [], [], []
-    for graph, layer in frames:
-        entries, groups, first_band = [], set(), {}
-        sheet = sheets[graph["worksheet"]]
-        for j, curve in enumerate(graph["curves"]):
-            band = curve.get("uncertainty") or {}
-            if band.get("sd") != "band":
-                continue
-            level = layer + curve["layer"]
-            for segment in curve.get("band_segments", []):
-                high = yield from insert(sheet, level, (curve["x"], curve["band_high"]), 200, segment)
-                low = yield from insert(sheet, level, (curve["x"], curve["band_low"]), 200, segment)
-                bands.append((level, high, low, band))
-                first_band.setdefault(j, high)
-        for j, curve in enumerate(graph["curves"]):
-            stroke, level = curve["style"], layer + curve["layer"]
-            uncertainty = curve.get("uncertainty") or {}
-            ref = first_band.get(j)
-            show = stroke.get("visible", True)
-            bars = "error" in curve and uncertainty.get("sd") == "bars"
-            code, marker, line = _curve_plot(curve)
-            if (show and (marker or line is not None or code == 203)) or bars:
-                columns = [curve["x"], curve["y"]]
-                if bars:
-                    columns.append(curve["error"])
-                ref = yield from insert(sheet, level, columns, code if show else 201)
-                styles.append((level, ref, stroke, code if show else 201, marker, line, not show))
-            key = curve["legend_group"]
-            if ref is not None and key is not None and key not in groups:
-                groups.add(key)
-                _, index = ref
-                label = _text(curve["label"])
-                entries.append((curve.get("legend_order", 0), (label, stroke["color"], marker, line, stroke.get("filled")),
-                                rf"\l({level}.$({index})) " + label))
-        legends.append(sorted(entries, key=lambda entry: entry[0]))
-
-    # The template must finish generating plots and rescaling before the style pass.
-    for level in range(1, next_layer + 1):
-        yield f"layer -s {level}; layer -c; if (count > 1) {{ layer -gu; }}; if (count > 0) {{ layer -a; }};"
-    for level, (plot, index), (low, low_index), band in bands:
-        yield f"layer -s {level};"
-        edge = {"color": band["color"], "width": .6 if band["boundaries"] else 0}
-        yield from _style_plot(plot, level, index, edge, 200, 0, 0)
-        yield from _style_plot(low, level, low_index, edge, 200, 0, 0)
-        if not band["boundaries"]:
-            yield f"layer.plot$({low_index}).transparency=100;"
-        yield f"set {plot} -pf 1; set {plot} -pfv 8; set {plot} -lfp 0; set {plot} -pfn 1;"
-        yield f"set {plot} -pfb {_color(band['color'])}; set {plot} -paaf 1;"
-        yield f"layer.plot$({index}).transparency={round(100 * (1 - band['opacity']))};"
-    for level, (plot, index), stroke, code, marker, line, error_only in styles:
-        yield f"layer -s {level};"
-        yield from _style_plot(plot, level, index, stroke, code, marker, line, error_only=error_only)
-    for (graph, layer), entries in zip(frames, legends):
         yield f"layer -s {layer};"
         if graph.get("grid") is not None:
             value = int(graph["grid"])
@@ -378,16 +437,20 @@ def _plot_page(page, graphs, sheets, number):
         else:
             yield from _legend(graph, [entry for _, _, entry in entries])
         yield from _annotations(graph, graph.get("annotations", []))
-        if "right" in graph:
-            yield f"layer -s {layer+1}; layer.x.showAxes=0; layer.x.showLabels=0;"
+        if right:
+            yield from _format_layer(right, graph.get("bounds"))
+            yield f"layer.link={layer}; layer.color=0;"
+            yield "layer.x.showAxes=0; layer.x.showLabels=0;"
             yield 'label -xb "";'
             yield f"layer.x.from=layer{layer}.x.from; layer.x.to=layer{layer}.x.to;"
             yield from _axis("y", "yr", graph["right"])
             yield "label -r legend;"
             yield from _annotations({}, graph.get("right_annotations", []))
-        if "top" in graph:
+        if top_level:
             top = graph["top"]
-            yield f"layer -s {layer+1+('right' in graph)}; layer.y.showAxes=0; layer.y.showLabels=0;"
+            yield from _format_layer(top_level, graph.get("bounds"))
+            yield "layer.link=0; layer.color=0;"
+            yield "layer.y.showAxes=0; layer.y.showLabels=0;"
             yield 'label -yl "";'
             yield from _axis("x", "xt", top)
             if not top.get("limits"):
@@ -422,14 +485,14 @@ def write(folder, spec):
             tables.setdefault(filename, {"name": (folder / filename).stem.replace("_", " ")})
     lines = ["[Main]", "// Cyclara Origin export. Run in Origin with the CSV folder as argument 1.",
              'if (macro.narg < 1) { type "Pass the CSV folder as argument 1."; return 0; };',
-             'string cyRoot$="%1";', 'string cyFile$, cyGraph$;', 'double cyEnd;',
+             'string cyRoot$="%1";', 'string cyFile$, cyBefore$, cyGraph$;', 'double cyEnd;',
              'type "Cyclara: importing worksheets.";']
     sheets = {}
     for i, (filename, table) in enumerate(tables.items(), 1):
         names, units, comments = _headers(folder / filename)
         if not names:
             continue
-        sheet = sheets[filename] = f"cySheet{i}"
+        sheet = sheets[filename] = f"cyBook{i}"
         lines.extend(("", f'// Worksheet: {filename}', f'cyFile$=cyRoot$+"{filename}";',
                       f'if (exist(cyFile$) < 0) {{ type "Cyclara: cannot find {filename}. Check the CSV folder argument."; return 0; }};',
                       f'newbook name:="{_text(table["name"])}" option:=lname sheet:=1 chkname:=0;',
@@ -437,7 +500,7 @@ def write(folder, spec):
                       'options.FileStruct.Delimiter:=1 options.FileStruct.NumSep:=1 options.Hdr.MainHdrLns:=3 '
                       'options.Hdr.AutoSubHdr:=0 options.Hdr.SubHdrLns:=0 options.Names.AutoNames:=0 '
                       'options.Names.FNameToSht:=0 options.Names.FNameToBk:=0;',
-                      f"range {sheet}=!;"))
+                      f"string {sheet}$=page.name$;"))
         designation = list(table.get("designations", "n"*len(names)))
         for graph in graphs:
             if graph["worksheet"] == filename and "designations" not in graph:

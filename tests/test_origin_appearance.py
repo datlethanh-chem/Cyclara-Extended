@@ -1,6 +1,7 @@
 """Verify LabTalk output from the same figures used for the reference PNGs."""
 import csv
 import json
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -27,7 +28,7 @@ def reference_packages(root):
                     symbol=symbol, size=5 + i, filled=bool(i % 2), every=3,
                     edge_color="#8B4726", opacity=.8 if i == 2 else 1.)
                 for i, (trace, draw, line, symbol) in enumerate(zip(profiles,
-                    ("both", "both", "symbol", "line"), ("short-dash", "-.", "none", "custom:1,4"),
+                    ("line", "both", "symbol", "line"), ("short-dash", "-.", "none", "custom:1,4"),
                     ("circle", "diamond", "triangle", "none")))},
         title="Sequential palette", legend="upper left", legend_title="Cell series",
         legend_style=Typography(family="DejaVu Sans", size=9),
@@ -83,11 +84,23 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     assert graph["title"] == "Sequential palette" and graph["legend_title"] == "Cell series"
     assert graph["legend_anchor"] and graph["bounds"]
     assert [curve["style"]["color"] for curve in graph["curves"]] == list(colors)
-    for i, (curve, marker) in enumerate(zip(graph["curves"], (2, 5, 3, None)), 1):
+    books = re.findall(r"options.Names.FNameToBk:=0;\nstring (cyBook\d+)\$=page.name\$;", script)
+    plot_commands = [line for line in script.splitlines() if "plotxy iy:=" in line]
+    assert len(books) == 1 and len(plot_commands) == 4
+    assert "win -t plot" not in script and "rescale:=0" not in script
+    assert "ogl:=" not in plot_commands[0]
+    assert all(" ogl:=1!;" in command for command in plot_commands[1:])
+    assert 'if ("%(cyGraph$)" != "%(cyBefore$)" && exist(cyGraph$) == 3)' in script
+    assert "layer -a; layer -c;" in script
+    for i, (curve, marker) in enumerate(zip(graph["curves"], (None, 5, 3, None)), 1):
         alias = f"cyP1_{i}"
         block = script[script.index(f"range {alias}="):].split("layer -s", 1)[0]
         color = "color(" + ",".join(str(x) for x in bytes.fromhex(curve["style"]["color"][1:])) + ")"
-        assert f"range {alias}=[%(cyGraph$)]1!$({alias}Index);" in block
+        xy = f'{curve["x"]+1},{curve["y"]+1}'
+        code = (200, 202, 201, 200)[i-1]
+        assert f"[{books[0]}$]1!({xy}) plot:={code} color:={color}" in plot_commands[i-1]
+        target = "1" if i == 1 else f"$({alias}Index)"
+        assert f"if (count >= {alias}Index) {{\nrange {alias}=!{target};" in script
         assert f"set {alias} -c {color};" in block
         if marker:
             assert f"-k {marker};" in block and f"-kf {0 if i == 2 else 1};" in block
@@ -113,7 +126,9 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     assert ce["layer"] == 1 and "layer -n Y;" in script
     assert 'Coulombic efficiency";' in script and "legend" in script
     assert script.count("-pfv 8;") == 2 and script.count("transparency=65;") == 2
-    assert "range cyP1_6=[%(cyGraph$)]2!" in script
+    assert f'1!({ce["x"]+1},{ce["y"]+1})' in next(
+        line for line in script.splitlines() if "plotxy" in line and "ogl:=2!" in line)
+    assert "range cyP1_2=!$(cyP1_2Index);" in script
     assert 'label -yr "Coulombic efficiency (%)";' in script
     with (folder / graph["worksheet"]).open(encoding="utf-8-sig", newline="") as file:
         rows = list(csv.reader(file))[3:]
@@ -125,7 +140,8 @@ def test_publication_styles_band_and_layout_follow_effective_artists(tmp_path):
     page, = spec["pages"]
     left, right = spec["graphs"]
     assert page["shared_legend"] and page["graphs"] == [left["worksheet"], right["worksheet"]]
-    assert left["bounds"][0] < right["bounds"][0] and script.count("win -t plot line;") == 1
-    assert "layer -n;" in script and "ogl:=[%(cyGraph$)]2!" in script
+    assert left["bounds"][0] < right["bounds"][0]
+    assert sum("ogl:=" not in line for line in script.splitlines() if "plotxy iy:=" in line) == 1
+    assert "layer -n;" in script and "[cyBook2$]1!(" in script and "ogl:=2!" in script
     assert script.count(' -n legend "') == 1
     assert (folder.parent / "Cyclara reference.png").stat().st_size > 1000
