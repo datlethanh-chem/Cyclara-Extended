@@ -827,8 +827,10 @@ class MainWindow(QMainWindow):
         evolution = next(view for view in self.views if isinstance(view, EvolutionView))
         evolution.peakResultsChanged.connect(self.results.set_peak_rows)
         evolution.peakSelected.connect(self.results.show_peak)
+        evolution.regionResultsChanged.connect(self.results.regions.set_rows)
         self.results.bar.currentChanged.connect(
-            lambda index: evolution.tracking.update_results() if index == self.results.peak_tab else None)
+            lambda index: evolution.tracking.update_results() if index == self.results.peak_tab else
+            evolution.regions.update_results() if index == self.results.region_tab else None)
         self.results.peaks.rowActivated.connect(lambda row: self._show_tracked_peak(evolution, row))
         self.results.peakCorrection.connect(evolution.tracking.correct)
         self.results.cycleActivated.connect(self.set_focus_cycle)
@@ -2237,9 +2239,10 @@ class MainWindow(QMainWindow):
 
     def open_native_publication(self, kind):
         from .native_publication import GROUPS
-        if kind in {"waterfall", "peak_tracking"}:
+        if kind in {"waterfall", "peak_tracking", "capacity_regions"}:
             view = next(view for view in self.views if isinstance(view, EvolutionView))
-            settings = view.waterfall_settings() if kind == "waterfall" else view.peak_settings()
+            settings = {"waterfall": view.waterfall_settings, "peak_tracking": view.peak_settings,
+                        "capacity_regions": view.region_settings}[kind]()
             if settings is not None:
                 from .comparison import collect
                 self._open_publication_snapshot(collect(self.records, settings), settings)
@@ -2260,6 +2263,9 @@ class MainWindow(QMainWindow):
 
     def _comparison_figure(self):
         data = self.comparison.data()
+        if data.plot == "capacity_regions":
+            self._open_publication_snapshot(data, self.comparison.settings)
+            return
         if data.series:
             self.project.leave_figure()
             self.studio.publication_styles.pop("comparison:0", None)
@@ -2273,6 +2279,10 @@ class MainWindow(QMainWindow):
         self._open_publication_snapshot(view.data(), settings)
 
     def _open_publication_snapshot(self, data, settings):
+        if data.plot == "capacity_regions":
+            region_definitions = {rec.dataset_id: settings.region_definitions.get(rec.dataset_id, rec.capacity_regions)
+                                  for rec in self.records if rec.dataset_id in settings.members}
+            settings = replace(settings, region_definitions=region_definitions)
         if data.series:
             self.project.leave_figure()
             self.studio.publication_styles.pop("comparison:0", None)

@@ -387,6 +387,17 @@ class Results(QWidget):
         peak_layout.addLayout(tools)
         peak_layout.addWidget(self.peaks, 1)
         self.peak_tab = self.addTab(panel, "Peak tracking")
+        region_panel = QWidget()
+        region_layout = QVBoxLayout(region_panel)
+        region_layout.setContentsMargins(0, 0, 0, 0)
+        export_regions = QPushButton("Export CSV…")
+        export_regions.clicked.connect(lambda: self._export_rows(self.regions, "capacity_regions.csv", "Capacity regions"))
+        region_layout.addWidget(export_regions, 0, Qt.AlignLeft)
+        self.regions = Table()
+        self.regions.setAccessibleName("Capacity regions")
+        self.regions.set_placeholder("Configure regions in dQ/dV Evolution to see their capacity contributions.")
+        region_layout.addWidget(self.regions, 1)
+        self.region_tab = self.addTab(region_panel, "Capacity regions")
         self.cycles.rowActivated.connect(lambda row: self.cycleActivated.emit(int(row["cycle"])))
         self.cycles.setAccessibleName("Cycles table")
         self.branches.setAccessibleName("Branches table")
@@ -398,18 +409,21 @@ class Results(QWidget):
             self.peakCorrection.emit(self.peaks.model_.rows[index.row()], action)
 
     def _export_peaks(self):
-        rows = self.peaks.model_.rows
+        self._export_rows(self.peaks, "peak_tracking.csv", "Peak tracking")
+
+    def _export_rows(self, table, filename, title):
+        rows = table.model_.rows
         if not rows:
             return
         from pathlib import Path
         from .quantitative import write_rows
 
-        path, _ = QFileDialog.getSaveFileName(self, "Export peak tracking", "peak_tracking.csv", "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, f"Export {title.lower()}", filename, "CSV (*.csv)")
         if path:
             try:
                 write_rows(Path(path), rows)
             except OSError as exc:
-                QMessageBox.warning(self, "Peak tracking export failed", str(exc))
+                QMessageBox.warning(self, f"{title} export failed", str(exc))
 
     def set_peak_rows(self, rows):
         idx = self.peaks.proxy.mapToSource(self.peaks.currentIndex())

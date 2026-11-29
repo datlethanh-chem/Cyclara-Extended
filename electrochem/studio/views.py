@@ -983,6 +983,7 @@ class EvolutionView(View):
     title = "dQ/dV Evolution"
     configurationChanged = Signal()
     peakResultsChanged = Signal(list)
+    regionResultsChanged = Signal(list)
     peakSelected = Signal(dict)
 
     def __init__(self, parent=None):
@@ -1052,10 +1053,14 @@ class EvolutionView(View):
         from .peak_controls import PeakControls
         self.tracking = PeakControls(self)
         lay.addWidget(self.tracking.controls)
+        from .region_controls import RegionControls
+        self.regions = RegionControls(self)
+        lay.addWidget(self.regions.controls)
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self.plot)
         split.addWidget(self.tracking.plot)
-        split.setSizes([600, 420])
+        split.addWidget(self.regions.view)
+        split.setSizes([600, 420, 420])
         lay.addWidget(split, 1)
         self.plot.scene().sigMouseClicked.connect(self._click)
         self.image = pg.ImageItem()
@@ -1081,6 +1086,8 @@ class EvolutionView(View):
             self.tracking.pick.setChecked(False)
             self.tracking._cache_key = None
             self.peakResultsChanged.emit([])
+            self.regions._key = None
+            self.regionResultsChanged.emit([])
         if rec is not None:
             with QSignalBlocker(self.map_palette):
                 self.map_palette.select(rec.plot_appearance.get("dqde_map", PlotAppearance()).map_palette)
@@ -1091,6 +1098,20 @@ class EvolutionView(View):
 
     def peak_settings(self):
         return self.tracking.settings()
+
+    def region_settings(self):
+        return self.regions.settings()
+
+    def _refresh_secondary(self):
+        self.tracking.refresh()
+        self.regions.refresh()
+
+    def _unavailable_evolution(self, message):
+        self.set_empty(message)
+        self.body.show()
+        self.plot.hide()
+        self._show_cbar(False)
+        self._refresh_secondary()
 
     def _edit_cycle_labels(self):
         initial = "\n".join(f"{cycle}={label}" for cycle, label in self._cycle_labels.items())
@@ -1184,6 +1205,7 @@ class EvolutionView(View):
 
     def redraw(self):
         pi = self.plot.getPlotItem()
+        self.plot.show()
         pi.clear()
         self._points = []
         self._drawn = []
@@ -1192,10 +1214,10 @@ class EvolutionView(View):
         rec = self.rec
         if not rec or not rec.run:
             self.set_note([])
-            self.tracking.refresh()
+            self._refresh_secondary()
             return
         if rec.valid_run() is None:
-            self.tracking.refresh()
+            self._refresh_secondary()
         if not self.isVisible() and self._cache_run is not rec.run:
             self._dirty = True                 # every cycle's curve is computed only when the view is shown
             return
@@ -1203,9 +1225,7 @@ class EvolutionView(View):
         run, s, tab = rec.run, rec.run.settings, rec.run.tab
         if not run.seg.pairs:
             self.set_note([])
-            self.set_empty(NO_CYCLES)
-            self._show_cbar(False)
-            self.tracking.refresh()
+            self._unavailable_evolution(NO_CYCLES)
             return
         direction = self.direction.currentData()
         sym = "V" if s.terminal_voltage else "E"
@@ -1222,9 +1242,7 @@ class EvolutionView(View):
             g = self.grid_for(run, direction)
             if g is None:
                 self.set_note([])
-                self.set_empty(f"No {direction} branch has a dQ/d{sym} curve.")
-                self._show_cbar(False)
-                self.tracking.refresh()
+                self._unavailable_evolution(f"No {direction} branch has a dQ/d{sym} curve.")
                 return
             self.set_empty(None)
             self.grid = g
@@ -1274,8 +1292,7 @@ class EvolutionView(View):
             data = collect([rec], settings) if settings else None
             if data is None or not data.series:
                 self.set_note([])
-                self.set_empty(f"None of the selected cycles has a current {direction} dQ/d{sym} curve.")
-                self.tracking.refresh()
+                self._unavailable_evolution(f"None of the selected cycles has a current {direction} dQ/d{sym} curve.")
                 return
             self.set_empty(None)
             theme.style_plot(self.plot, xlabel=data.xlabel, ylabel=data.ylabel)
@@ -1304,7 +1321,7 @@ class EvolutionView(View):
             self.set_note(data.warnings[:2])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
-        self.tracking.refresh()
+        self._refresh_secondary()
         self.plot_tools.refresh()
 
     def _click(self, ev):

@@ -231,7 +231,7 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
                  "waterfall": data.waterfall.model_dump() if data.waterfall else None,
                  "rate": data.rate.model_dump() if data.rate else None,
                  "statistics": data.appearance.statistics.model_dump(),
-                 "waterfall_ticks": tick_labels(data), "make_graph": options.graphs,
+                 "waterfall_ticks": tick_labels(data), "make_graph": options.graphs and not data.stack_regions,
                  "template": template, "background": data.appearance.background, "grid": data.appearance.grid}
 
         if axes and axes[a].get("legend_style"):
@@ -327,13 +327,20 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
     else:
         for i in range(len(panels)):
             add(i)
-    peak_rows = list(dict.fromkeys(row for panel in panels for row in panel.peak_results))
-    if peak_rows:
-        tables = spec.setdefault("result_tables", [])
-        suffix = "" if not tables else f"_{len(tables) + 1:02d}"
-        path = f"peak_tracking{suffix}.csv"
-        _table(odir / path, [asdict(row) for row in peak_rows], {"fwhm_mV": "mV"})
-        tables.append({"worksheet": path, "name": "Peak tracking"})
+    for kind, field in (("peak_tracking", "peak_results"), ("capacity_regions", "region_results")):
+        rows = list(dict.fromkeys(row for panel in panels for row in getattr(panel, field)))
+        if rows:
+            tables = spec.setdefault("result_tables", [])
+            count = sum(table["worksheet"].startswith(kind) for table in tables)
+            suffix = f"_{count + 1:02d}" if count else ""
+            path = f"{kind}{suffix}.csv"
+            units = {"fwhm_mV": "mV"}
+            if kind == "capacity_regions":
+                capacity_units = {row.capacity_unit for row in rows}
+                if len(capacity_units) == 1:
+                    units["capacity"] = next(iter(capacity_units))
+            _table(odir / path, [asdict(row) for row in rows], units)
+            tables.append({"worksheet": path, "name": kind.replace("_", " ").capitalize()})
     filename.write_text(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     origin_labtalk.write(odir, spec)
     (odir / "build_origin_project.py").write_text(_SCRIPT, encoding="utf-8")
@@ -420,6 +427,8 @@ Origin project files can only be written by Origin, so this folder holds:
                                              pairing, cycles seen) and the charge/discharge pairs
   overview_time.csv                          time, potential, current
   peak_tracking.csv                         tracked peak metrics, units and status
+  capacity_regions.csv                      capacity, branch percent, retention and status
+  Stacked region figures export editable numerical sheets to Origin.
   build_origin_project.py                    builds the graphs and saves <cell>.opju
   build_origin_project.ogs                   builds editable sheets and graphs in Origin
 

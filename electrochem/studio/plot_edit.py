@@ -154,7 +154,8 @@ class GraphicalGroup(Options):
             elif self.increment_by == "cycle" and cycle != "0":
                 unit = dataset, cycle
             elif self.link_branches and branch in {"charge", "discharge"} and plot != "peak_tracking":
-                unit = dataset, plot, cycle
+                track = end.rsplit("-", 1)[0] if plot == "capacity_regions" else ""
+                unit = dataset, plot, cycle, track
             else:
                 unit = key
             positions[key] = indices.setdefault(unit, len(indices))
@@ -263,7 +264,7 @@ def curve_presentation(data, trace):
         marker = ("none" if profile else "circle" if data.plot in {"capacity", "rate"} or trace.branch == "charge" else "square")
     line = options.line
     if line == "default":
-        line = trace.style if profile or trace.sd is not None or data.plot == "peak_tracking" else "none"
+        line = trace.style if profile or trace.sd is not None or data.plot in {"peak_tracking", "capacity_regions"} else "none"
     filled = options.filled if options.filled is not None else (profile or trace.branch != "charge")
     line, marker = drawing(options, line, marker)
     return options, options.color or trace.color, line, SYMBOLS[marker], filled, options.label or trace.legend

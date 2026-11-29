@@ -286,7 +286,8 @@ def _palette_groups(objects, key):
     for obj in objects:
         cell, plot, _, series = obj.key.rsplit("/", 3)
         cycle = 0 if by_cell or obj.cycle is None else obj.cycle
-        track = series if plot == "peak_tracking" and not by_cell else ""
+        track = ((series if plot == "peak_tracking" else series.rsplit("-", 1)[0])
+                 if plot in {"peak_tracking", "capacity_regions"} and not by_cell else "")
         groups.setdefault((cell, cycle, track), []).append(obj)
     positions = {cell: i for i, cell in enumerate(cells)}
     return [groups[k] for k in sorted(groups, key=lambda k: (positions[k[0]], k[1]))]

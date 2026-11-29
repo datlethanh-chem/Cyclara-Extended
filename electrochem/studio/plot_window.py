@@ -80,10 +80,11 @@ class PlotWindow(QMainWindow):
     def _main_settings(self):
         if self.source == "comparison":
             return self.studio.comparison.settings.to_dict()
-        if self.source in {"waterfall", "peak_tracking"}:
+        if self.source in {"waterfall", "peak_tracking", "capacity_regions"}:
             from .views import EvolutionView
             view = next(view for view in self.studio.views if isinstance(view, EvolutionView))
-            settings = view.waterfall_settings() if self.source == "waterfall" else view.peak_settings()
+            settings = {"waterfall": view.waterfall_settings, "peak_tracking": view.peak_settings,
+                        "capacity_regions": view.region_settings}[self.source]()
             return (settings or ComparisonSettings(plot=self.source)).to_dict()
         rec = self.studio.rec
         run = rec.valid_run() if rec else None

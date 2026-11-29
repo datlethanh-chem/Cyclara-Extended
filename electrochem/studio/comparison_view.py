@@ -1,6 +1,6 @@
 """The interactive comparison tab."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from math import isfinite
 
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 
 from ..scientific_text import qt_text
+from .capacity_regions import REGION_METRICS, stacks
 from .panels import Panel
 from . import theme
 from .composition_controls import CompositionTopAxis, configure_axes, edit_axes
@@ -46,11 +47,12 @@ class ComparisonView(QWidget):
 
     compositionRequested = Signal(object)
 
-    def __init__(self, records, undo, active_record, *, detached=False):
+    def __init__(self, records, undo, active_record, *, detached=False, embedded=False):
         super().__init__()
         self.records = records
         self.active_record = active_record
         self.detached = detached
+        self.embedded = embedded
         self.undo = undo
         self.selection = set()
         self.rectangle = None
@@ -168,6 +170,8 @@ class ComparisonView(QWidget):
             ("Rate-stage summary…", lambda: self._results("Rate-stage summary", self.data().stage_summary)),
             ("Measure voltage or capacity…", self._edit_measurement),
             ("Measurement results…", lambda: self._results("Measurement results", self.data().extraction)),
+            ("Capacity region results…", lambda: self._results("Capacity regions",
+                    [asdict(row) for row in self.data().region_results])),
             ("Clear measurement", lambda: self._set_measurement(None)),
             ("Export individual and group values…", lambda: self._export_csv(original=True)),
         ):
@@ -207,9 +211,12 @@ class ComparisonView(QWidget):
         setup = QHBoxLayout()
         self.replicate_button = QPushButton("Replicate groups…")
         self.replicate_button.clicked.connect(self._edit_group)
+        self.region_metric = self._combo(REGION_METRICS)
+        self.region_metric.setAccessibleName("Capacity region result")
+        self.region_metric.currentIndexChanged.connect(self._options_changed)
         self.rate_setup_button = QPushButton("Configure rate stages…")
         self.rate_setup_button.clicked.connect(self._edit_stages)
-        for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric):
+        for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric, self.region_metric):
             setup.addWidget(widget)
         setup.addStretch()
         self.setup_panel = QWidget()
@@ -241,7 +248,11 @@ class ComparisonView(QWidget):
         self._hover_proxy = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=30, slot=self._hover)
         self._selection_item = None
         self._items = {}
+        self._stacks = {}
         self._options_changed()
+        if embedded:
+            for widget in (self.controls_panel, self.cells_panel, self.analysis_panel, self.count):
+                widget.hide()
 
     def _toggle_cells(self, opened):
         if not opened and self.split.sizes()[0] > Panel.extent:
@@ -275,6 +286,8 @@ class ComparisonView(QWidget):
             self.plot_picker.setCurrentIndex(self.plot_picker.findData(settings.plot))
             self.basis.setCurrentIndex(self.basis.findData(settings.normalization))
             self.history.setChecked(settings.complete_history)
+        with QSignalBlocker(self.region_metric):
+            self.region_metric.setCurrentIndex(self.region_metric.findData(settings.region_metric))
         with QSignalBlocker(self.rate_picker), QSignalBlocker(self.rate_metric):
             self.rate_picker.setCurrentIndex(self.rate_picker.findData(settings.rate.mode))
             self.rate_metric.setCurrentIndex(self.rate_metric.findData(settings.rate.metric))
@@ -303,7 +316,7 @@ class ComparisonView(QWidget):
         options.pop("journal")
         options.pop("formats")
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
-                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking) for rec in records))
+                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking, rec.capacity_regions) for rec in records))
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key
@@ -317,6 +330,7 @@ class ComparisonView(QWidget):
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
         if hasattr(self, "rate_picker"):
+            self.settings.region_metric = self.region_metric.currentData()
             self.settings.rate = RateOptions(mode=self.rate_picker.currentData(), metric=self.rate_metric.currentData())
             self._show_rate_controls()
         self.history.setEnabled(self.settings.plot not in CURVES | TIME_PLOTS)
@@ -327,7 +341,8 @@ class ComparisonView(QWidget):
     def _show_rate_controls(self):
         rate = self.settings.plot == "rate"
         supported = self.settings.plot in REPLICATE_PLOTS
-        self.setup_panel.setVisible(supported)
+        self.setup_panel.setVisible(supported and not self.embedded)
+        self.region_metric.setVisible(self.settings.plot == "capacity_regions")
         self.replicate_button.setVisible(supported)
         self.rate_setup_button.setVisible(rate)
         self.rate_picker.setVisible(rate)
@@ -477,6 +492,7 @@ class ComparisonView(QWidget):
         lower = appearance.legend.startswith("lower")
         corner = (int(right), int(lower))
         self.legend.anchor(corner, corner, (-10 if right else 10, -10 if lower else 10))
+        self._stacks = stacked = stacks(data) if data.stack_regions else {}
         for trace in legend_series(data):
             options, color, line, (marker, _), filled, label = curve_presentation(data, trace)
             shade = QColor(color)
@@ -486,6 +502,8 @@ class ComparisonView(QWidget):
             if marker and options.every > 1:
                 symbols = [marker if i % options.every == 0 else None for i in range(len(trace.x))]
             yy = trace.plotted_y
+            if data.stack_regions:
+                pen, symbols = None, None
             edge = QColor(options.edge_color or color)
             edge.setAlphaF(options.opacity)
             connect = connections(trace)
@@ -496,7 +514,12 @@ class ComparisonView(QWidget):
             item = self.plot.plot(trace.x, yy, pen=pen, connect="finite" if connect is None else connect,
                                   symbol=symbols, symbolPen=pg.mkPen(edge, width=options.edge_width), symbolBrush=shade if filled else None,
                                   symbolSize=options.size)
-            if options.draw == "column" and visible:
+            if data.stack_regions:
+                if trace.key in stacked:
+                    x, bottom, heights, width = stacked[trace.key]
+                    self.plot.addItem(pg.BarGraphItem(x=x, y0=bottom, height=heights, width=width,
+                                                      brush=shade, pen=pg.mkPen(edge, width=options.edge_width)))
+            elif options.draw == "column" and visible:
                 good = np.isfinite(trace.x) & np.isfinite(yy)
                 offset = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
                 self.plot.addItem(pg.BarGraphItem(x=trace.x[good] + offset, height=yy[good], width=.36,
@@ -539,6 +562,11 @@ class ComparisonView(QWidget):
         for label, group in legend_groups(data):
             representative = next((t for t in group if visible_curve(data, t)), group[0])
             item = self._items[representative.key]
+            if data.stack_regions:
+                opts, color, *_ = curve_presentation(data, representative)
+                shade = QColor(color)
+                shade.setAlphaF(opts.opacity)
+                item = pg.PlotDataItem([], [], pen=None, symbol="s", symbolBrush=shade, symbolPen=pg.mkPen(shade))
             self._add_legend_entry(item, label, group, appearance.font)
         if branch_legend(data):
             shade = QColor(theme.tokens().ink)
@@ -770,7 +798,8 @@ class ComparisonView(QWidget):
         export = buttons.addButton("Export CSV…", QDialogButtonBox.ActionRole)
 
         def save():
-            name = "rate_stages.csv" if "stage" in rows[0] else "measurements.csv"
+            name = ("rate_stages.csv" if "stage" in rows[0] else "capacity_regions.csv"
+                    if "region_id" in rows[0] else "measurements.csv")
             path, _ = QFileDialog.getSaveFileName(dialog, "Save results", name, "CSV (*.csv)")
             if path:
                 try:
@@ -1079,6 +1108,18 @@ class ComparisonView(QWidget):
         if not view.sceneBoundingRect().contains(scene):
             return None
         point = view.mapSceneToView(scene)
+        if data.stack_regions:
+            for trace in data.series:
+                if trace.key in self._stacks:
+                    x, bottom, height, width = self._stacks[trace.key]
+                    hits = np.flatnonzero((abs(x - point.x()) <= width / 2) &
+                                          (bottom <= point.y()) & (point.y() <= bottom + height))
+                    if hits.size:
+                        cycle = round(x[hits[0]])
+                        index = int(np.searchsorted(trace.x, cycle))
+                        if index < trace.x.size and trace.x[index] == cycle:
+                            return trace, index
+            return None
         dx, dy = map(abs, view.viewPixelSize())
         distance, result = 100.0, None
         if dx <= 0 or dy <= 0:
@@ -1119,7 +1160,7 @@ class ComparisonView(QWidget):
             menu.addAction("Plot appearance…", self._edit_general)
             menu.addAction("Clear selection", self._clear_selection)
             self._reference_menu(menu)
-            if not self.detached:
+            if not self.detached or self.embedded:
                 menu.addAction("Open in Separate Window", self.detachRequested.emit)
             menu.addAction("Copy visible curves as XY columns", self._copy_visible)
             menu.addAction("Focus Plot", self.focusRequested.emit)
@@ -1214,6 +1255,9 @@ class ComparisonView(QWidget):
         self._draw_selection()
 
     def mask_selected(self, exclude):
+        if self.settings.plot == "capacity_regions":
+            self.status.emit("Use the legend to hide region curves. Region results follow the applied scientific cleaning.")
+            return
         updates = {}
         for rec in self.records():
             points = {key for dataset, key in self.selection if dataset == rec.dataset_id}

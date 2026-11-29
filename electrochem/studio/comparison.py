@@ -21,6 +21,7 @@ from ..workflow import parse_cycles
 from .views import ref_text
 from .line_styles import mpl_line
 from .plot_cache import differential_curves
+from .capacity_regions import RegionMetric, RegionResult, RegionSettings
 from .peak_tracking import PeakResult, TrackingSettings
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
@@ -43,9 +44,10 @@ PLOTS = {
     "current_time": "Current vs. time",
     "waterfall": "dQ/dV waterfall",
     "peak_tracking": "Peak tracking",
+    "capacity_regions": "Capacity regions",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
-REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate"}
+REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate", "capacity_regions"}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
 BRANCHES = {"both": ("charge", "discharge"), "charge": ("charge",), "discharge": ("discharge",)}
 CURVES = {"profiles", "differential"}
@@ -83,6 +85,8 @@ class ComparisonSettings:
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
     peak_tracking: TrackingSettings | None = None
+    region_metric: RegionMetric = "capacity"
+    region_definitions: dict[str, RegionSettings] = field(default_factory=dict)
 
     @property
     def appearance_key(self):
@@ -95,6 +99,7 @@ class ComparisonSettings:
         data["waterfall"] = self.waterfall.model_dump()
         data["rate"] = self.rate.model_dump()
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
+        data["region_definitions"] = {key: config.model_dump(mode="json") for key, config in self.region_definitions.items()}
         data["peak_tracking"] = self.peak_tracking.model_dump(mode="json") if self.peak_tracking else None
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
@@ -110,6 +115,7 @@ class ComparisonSettings:
         fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
         if fields.get("peak_tracking") is not None:
             fields["peak_tracking"] = TrackingSettings.model_validate(fields["peak_tracking"])
+        fields["region_definitions"] = {key: RegionSettings.model_validate(config) for key, config in fields.get("region_definitions", {}).items()}
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
             for key, member in fields.get("members", {}).items()
@@ -199,6 +205,9 @@ class ComparisonData:
     waterfall: Waterfall | None = None
     rate: RateOptions | None = None
     peak_results: tuple[PeakResult, ...] = ()
+    region_results: tuple[RegionResult, ...] = ()
+    stack_regions: bool = False
+    nonstackable: frozenset[tuple[str, str]] = frozenset()
 
     @cached_property
     def statistics_available(self):
@@ -262,6 +271,9 @@ def _describe(items):
 
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
+    if options.plot == "capacity_regions":
+        from .capacity_regions import comparison_data
+        return comparison_data(records, options)
     if options.plot == "peak_tracking":
         from .peak_tracking import comparison_data
         return comparison_data(records, options)
@@ -672,10 +684,10 @@ def write_tables(out, data, stem):
         write_csv(out / f"{stem}_replicates.csv", data, original=True)
     write_rows(out / f"{stem}_rate_stages.csv", data.stage_summary)
     write_rows(out / f"{stem}_measurements.csv", data.extraction)
-    if data.peak_results:
-        from dataclasses import asdict
+    from dataclasses import asdict
 
-        write_rows(out / f"{stem}_peak_tracking.csv", [asdict(row) for row in data.peak_results])
+    write_rows(out / f"{stem}_peak_tracking.csv", [asdict(row) for row in data.peak_results])
+    write_rows(out / f"{stem}_capacity_regions.csv", [asdict(row) for row in data.region_results])
     if any(trace.excluded.any() for trace in data.series):
         write_csv(out / f"{stem}_original.csv", data, original=True)
     metadata = {"appearance": data.appearance.model_dump(mode="json"),
@@ -737,13 +749,21 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False):
     labels = {visible.key: label for label, group in legend_groups(data)
               if (visible := next((trace for trace in group if visible_curve(data, trace)
                                    or visible_uncertainty(data, trace)), None))}
+    from .capacity_regions import stacks
+    stacked = stacks(data) if data.stack_regions else {}
     for trace in legend_series(data):
         options, color, line, (_, marker), filled, label = curve_presentation(data, trace)
         visible = visible_curve(data, trace)
         uncertainty = visible_uncertainty(data, trace)
         if not (visible or uncertainty):
             continue
-        if visible and options.draw == "column":
+        if data.stack_regions:
+            if trace.key in stacked:
+                x, bottom, heights, width = stacked[trace.key]
+                ax.bar(x, heights, width=width, bottom=bottom, color=color, alpha=options.opacity,
+                       edgecolor=options.edge_color or color, linewidth=options.edge_width, label=labels.get(trace.key))
+            ax.plot(trace.x, trace.plotted_y, linestyle="None", marker="None", color=color, gid=trace.key)
+        elif visible and options.draw == "column":
             lane = {"charge": -.19, "discharge": .19}.get(trace.branch, 0.)
             ax.bar(trace.x + lane, trace.plotted_y, width=.36, color=color, alpha=options.opacity,
                    edgecolor=options.edge_color or color, linewidth=options.edge_width, label=labels.get(trace.key))

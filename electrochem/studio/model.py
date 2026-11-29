@@ -19,6 +19,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .plot_edit import PlotAppearance
+from .capacity_regions import RegionSettings
 from .peak_tracking import TrackingSettings
 from ..palettes import BASE_CELL_COLORS
 from ..composition import Composition, ProfileAxes
@@ -226,6 +227,7 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     draft_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     peak_tracking: TrackingSettings = field(default_factory=TrackingSettings, kw_only=True)
+    capacity_regions: RegionSettings = field(default_factory=RegionSettings, kw_only=True)
     evolution_mode: str = field(default="waterfall", kw_only=True)
     evolution_branch: str = field(default="charge", kw_only=True)
     automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
