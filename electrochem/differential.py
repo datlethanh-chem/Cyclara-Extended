@@ -548,26 +548,31 @@ def resampled_rows(curve, settings, interval_mV):
         }
 
 
-def _find(c: DqdvCurve, min_prominence_fraction):
-    y = np.abs(c.dqdv)
+def _find(c: DqdvCurve, min_prominence_fraction, *, min_height=0., separation_mV=0., polarity=None):
+    y = np.abs(c.dqdv) if polarity is None else np.maximum(polarity * c.dqdv, 0.)
     if y.size < 5 or not np.isfinite(y).any() or np.nanmax(y) <= 0:
         return np.array([], int), {"prominences": np.array([]), "widths": np.array([])}
-    prominence = min_prominence_fraction * np.nanmax(y)
+    spacing = abs(c.voltage_V[1] - c.voltage_V[0]) * 1000
+    criteria = {"prominence": min_prominence_fraction * np.nanmax(y), "width": 1}
+    if min_height:
+        criteria["height"] = min_height
+    if separation_mV and spacing > 0:
+        criteria["distance"] = max(1, separation_mV / spacing)
     if np.isfinite(y).all():
-        return find_peaks(y, prominence=prominence, width=1)
+        return find_peaks(y, **criteria)
     indices, heights, widths = [], [], []
     for lo, hi in _finite_sections(np.isfinite(y)):
-        found, props = find_peaks(y[lo:hi], prominence=prominence, width=1)
+        found, props = find_peaks(y[lo:hi], **criteria)
         indices.extend(found + lo)
         heights.extend(props["prominences"])
         widths.extend(props["widths"])
     return np.asarray(indices, dtype=int), {"prominences": np.asarray(heights), "widths": np.asarray(widths)}
 
 
-def peak_search(c: DqdvCurve, min_prominence_fraction=MIN_PROMINENCE_FRACTION, max_peaks=MAX_PEAKS):
+def peak_search(c: DqdvCurve, min_prominence_fraction=MIN_PROMINENCE_FRACTION, max_peaks=MAX_PEAKS, **criteria):
     """(peaks, number found before the cap): the `max_peaks` most prominent of the peaks found, in order of
     potential. The number found tells a table whether the cap removed any."""
-    idx, props = _find(c, min_prominence_fraction)
+    idx, props = _find(c, min_prominence_fraction, **criteria)
     order = np.argsort(props["prominences"])[::-1][:max_peaks]
     out = []
     dv = c.voltage_V[1] - c.voltage_V[0] if len(c.voltage_V) > 1 else 0.0

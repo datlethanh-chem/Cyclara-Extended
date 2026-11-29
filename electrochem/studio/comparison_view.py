@@ -303,7 +303,7 @@ class ComparisonView(QWidget):
         options.pop("journal")
         options.pop("formats")
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
-                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition) for rec in records))
+                               rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking) for rec in records))
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key

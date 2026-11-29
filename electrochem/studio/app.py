@@ -261,7 +261,7 @@ class Toast(QFrame):
 
 # ------------------------------------------------------------------ window
 VIEWS = [("Overview", OverviewView), ("Profiles", ProfilesView), ("Capacity", CapacityView),
-         ("dQ/dE", DifferentialView), ("Evolution", EvolutionView), ("Voltage", VoltageView),
+         ("dQ/dE", DifferentialView), ("dQ/dV Evolution", EvolutionView), ("Polarisation", VoltageView),
          ("Data", DataView)]
 VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison", "Data Cleaning"]
 ISSUES = f"{__url__}/issues"
@@ -746,6 +746,7 @@ class MainWindow(QMainWindow):
             w.interaction.changed.connect(self._sync_modes)
             if isinstance(w, EvolutionView):
                 w.configurationChanged.connect(self._refresh_plot_windows)
+                w.configurationChanged.connect(lambda: self.project.changed())
             if hasattr(w, "compositionRequested"):
                 w.compositionRequested.connect(lambda: self._edit_composition())
                 w.profileAxesRequested.connect(self._edit_profile_axes)
@@ -823,6 +824,13 @@ class MainWindow(QMainWindow):
         self.lower = lower
         lo = QVBoxLayout(lower); lo.setContentsMargins(8, 4, 8, 8)
         self.results = Results()
+        evolution = next(view for view in self.views if isinstance(view, EvolutionView))
+        evolution.peakResultsChanged.connect(self.results.set_peak_rows)
+        evolution.peakSelected.connect(self.results.show_peak)
+        self.results.bar.currentChanged.connect(
+            lambda index: evolution.tracking.update_results() if index == self.results.peak_tab else None)
+        self.results.peaks.rowActivated.connect(lambda row: self._show_tracked_peak(evolution, row))
+        self.results.peakCorrection.connect(evolution.tracking.correct)
         self.results.cycleActivated.connect(self.set_focus_cycle)
         self.results.collapsedChanged.connect(self._tables_folded)
         lo.addWidget(self.results)
@@ -2220,16 +2228,23 @@ class MainWindow(QMainWindow):
         if self.comparison.cells_panel.open:
             self.settings.setValue("panels/comparison_height", self.comparison.split.sizes()[0])
 
+    def _show_tracked_peak(self, evolution, row):
+        if self.rec is None or row["dataset_id"] != self.rec.dataset_id:
+            return
+        if self.stack.currentWidget() is not evolution:
+            self.show_view(self.stack.indexOf(evolution))
+        evolution.tracking.select(row)
+
     def open_native_publication(self, kind):
         from .native_publication import GROUPS
-        if kind == "waterfall":
+        if kind in {"waterfall", "peak_tracking"}:
             view = next(view for view in self.views if isinstance(view, EvolutionView))
-            settings = view.waterfall_settings()
+            settings = view.waterfall_settings() if kind == "waterfall" else view.peak_settings()
             if settings is not None:
                 from .comparison import collect
                 self._open_publication_snapshot(collect(self.records, settings), settings)
             return
-        figure = next((name for name, kinds in GROUPS.items() if kind in kinds), None)
+        figure = "dqde_surface" if kind == "dqde_surface" else next((name for name, kinds in GROUPS.items() if kind in kinds), None)
         if figure is not None and self.rec is not None:
             self.project.leave_figure()
             self.studio.show_record(self.rec)

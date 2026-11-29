@@ -16,7 +16,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
-                               QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider)
+                               QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider, QSplitter)
 
 from ..cleaning import retained_voltage_points
 from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
@@ -976,20 +976,25 @@ class EvolutionView(View):
     The map shows differential.evolution_grid of run.dqde_curves(every cycle), the grid figures 6 and 7 and
     dqde_map.csv use; the waterfall draws the selected cycles' own curves, the numbers of dqde_curves.csv.
     Nothing here is recalculated for display: the readout under the cursor gives the stored value."""
-    title = "dQ/dE evolution"
+    title = "dQ/dV Evolution"
     configurationChanged = Signal()
+    peakResultsChanged = Signal(list)
+    peakSelected = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self.body); lay.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
-        self.mode = ReadableCombo(); self.mode.addItem("Colour map", "map"); self.mode.addItem("Waterfall", "waterfall")
+        self.mode = ReadableCombo(); self.mode.addItem("Waterfall", "waterfall"); self.mode.addItem("Colour map", "map")
         self.direction = QComboBox(); self.direction.addItem("Charge", "charge"); self.direction.addItem("Discharge", "discharge")
         for label, combo in (("Show", self.mode), ("Branch", self.direction)):
             lab = QLabel(label); lab.setBuddy(combo)
             combo.setAccessibleName(label)
             combo.currentIndexChanged.connect(self.redraw)
             bar.addWidget(lab); bar.addWidget(combo); bar.addSpacing(12)
+        surface = QPushButton("3D surface…")
+        surface.clicked.connect(lambda: self.publicationRequested.emit("dqde_surface"))
+        bar.addWidget(surface)
         bar.addStretch(1)
         lay.addLayout(bar)
         settings = QHBoxLayout()
@@ -1031,7 +1036,14 @@ class EvolutionView(View):
                        self.cycle_labels.toggled, self.orientation.currentIndexChanged):
             signal.connect(self._stack_changed)
         self.plot = self.new_plot()
-        lay.addWidget(self.plot, 1)
+        from .peak_controls import PeakControls
+        self.tracking = PeakControls(self)
+        lay.addWidget(self.tracking.controls)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self.plot)
+        split.addWidget(self.tracking.plot)
+        split.setSizes([600, 420])
+        lay.addWidget(split, 1)
         self.plot.scene().sigMouseClicked.connect(self._click)
         self.image = pg.ImageItem()
         self.image.setZValue(-5)
@@ -1041,8 +1053,29 @@ class EvolutionView(View):
         self._curves = []
         self._grids = {}
         self._dirty = False
-        self.direction.currentIndexChanged.connect(self.configurationChanged)
-        self.mode.currentIndexChanged.connect(self.configurationChanged)
+        self.direction.currentIndexChanged.connect(self._mode_changed)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+
+    def _mode_changed(self, *_):
+        if self.rec is not None:
+            self.rec.evolution_mode = self.mode.currentData()
+            self.rec.evolution_branch = self.direction.currentData()
+        self.configurationChanged.emit()
+
+    def show_record(self, rec, selected, focus):
+        if rec is not self.rec:
+            self.tracking.selection = None
+            self.tracking.pick.setChecked(False)
+            self.tracking._cache_key = None
+            self.peakResultsChanged.emit([])
+        if rec is not None:
+            with QSignalBlocker(self.mode), QSignalBlocker(self.direction):
+                self.mode.setCurrentIndex(self.mode.findData(rec.evolution_mode))
+                self.direction.setCurrentIndex(self.direction.findData(rec.evolution_branch))
+        super().show_record(rec, selected, focus)
+
+    def peak_settings(self):
+        return self.tracking.settings()
 
     def _edit_cycle_labels(self):
         initial = "\n".join(f"{cycle}={label}" for cycle, label in self._cycle_labels.items())
@@ -1131,10 +1164,14 @@ class EvolutionView(View):
         self._points = []
         self._drawn = []
         self.grid = None
+        self.tracking.waterfall = None
         rec = self.rec
         if not rec or not rec.run:
             self.set_note([])
+            self.tracking.refresh()
             return
+        if rec.valid_run() is None:
+            self.tracking.refresh()
         if not self.isVisible() and self._cache_run is not rec.run:
             self._dirty = True                 # every cycle's curve is computed only when the view is shown
             return
@@ -1144,6 +1181,7 @@ class EvolutionView(View):
             self.set_note([])
             self.set_empty(NO_CYCLES)
             self._show_cbar(False)
+            self.tracking.refresh()
             return
         direction = self.direction.currentData()
         sym = "V" if s.terminal_voltage else "E"
@@ -1160,6 +1198,7 @@ class EvolutionView(View):
                 self.set_note([])
                 self.set_empty(f"No {direction} branch has a dQ/d{sym} curve.")
                 self._show_cbar(False)
+                self.tracking.refresh()
                 return
             self.set_empty(None)
             self.grid = g
@@ -1210,6 +1249,7 @@ class EvolutionView(View):
             if data is None or not data.series:
                 self.set_note([])
                 self.set_empty(f"None of the selected cycles has a current {direction} dQ/d{sym} curve.")
+                self.tracking.refresh()
                 return
             self.set_empty(None)
             theme.style_plot(self.plot, xlabel=data.xlabel, ylabel=data.ylabel)
@@ -1221,11 +1261,13 @@ class EvolutionView(View):
                 if config.spacing is None:
                     self.spacing.setValue(self._auto_offset)
                 self.spacing_slider.setValue(round(100 * self.spacing.value() / self._auto_offset))
+            self.tracking.waterfall = data
             for trace in data.series:
                 opts, color, line, *_ = curve_presentation(data, trace)
                 item = pg.PlotDataItem(trace.x, trace.plotted_y, connect="finite",
                                        pen=_pen(QColor(color), opts.width, Qt.DashLine if line == "--" else Qt.SolidLine))
                 item.setZValue(10 if trace.cycle == self.focus else 1)
+                item._peak_trace = trace
                 pi.addItem(self.keep(item, trace.x, trace.plotted_y, plot=self.plot, kind="waterfall",
                                      cycle=trace.cycle, branch=trace.branch, color=color, label=trace.legend))
                 self._points.append((self.plot, trace.x, trace.plotted_y,
@@ -1236,9 +1278,13 @@ class EvolutionView(View):
             self.set_note(data.warnings[:2])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
+        self.tracking.refresh()
+        self.plot_tools.refresh()
 
     def _click(self, ev):
         """A click on the map focuses the cycle under it, as a click on the capacity plot does."""
+        if self.tracking.pick_waterfall(ev):
+            return
         if self.grid is None or self.mode.currentData() != "map" or not self.rec or not self.rec.run:
             return
         vb = self.plot.getPlotItem().getViewBox()

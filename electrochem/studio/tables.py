@@ -13,9 +13,9 @@ from collections import Counter
 from dataclasses import fields
 from datetime import datetime
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QStackedWidget, QTabBar, QTableView, QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
@@ -24,8 +24,8 @@ from .platform_support import shortcut_text
 
 UNITS = [("_mAh_g", "mAh g⁻¹"), ("_mAh_cm2", "mAh cm⁻²"), ("_mA_g", "mA g⁻¹"),
          ("_mA_cm2", "mA cm⁻²"), ("_Wh_kg", "Wh kg⁻¹"), ("_mWh", "mWh"), ("_mAh", "mAh"),
-         ("_mA", "mA"), ("_pct", "%"), ("_V", "V"), ("_s", "s"), ("_h", "h"), ("_C", "°C")]
-WORDS = {"cv": "CV", "cc": "CC", "ocv": "OCV", "ce": "CE", "c_rate": "C-rate", "delta_x": "Δx"}
+         ("_mA", "mA"), ("_pct", "%"), ("_mV", "mV"), ("_V", "V"), ("_s", "s"), ("_h", "h"), ("_C", "°C")]
+WORDS = {"fwhm": "FWHM", "cv": "CV", "cc": "CC", "ocv": "OCV", "ce": "CE", "c_rate": "C-rate", "delta_x": "Δx"}
 
 
 def heading(name: str) -> str:
@@ -339,6 +339,7 @@ class Results(QWidget):
     """Tabbed result tables that report folding to the workspace splitter."""
     cycleActivated = Signal(int)
     collapsedChanged = Signal(bool)
+    peakCorrection = Signal(dict, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -369,10 +370,67 @@ class Results(QWidget):
         self.addTab(self.rests, "Rests")
         self.addTab(self.diagnostics, "Diagnostics")
         self.addTab(self.activity, "Activity")
+        self.peaks = Table()
+        self.peaks.setAccessibleName("Peak tracking results")
+        panel = QWidget()
+        peak_layout = QVBoxLayout(panel)
+        peak_layout.setContentsMargins(0, 0, 0, 0)
+        tools = QHBoxLayout()
+        for label, action in (("Correct voltage…", "correct"), ("Reject peak", "reject"), ("Clear correction", "clear")):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _=False, key=action: self._correct_peak(key))
+            tools.addWidget(button)
+        export = QPushButton("Export CSV…")
+        export.clicked.connect(self._export_peaks)
+        tools.addWidget(export)
+        tools.addStretch()
+        peak_layout.addLayout(tools)
+        peak_layout.addWidget(self.peaks, 1)
+        self.peak_tab = self.addTab(panel, "Peak tracking")
         self.cycles.rowActivated.connect(lambda row: self.cycleActivated.emit(int(row["cycle"])))
         self.cycles.setAccessibleName("Cycles table")
         self.branches.setAccessibleName("Branches table")
         self.restyle()
+
+    def _correct_peak(self, action):
+        index = self.peaks.proxy.mapToSource(self.peaks.currentIndex())
+        if index.isValid():
+            self.peakCorrection.emit(self.peaks.model_.rows[index.row()], action)
+
+    def _export_peaks(self):
+        rows = self.peaks.model_.rows
+        if not rows:
+            return
+        from pathlib import Path
+        from .quantitative import write_rows
+
+        path, _ = QFileDialog.getSaveFileName(self, "Export peak tracking", "peak_tracking.csv", "CSV (*.csv)")
+        if path:
+            try:
+                write_rows(Path(path), rows)
+            except OSError as exc:
+                QMessageBox.warning(self, "Peak tracking export failed", str(exc))
+
+    def set_peak_rows(self, rows):
+        idx = self.peaks.proxy.mapToSource(self.peaks.currentIndex())
+        current = self.peaks.model_.rows[idx.row()] if idx.isValid() else None
+        self.peaks.set_rows(rows)
+        if current is not None:
+            self._select_peak(current)
+
+    def show_peak(self, chosen):
+        self.setCurrentIndex(self.peak_tab)
+        self.set_collapsed(False)
+        self._select_peak(chosen)
+
+    def _select_peak(self, chosen):
+        for i, row in enumerate(self.peaks.model_.rows):
+            if all(row[key] == chosen[key] for key in ("dataset_id", "cycle", "branch", "peak")):
+                idx = self.peaks.proxy.mapFromSource(self.peaks.model_.index(i, 0))
+                with QSignalBlocker(self.peaks):
+                    self.peaks.setCurrentIndex(idx)
+                self.peaks.scrollTo(idx)
+                break
 
     # the QTabWidget API the window uses
     def addTab(self, w, text):

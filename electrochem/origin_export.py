@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
 from .cleaning import retained_voltage_points
 from .cycling import capacity_basis, cumulative_charge, cycle_capacity
-from . import plotting
+from . import origin_labtalk, plotting
 
 
 def _write_origin_csv(path, columns, long_names, units, comments):
@@ -79,7 +80,6 @@ def _table(path, records, units=None):
 def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bin_mV=10.0, ce_range="auto") -> Path:
     odir = out / "origin"
     odir.mkdir(exist_ok=True)
-    from dataclasses import asdict
     basis = capacity_basis(s)
     qunit = {"specific": "mAh/g", "areal": "mAh/cm²", "absolute": "mAh"}[basis]
     # complete cycles only, so no stray points; the two *_plotted columns are the capacities on the basis the
@@ -149,7 +149,8 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
     }
     (odir / "origin_spec.json").write_text(json.dumps(spec, indent=2) + "\n")
     (odir / "build_origin_project.py").write_text(_SCRIPT)
-    (odir / "README.txt").write_text(_README)
+    (odir / "README.txt").write_text(_README, encoding="utf-8")
+    origin_labtalk.write(odir, spec)
     return odir
 
 
@@ -294,7 +295,15 @@ def write_plot_package(out, panels, options, *, axes=None, title="Cyclara plots"
     else:
         for i in range(len(panels)):
             add(i)
+    peak_rows = list(dict.fromkeys(row for panel in panels for row in panel.peak_results))
+    if peak_rows:
+        tables = spec.setdefault("result_tables", [])
+        suffix = "" if not tables else f"_{len(tables) + 1:02d}"
+        path = f"peak_tracking{suffix}.csv"
+        _table(odir / path, [asdict(row) for row in peak_rows], {"fwhm_mV": "mV"})
+        tables.append({"worksheet": path, "name": "Peak tracking"})
     filename.write_text(json.dumps(spec, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    origin_labtalk.write(odir, spec)
     (odir / "build_origin_project.py").write_text(_SCRIPT, encoding="utf-8")
     (odir / "README.txt").write_text(_README + "\nAdditional plot sheets use the X/Y designations in origin_spec.json. "
                                     "The script creates new editable workbooks and graphs.\n", encoding="utf-8")
@@ -326,6 +335,9 @@ def write_plateau_tables(odir: Path, report) -> list[Path]:
         else:
             _write_origin_csv(path, [], [], [], [])
         out.append(path)
+    spec = odir / "origin_spec.json"
+    if spec.exists():
+        origin_labtalk.write(odir, json.loads(spec.read_text(encoding="utf-8")))
     return out
 
 
@@ -375,7 +387,9 @@ Origin project files can only be written by Origin, so this folder holds:
   dqde_peaks.csv, dqde_pairs.csv             dQ/dE peaks of every cycle (capacity under each peak,
                                              pairing, cycles seen) and the charge/discharge pairs
   overview_time.csv                          time, potential, current
+  peak_tracking.csv                         tracked peak metrics, units and status
   build_origin_project.py                    builds the graphs and saves <cell>.opju
+  build_origin_project.ogs                   builds editable sheets and graphs in Origin
 
 To get the editable Origin project from Cyclara: Export, then click "Build Origin
 project" in the message that follows. The first time, Help > Set up the Origin link
@@ -388,8 +402,17 @@ later must be installed; Windows only). By hand instead:
      <cell>.opju next to the script. Every graph is a normal Origin graph:
      double-click any axis, curve or legend to edit it.
 
-Without Python: drag each CSV into Origin. The three header lines are read as
-Long Name, Units and Comments. Select the XY pairs and choose Plot > Line.
+Standalone LabTalk (no Python):
+  1. Start a fresh Origin project and open Window > Script Window.
+  2. Enter this command on one line, with the actual folder and trailing slash:
+     run.section("C:/Export/origin/build_origin_project.ogs", Main, "C:/Export/origin/");
+  3. Review the editable sheets and graphs, then use File > Save Project As.
+
+The standalone script uses Origin's built-in templates and error bars for SD
+on visible means. Mean ± SD band boundaries remain in the worksheet. Custom templates, exact
+legend placement, annotation styling, background shading and other publication
+layout details may need to be adjusted in Origin. The Python builder is also
+available. Native execution of the standalone script has not been verified.
 """
 
 _SCRIPT = r'''"""Build an editable Origin project from the exported tables.
@@ -803,6 +826,8 @@ def custom_graph(graph):
 
 if "colors_blue_ramp" in spec:
     legacy_graphs()
+for table in spec.get("result_tables", []):
+    load_table(table["name"], os.path.join(HERE, table["worksheet"]))
 for graph in spec.get("graphs", []):
     try:
         custom_graph(graph)

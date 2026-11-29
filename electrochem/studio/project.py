@@ -22,6 +22,7 @@ from .publication import GridOptions, PageOptions, StylePreset
 from .comparison import ComparisonSettings
 from .model import Answers, DifferentialSettings, Record
 from .plot_edit import CurveOptions, PlotAppearance
+from .peak_tracking import TrackingSettings
 from .quantitative import RateStage, validate_stages
 from .waterfall import Waterfall
 from .rate_plot import RateOptions
@@ -103,6 +104,9 @@ class Dataset(Model):
     default_color: Color
     answers: ScientificAnswers
     differential: Processing
+    peak_tracking: TrackingSettings = Field(default_factory=TrackingSettings)
+    evolution_mode: Literal["map", "waterfall"] = "map"
+    evolution_branch: Literal["charge", "discharge"] = "charge"
     ica_voltage_review: list[IcaVoltageDecision] = Field(default_factory=list)
     composition: Composition | None = None
     profile_axes: ProfileAxes = Field(default_factory=ProfileAxes)
@@ -134,7 +138,7 @@ class MemberSettings(Model):
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -148,6 +152,7 @@ class Study(Model):
     rate: RateOptions = Field(default_factory=RateOptions)
     extraction_mode: Literal["voltage_at_capacity", "capacity_at_voltage"] = "voltage_at_capacity"
     extraction_value: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    peak_tracking: TrackingSettings | None = None
 
     @field_validator("journal")
     @classmethod
@@ -255,7 +260,7 @@ class Manifest(Model):
     appearance: Appearance = Field(default_factory=Appearance)
     figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
     active_dataset: UUID | None = None
-    active_workspace: Literal["Overview", "Profiles", "Capacity", "dQ/dE", "Evolution", "Voltage", "Timeline",
+    active_workspace: Literal["Overview", "Profiles", "Capacity", "dQ/dE", "Evolution", "Voltage", "dQ/dV Evolution", "Polarisation", "Timeline",
                               "Data", "Figures", "Comparison", "Data Cleaning"] = "Overview"
     active_comparison: str | None = None
     active_figure: str | None = None
@@ -418,6 +423,8 @@ def load_archive(path: Path):
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"), composition=dataset.composition,
                                  profile_axes=dataset.profile_axes)
+                    rec.peak_tracking = dataset.peak_tracking
+                    rec.evolution_mode, rec.evolution_branch = dataset.evolution_mode, dataset.evolution_branch
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions
                     rec.draft_voltage_exclusions = rec.voltage_exclusions if draft is None else frozenset(draft)

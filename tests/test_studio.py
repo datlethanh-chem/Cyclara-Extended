@@ -489,7 +489,7 @@ def test_the_inspector_reports_the_plateaus_of_the_focused_cycle_in_factual_word
     sys.path.insert(0, str(ROOT / "tests"))
     import plateau_cell
     from electrochem.studio.app import VIEWS
-    assert "Evolution" in [n for n, _ in VIEWS]
+    assert "dQ/dV Evolution" in [n for n, _ in VIEWS]
     p = plateau_cell.write(tmp_path / "plateaus.mpt")
     win.open_paths([p]); pump(app)
     rec = win.rec
@@ -571,7 +571,7 @@ def test_the_focus_ring_follows_the_selected_view(win, app):
     focus ring never marks a view that is no longer shown (it read as two selected views)."""
     opened(win, app, FULL)
     win.view_buttons.button(0).setFocus(); app.processEvents()
-    k = [n for n, _ in __import__("electrochem.studio.app", fromlist=["VIEWS"]).VIEWS].index("Evolution")
+    k = [n for n, _ in __import__("electrochem.studio.app", fromlist=["VIEWS"]).VIEWS].index("dQ/dV Evolution")
     win.show_view(k); app.processEvents()
     assert QApplication.focusWidget() is win.view_buttons.button(k)
     win.files.setFocus(); app.processEvents()                 # focus elsewhere stays where it is

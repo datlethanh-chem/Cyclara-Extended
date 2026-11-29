@@ -80,10 +80,11 @@ class PlotWindow(QMainWindow):
     def _main_settings(self):
         if self.source == "comparison":
             return self.studio.comparison.settings.to_dict()
-        if self.source == "waterfall":
+        if self.source in {"waterfall", "peak_tracking"}:
             from .views import EvolutionView
             view = next(view for view in self.studio.views if isinstance(view, EvolutionView))
-            return (view.waterfall_settings() or ComparisonSettings(plot="waterfall")).to_dict()
+            settings = view.waterfall_settings() if self.source == "waterfall" else view.peak_settings()
+            return (settings or ComparisonSettings(plot=self.source)).to_dict()
         rec = self.studio.rec
         run = rec.valid_run() if rec else None
         entries = {rec.dataset_id: Member(cycles=compress(rec.selected_cycles()) or "1")} if rec else {}

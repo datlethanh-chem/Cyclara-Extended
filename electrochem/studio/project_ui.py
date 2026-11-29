@@ -113,6 +113,7 @@ class ProjectUI:
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
               rec.automatic_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
+              rec.peak_tracking, rec.evolution_mode, rec.evolution_branch,
               rec.composition, rec.profile_axes, dict(rec.plot_appearance)) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.publication_presets.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
@@ -187,7 +188,8 @@ class ProjectUI:
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
-                ica_voltage_review=review,
+                ica_voltage_review=review, peak_tracking=rec.peak_tracking,
+                evolution_mode=rec.evolution_mode, evolution_branch=rec.evolution_branch,
                 composition=rec.composition, profile_axes=rec.profile_axes, plot_appearance=rec.plot_appearance,
                 explicit_cycles=rec._cycles_explicit, focus_cycle=rec.focus_cycle, plot_masks=sorted(rec.plot_masks),
                 voltage_exclusions=sorted(rec.voltage_exclusions),
@@ -294,8 +296,9 @@ class ProjectUI:
         if manifest.active_figure is not None:
             self.open_figure(manifest.active_figure)
         else:
+            workspace = {"Timeline": "Data", "Evolution": "dQ/dV Evolution", "Voltage": "Polarisation"}
             for button in win.view_buttons.buttons():
-                if button.text() == ("Data" if manifest.active_workspace == "Timeline" else manifest.active_workspace):
+                if button.text() == workspace.get(manifest.active_workspace, manifest.active_workspace):
                     win.show_view(win.view_buttons.id(button))
                     break
             if manifest.comparison_publication and win.rec is not None:

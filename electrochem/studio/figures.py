@@ -445,7 +445,7 @@ class FigureStudio(QWidget):
             self._apply_appearance(settings.journal, settings.formats)
         self.list.blockSignals(True)
         self.list.clear()
-        item = QListWidgetItem("dQ/dV waterfall" if data.waterfall is not None else "Comparison overlay")
+        item = QListWidgetItem({"waterfall": "dQ/dV waterfall", "peak_tracking": "Peak tracking"}.get(data.plot, "Comparison overlay"))
         item.setData(Qt.UserRole, "comparison")
         self.list.addItem(item)
         self.list.setCurrentRow(0)

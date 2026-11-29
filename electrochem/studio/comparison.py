@@ -20,6 +20,7 @@ from ..table import CELL_NAMES
 from ..workflow import parse_cycles
 from .views import ref_text
 from .plot_cache import differential_curves
+from .peak_tracking import PeakResult, TrackingSettings
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
 from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
@@ -40,6 +41,7 @@ PLOTS = {
     "voltage_time": "Potential / voltage vs. time",
     "current_time": "Current vs. time",
     "waterfall": "dQ/dV waterfall",
+    "peak_tracking": "Peak tracking",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
 REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate"}
@@ -79,6 +81,7 @@ class ComparisonSettings:
     rate: RateOptions = field(default_factory=RateOptions)
     extraction_mode: str = "voltage_at_capacity"
     extraction_value: float | None = None
+    peak_tracking: TrackingSettings | None = None
 
     @property
     def appearance_key(self):
@@ -91,6 +94,7 @@ class ComparisonSettings:
         data["waterfall"] = self.waterfall.model_dump()
         data["rate"] = self.rate.model_dump()
         data["profile_axes"] = self.profile_axes.model_dump(mode="json")
+        data["peak_tracking"] = self.peak_tracking.model_dump(mode="json") if self.peak_tracking else None
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
         data["group_styles"] = {key: value.model_dump(mode="json") for key, value in self.group_styles.items()}
@@ -103,6 +107,8 @@ class ComparisonSettings:
         fields["waterfall"] = Waterfall.model_validate(fields.get("waterfall", {}))
         fields["rate"] = RateOptions.model_validate(fields.get("rate", {}))
         fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
+        if fields.get("peak_tracking") is not None:
+            fields["peak_tracking"] = TrackingSettings.model_validate(fields["peak_tracking"])
         fields["members"] = {
             key: Member(**(member | {"stages": [RateStage.model_validate(stage) for stage in member.get("stages", [])]}))
             for key, member in fields.get("members", {}).items()
@@ -151,10 +157,11 @@ class Series:
     rate_points: tuple[RatePoint, ...] = ()
     rate_summary: bool = False
     default_symbol: str = "default"
+    track_id: str = ""
 
     @property
     def key(self):
-        return f"{self.dataset_id}/{self.plot}/{self.cycle or 0}/{self.branch}"
+        return f"{self.dataset_id}/{self.plot}/{self.cycle or 0}/{self.track_id or self.branch}"
 
     def point_id(self, index):
         number = self.point_numbers[index]
@@ -190,6 +197,7 @@ class ComparisonData:
     secondary: Transform | None = None
     waterfall: Waterfall | None = None
     rate: RateOptions | None = None
+    peak_results: tuple[PeakResult, ...] = ()
 
     @cached_property
     def statistics_available(self):
@@ -253,6 +261,9 @@ def _describe(items):
 
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
+    if options.plot == "peak_tracking":
+        from .peak_tracking import comparison_data
+        return comparison_data(records, options)
     if options.plot == "waterfall":
         from .waterfall import collect_waterfall
         return collect_waterfall(records, options)
@@ -660,6 +671,10 @@ def write_tables(out, data, stem):
         write_csv(out / f"{stem}_replicates.csv", data, original=True)
     write_rows(out / f"{stem}_rate_stages.csv", data.stage_summary)
     write_rows(out / f"{stem}_measurements.csv", data.extraction)
+    if data.peak_results:
+        from dataclasses import asdict
+
+        write_rows(out / f"{stem}_peak_tracking.csv", [asdict(row) for row in data.peak_results])
     if any(trace.excluded.any() for trace in data.series):
         write_csv(out / f"{stem}_original.csv", data, original=True)
     metadata = {"appearance": data.appearance.model_dump(mode="json"),

@@ -19,6 +19,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .plot_edit import PlotAppearance
+from .peak_tracking import TrackingSettings
 from ..composition import Composition, ProfileAxes
 from ..differential import Interpolation, LinearInterpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
 from ..cycling import Settings, degenerate, degenerate_note
@@ -223,6 +224,9 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     dataset_id: str = field(default_factory=lambda: str(uuid4()), kw_only=True)
     voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     draft_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
+    peak_tracking: TrackingSettings = field(default_factory=TrackingSettings, kw_only=True)
+    evolution_mode: str = field(default="waterfall", kw_only=True)
+    evolution_branch: str = field(default="charge", kw_only=True)
     automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     draft_automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     plot_appearance: dict[str, PlotAppearance] = field(default_factory=dict, kw_only=True)
