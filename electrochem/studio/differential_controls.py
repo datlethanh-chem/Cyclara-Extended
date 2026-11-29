@@ -19,7 +19,7 @@ def edit_differential(parent, current, record=None):
     method.addItem("Linear Q(V) interpolation", "qv")
     method.setCurrentIndex(method.findData("existing" if current.method == "existing" else "qv"))
     form.addRow("Calculation method", method)
-    historical = current.method in {"linear", "origin"}
+    historical = current.method in {"linear", "origin"} or (current.method == "qv" and current.conservative)
     compatibility = QCheckBox("Keep this project’s previous interpolation")
     compatibility.setChecked(historical)
     form.addRow(compatibility)
@@ -46,9 +46,6 @@ def edit_differential(parent, current, record=None):
     count = QSpinBox()
     count.setRange(1, 1000)
     count.setValue(current.max_excluded)
-    conservative = QCheckBox("Use conservative gap limits (advanced)")
-    conservative.setChecked(current.conservative)
-    form.addRow(conservative)
     form.addRow("Maximum cleaning gap (mV)", gap)
     form.addRow("Maximum consecutive excluded rows", count)
     spacing = QComboBox()
@@ -94,8 +91,7 @@ def edit_differential(parent, current, record=None):
     tolerance.setValue(current.tolerance_mV)
     form.addRow(auto_clean)
     form.addRow("Voltage reversal tolerance (mV)", tolerance)
-    note = QLabel("Gap width is measured between the retained points on either side. "
-                  "Reconstructed derivative bins are estimates and can affect peak results.")
+    note = QLabel()
     note.setWordWrap(True)
     form.addRow(note)
     error = QLabel()
@@ -130,8 +126,8 @@ def edit_differential(parent, current, record=None):
             form.setRowVisible(row, fixed_grid)
         form.setRowVisible(point_row, fixed_points)
         form.setRowVisible(grid, not fixed_points)
-        form.setRowVisible(conservative, modern)
-        use_gap_limits = selected == "linear" or modern and conservative.isChecked()
+        conservative = modern and historical and compatibility.isChecked()
+        use_gap_limits = selected == "linear" or conservative
         for row in (gap, count):
             form.setRowVisible(row, use_gap_limits)
             row.setEnabled(use_gap_limits)
@@ -139,6 +135,12 @@ def edit_differential(parent, current, record=None):
         form.setRowVisible(auto_clean, modern)
         form.setRowVisible(tolerance, modern)
         tolerance.setEnabled(modern and auto_clean.isChecked())
+        if method.currentData() == "existing":
+            note.setText("")
+        elif historical and compatibility.isChecked():
+            note.setText("Turn off project compatibility to use sorted XY interpolation.")
+        else:
+            note.setText("Linear Q(V) sorts retained voltage–capacity pairs, then interpolates capacity before differentiation.")
 
     def proposed():
         try:
@@ -148,7 +150,8 @@ def edit_differential(parent, current, record=None):
                            points=points.value(), minimum_V=None if auto_lo.isChecked() else lo.value(),
                            maximum_V=None if auto_hi.isChecked() else hi.value(),
                            auto_clean=auto_clean.isChecked(), tolerance_mV=tolerance.value(),
-                           conservative=conservative.isChecked(), keep_rows=tuple(sorted(kept_rows)))
+                           conservative=(selected_method() == "qv" and historical and compatibility.isChecked()),
+                           keep_rows=tuple(sorted(kept_rows)))
         except ValueError as exc:
             error.setText(str(exc))
             return None
@@ -177,7 +180,7 @@ def edit_differential(parent, current, record=None):
             add_preview(QVBoxLayout(window), run, pair, settings.bin_mV, settings.interpolation, on_review=review)
             window.exec()
 
-    for signal in (method.currentIndexChanged, spacing.currentIndexChanged, compatibility.toggled, conservative.toggled,
+    for signal in (method.currentIndexChanged, spacing.currentIndexChanged, compatibility.toggled,
                    gap.valueChanged, auto_clean.toggled):
         signal.connect(update)
     preview.clicked.connect(show_preview)

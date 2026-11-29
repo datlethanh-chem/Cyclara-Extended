@@ -550,7 +550,11 @@ def methods(s: Settings, dqde_mv: float, dqde_units: str, peak_pair_window_mV: f
                            "capacity-weighted mean of the plateau potentials",
         "mid_capacity_voltage": "potential interpolated at half of the branch capacity",
         "voltage_hysteresis": "average charge voltage minus average discharge voltage of the same cycle",
-        "dqde": ("Linear Q(V) resampling in measurement order, followed by finite differences. "
+        "dqde": ("Linear interpolation of sorted, retained voltage–capacity pairs, followed by finite differences. "
+                 "Optional voltage-noise exclusions are selected in acquisition order. The signed derivative follows "
+                 "the slope of the resulting Q(V) curve."
+                 if isinstance(interpolation, differential.LinearInterpolation) and not interpolation.conservative else
+                 "Linear Q(V) resampling in measurement order, followed by finite differences. "
                  "Signed derivative follows the potential direction. Branch spacing and support are exported."
                  if isinstance(interpolation, differential.OriginInterpolation) else f"finite difference of capacity interpolated on a {dqde_mv:g} mV potential grid in monotone "
                  f"measurement-order sections. Cleaning-gap limits: {interpolation.max_gap_mV:g} mV "

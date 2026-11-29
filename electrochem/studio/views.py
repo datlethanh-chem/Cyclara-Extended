@@ -106,8 +106,8 @@ def average_titles(s) -> tuple:
 
 NO_CYCLES = ("Cycles appear once you say which current direction charges the cell. "
              "Until then the Timeline and Data views show every recorded row.")
-NO_DQDE = ("None of the shown cycles has a dQ/d{sym} curve: every branch is interrupted or paused partway, or has "
-           "fewer than four points outside constant-voltage stages, or spans less than two potential bins. The cycle "
+NO_DQDE = ("None of the shown cycles has a dQ/d{sym} curve: every branch is interrupted or paused partway, "
+           "crosses incompatible acquisition steps, has too few usable voltage–capacity pairs, or spans too few bins. The cycle "
            "notes name the interrupted and paused branches.")
 
 
@@ -119,6 +119,14 @@ def no_curve_why(run, cycle, direction) -> str:
         return "interrupted"
     if br is not None and getattr(br, "pauses", 0):
         return "paused partway"
+    from ..differential import LinearInterpolation, sorted_xy_interruption
+    if br is not None and isinstance(run.interpolation, LinearInterpolation) and not run.interpolation.conservative:
+        valid = np.isfinite(run.tab.e[br.rows])
+        if run.tab.mode is not None:
+            valid &= ~np.isin(run.tab.mode[br.rows], (2, 3))
+        if reason := sorted_xy_interruption(run.tab, run.seg, br, np.flatnonzero(valid)):
+            return reason.lower()
+        return "too few usable voltage–capacity pairs or too narrow a voltage range"
     if br is not None and any(br.start <= row <= br.end for row in run.tab.excluded_voltage_rows):
         return "insufficient unambiguous voltage support after cleaning"
     return "too few points or too narrow a range outside constant-voltage stages"

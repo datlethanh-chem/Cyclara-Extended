@@ -455,6 +455,8 @@ def signature(rec):
                       processing]
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json")})
+    if rec.differential.method == "qv" and not rec.differential.conservative:
+        inputs.append({"qv_calculation": "sorted-xy"})
     if rec.voltage_exclusions:
         inputs.append({"scientific_voltage_exclusions": sorted(rec.voltage_exclusions)})
     raw = json.dumps(inputs, sort_keys=True, allow_nan=False, default=str).encode("utf-8")

@@ -82,7 +82,7 @@ class OriginInterpolation:
 
 @dataclass(frozen=True)
 class LinearInterpolation(OriginInterpolation):
-    """Review voltage in acquisition order, with either a point or an interval grid."""
+    """Sorted XY interpolation, with optional acquisition-order noise review."""
 
     auto_clean: bool = False
     tolerance_mV: float = 0.5
@@ -167,6 +167,8 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> Dqd
     elif kind == "areal":
         q = q / s.area_cm2; basis = "mAh/(cm2 V)"
     e = tab.e[branch.rows]
+    if isinstance(interpolation, LinearInterpolation) and not interpolation.conservative:
+        return _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
     if interpolation is not None:
         return _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
     if tab.excluded_voltage_rows and any(branch.start <= row <= branch.end for row in tab.excluded_voltage_rows):
@@ -240,6 +242,126 @@ def _curve_with_voltage_gaps(e, q, mode, cycle, branch, bin_mV, basis):
     return DqdvCurve(cycle, branch.index, branch.direction, grid, derivative, basis, bin_mV, charge_at_grid)
 
 
+def _acquisition_breaks(tab, seg, branch):
+    boundaries = [("An unsupported acquisition interval", ~seg.edges.supported[branch.start:branch.end])]
+    for column, name in ((tab.ns, "A native step boundary"), (tab.mode, "An acquisition mode change")):
+        if column is not None:
+            values = column[branch.rows]
+            boundaries.append((name, values[:-1] != values[1:]))
+    return boundaries
+
+
+def _voltage_trend(voltage, links):
+    width = min(5, max(1, len(voltage) // 4))
+    change = np.median(voltage[-width:]) - np.median(voltage[:width])
+    return np.median(np.diff(voltage)[links]) if change == 0 and links.any() else change
+
+
+def _review_noise(voltage, charge, rows, links, offset, sign, options, diagnostics):
+    """Run the existing local detector on acquisition-order stretches before sorting."""
+    if not options.auto_clean:
+        return ()
+    noise = []
+    shifts = np.diff(voltage[rows])[links] * sign
+    distinct = shifts[np.abs(shifts) > 0.0001]
+    if sign == 0 or (len(distinct) and np.count_nonzero(distinct > 0) < 0.6 * len(distinct)):
+        diagnostics.append("Voltage direction is ambiguous. Automatic exclusions were withheld.")
+    else:
+        keep = set(options.keep_rows)
+        for start, stop in _finite_sections(links):
+            section = rows[start:stop + 1]
+            proposals = proposed_excursions(voltage[section], charge[section], sign, options.tolerance_mV / 1000)
+            for index, reason in proposals.items():
+                row = offset + int(section[index])
+                noise.append(NoisePoint(row, reason, row not in keep))
+    count = sum(point.excluded for point in noise)
+    diagnostics.append(f"Automatic ICA exclusions: {count}/{len(rows)} measurements ({count / len(rows):.2%}).")
+    return tuple(noise)
+
+
+def _voltage_grid(lo, hi, bin_mV, options, diagnostics):
+    if not np.isfinite(bin_mV) or bin_mV <= 0:
+        raise ValueError("Voltage interval must be finite and positive")
+    step = bin_mV / 1000
+    lo, hi = float(lo), float(hi)
+    origin = isinstance(options, OriginInterpolation)
+    if origin:
+        requested_lo = options.minimum_V if options.minimum_V is not None else lo
+        requested_hi = options.maximum_V if options.maximum_V is not None else hi
+        if requested_lo < lo or requested_hi > hi:
+            diagnostics.append("Voltage limits were clipped to the retained range.")
+        lo, hi = max(lo, requested_lo), min(hi, requested_hi)
+    if hi <= lo:
+        return None, bin_mV, lo, hi
+    if origin and options.spacing == "points":
+        grid = np.linspace(lo, hi, options.points)
+        bin_mV = (hi - lo) * 1000 / (options.points - 1)
+    else:
+        span = (hi - lo) / step
+        if not np.isfinite(span) or span > 100_000:
+            return None, bin_mV, lo, hi  # the voltage interval is too fine for this branch
+        grid = lo + step * np.arange(int(np.floor(span + 1e-9)) + 1)
+        if origin:
+            grid[-1] = min(grid[-1], hi)  # eliminate endpoint overshoot from floating-point rounding
+    return grid, bin_mV, lo, hi
+
+
+def sorted_xy_interruption(tab, seg, branch, rows):
+    """The simple interpolation can use one continuous acquisition step at a time."""
+    if len(rows) >= 2:
+        for reason, broken in _acquisition_breaks(tab, seg, branch):
+            if broken[rows[0]:rows[-1]].any():
+                return reason
+    return None
+
+
+def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
+    """Prepare paired observations, then interpolate Q(V) and differentiate the full grid."""
+    valid = np.isfinite(voltage) & np.isfinite(charge)
+    if tab.mode is not None:
+        valid &= ~np.isin(tab.mode[branch.rows], (2, 3))
+    rows = np.flatnonzero(valid)
+    if rows.size < 2 or sorted_xy_interruption(tab, seg, branch, rows):
+        return None
+    links = np.diff(rows) == 1
+    diagnostics = []
+    sign = int(np.sign(_voltage_trend(voltage[rows], links)))
+    noise = _review_noise(voltage, charge, rows, links, branch.start, sign, options, diagnostics)
+    rejected = [point.row - branch.start for point in noise if point.excluded]
+    if rejected:
+        rows = rows[~np.isin(rows, rejected)]
+
+    v, q = voltage[rows], charge[rows]
+    missing = int(valid.size - valid.sum())
+    if missing:
+        diagnostics.append(f"{missing} rows without a usable constant-current voltage–capacity pair were skipped.")
+    if sign == 0 or np.any(sign * np.diff(v) < -options.tolerance_mV / 1000):
+        diagnostics.append("Retained voltage reverses direction. Sorted XY interpolation is an approximation.")
+    order = np.argsort(v, kind="stable")
+    v_sorted, q_sorted = v[order], q[order]
+    first = np.r_[0, np.flatnonzero(v_sorted[1:] != v_sorted[:-1]) + 1]
+    if first.size < 2:
+        return None
+    potential = v_sorted[first]
+    last = np.r_[first[1:] - 1, len(q_sorted) - 1]
+    # Midpoint capacity for interior exact ties, outer acquisition values at endpoint ties.
+    capacity = q_sorted[first] + (q_sorted[last] - q_sorted[first]) / 2
+    if sign < 0:
+        capacity[[0, -1]] = q_sorted[[last[0], first[-1]]]
+    else:
+        capacity[[0, -1]] = q_sorted[[first[0], last[-1]]]
+    if len(v) != len(potential):
+        diagnostics.append("Exact voltage ties share one Q(V) node using midpoint capacity inside the range "
+                           "and outer acquisition capacity at the endpoints.")
+
+    grid, bin_mV, _, _ = _voltage_grid(potential[0], potential[-1], bin_mV, options, diagnostics)
+    if grid is None or len(grid) < 3 or np.any(np.diff(grid) <= 0):
+        return None
+    qi = np.interp(grid, potential, capacity)
+    return DqdvCurve(cycle, branch.index, branch.direction, grid, np.gradient(qi, grid), basis, bin_mV, qi,
+                     np.zeros(len(grid), dtype=bool), tuple(diagnostics), True, noise, int(valid.sum()))
+
+
 def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
     """Interpolate monotone stretches in acquisition order and withhold ambiguous bins."""
     mode = tab.mode[branch.rows] if tab.mode is not None else None
@@ -251,16 +373,8 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         return None
     origin = isinstance(options, OriginInterpolation)
     linear = isinstance(options, LinearInterpolation)
-    edge_support = seg.edges.supported[branch.start:branch.end]
-    compatible = edge_support.copy()
-    boundaries = [("An unsupported acquisition interval", ~edge_support)]
-    for column, name in ((tab.ns, "A native step boundary"), (tab.mode, "An acquisition mode change")):
-        if column is not None:
-            values = column[branch.rows]
-            changed = values[:-1] != values[1:]
-            compatible &= ~changed
-            if origin:
-                boundaries.append((name, changed))
+    boundaries = _acquisition_breaks(tab, seg, branch)
+    compatible = ~np.logical_or.reduce([broken for _, broken in boundaries])
     prefix = np.r_[0, np.cumsum(~compatible)]
     n_eligible = len(rows)
     excluded = np.zeros(len(voltage), dtype=bool)
@@ -280,37 +394,17 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
     diagnostics = []
     if linear:
         original_links = links(rows, excluded, options.conservative)
-        v = voltage[rows]
-        end_window = min(5, max(1, len(v) // 4))
-        change = np.median(v[-end_window:]) - np.median(v[:end_window])
-        if change == 0:
-            change = float(np.median(np.diff(v)[original_links])) if original_links.any() else 0
+        change = _voltage_trend(voltage[rows], original_links)
         if change == 0:
             return None
         ascending = change > 0
         sign = 1 if ascending else -1
         tolerance = options.tolerance_mV / 1000
-        if options.auto_clean:
-            shifts = np.diff(v)[original_links] * sign
-            distinct = shifts[np.abs(shifts) > 0.0001]
-            if len(distinct) and np.count_nonzero(distinct > 0) < 0.6 * len(distinct):
-                diagnostics.append("Voltage direction is ambiguous. Automatic exclusions were withheld.")
-            else:
-                keep = set(options.keep_rows)
-                for start, stop in _finite_sections(original_links):
-                    section = rows[start:stop + 1]
-                    proposals = proposed_excursions(voltage[section], charge[section], sign, tolerance)
-                    for index, reason in proposals.items():
-                        local_row = int(section[index])
-                        row = branch.start + local_row
-                        rejected = row not in keep
-                        noise.append(NoisePoint(row, reason, rejected))
-                        if rejected:
-                            excluded[local_row] = True
-                rows = rows[~excluded[rows]]
-            n_removed = sum(point.excluded for point in noise)
-            diagnostics.append(f"Automatic ICA exclusions: {n_removed}/{n_eligible} measurements "
-                               f"({n_removed / n_eligible:.2%}).")
+        noise = _review_noise(voltage, charge, rows, original_links, branch.start, sign, options, diagnostics)
+        for point in noise:
+            if point.excluded:
+                excluded[point.row - branch.start] = True
+        rows = rows[~excluded[rows]]
     else:
         if voltage[rows[-1]] == voltage[rows[0]]:
             return None
@@ -334,29 +428,10 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
         monotone |= (dv == 0) & ~supported
     withheld_gap = (n_excluded > 0) & ~supported & ~missing
     supported &= monotone
-    if not np.isfinite(bin_mV) or bin_mV <= 0:
-        raise ValueError("Voltage interval must be finite and positive")
-    step = bin_mV / 1000
     grid_support = v[~np.r_[False, same_point]] if linear else v
-    lo, hi = float(np.min(grid_support)), float(np.max(grid_support))
-    if origin:
-        requested_lo = options.minimum_V if options.minimum_V is not None else lo
-        requested_hi = options.maximum_V if options.maximum_V is not None else hi
-        if requested_lo < lo or requested_hi > hi:
-            diagnostics.append("Voltage limits were clipped to the retained range.")
-        lo, hi = max(lo, requested_lo), min(hi, requested_hi)
-    if hi <= lo:
+    grid, bin_mV, lo, hi = _voltage_grid(np.min(grid_support), np.max(grid_support), bin_mV, options, diagnostics)
+    if grid is None:
         return None
-    if origin and options.spacing == "points":
-        grid = np.linspace(lo, hi, options.points)
-        bin_mV = (hi - lo) * 1000 / (options.points - 1)
-    else:
-        span = (hi - lo) / step
-        if not np.isfinite(span) or span > 100_000:
-            return None  # the voltage interval is too fine for this branch
-        grid = lo + step * np.arange(int(np.floor(span + 1e-9)) + 1)
-        if origin:
-            grid[-1] = min(grid[-1], hi)  # eliminate endpoint overshoot from floating-point rounding
     if origin:
         in_range = (np.maximum(v[:-1], v[1:]) >= lo) & (np.minimum(v[:-1], v[1:]) <= hi)
         gap = (n_excluded > 0) & supported & in_range
