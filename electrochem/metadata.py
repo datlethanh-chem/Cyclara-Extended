@@ -2,13 +2,13 @@
 
 The header is the only place an export records the sample description, the
 mass and molar mass the operator typed into EC-Lab, and the programmed step
-table. Values are reported as *declared by the operator in EC-Lab*, not as
-verified facts; the analysis uses the mass only when the user passes it
-explicitly, and the header value is written beside it so a mismatch is
-visible.
+table. Header values are reported as declared by the operator. Studio can also
+read the active-material mass from the settings file for an MPR import.
 """
 from __future__ import annotations
 
+import codecs
+import math
 import re
 from datetime import datetime
 
@@ -39,6 +39,55 @@ _TEXT_ONLY = {"acquisition_started", "channel", "potential_control_range", "sett
               "electrode_material", "initial_state", "electrolyte", "electrode_connection", "potential_control"}
 
 _NUM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+
+_ACQUISITION_SUFFIX = re.compile(r"(?:_C[DE]?\d+)+$", re.IGNORECASE)
+_MPS_MASS = re.compile(r"\s*Mass of active material\s*:\s*(.*?)\s*mg\s*", re.IGNORECASE)
+
+
+def mps_active_mass(path):
+    """Return the mass in mg and filename of the best matching EC-Lab settings file."""
+    if path.suffix.lower() != ".mpr":
+        return None
+    stem = path.stem.casefold()
+    base = _ACQUISITION_SUFFIX.sub("", stem)
+    try:
+        candidates = [candidate for candidate in path.parent.iterdir()
+                      if candidate.suffix.lower() == ".mps" and candidate.is_file()
+                      and (stem == candidate.stem.casefold() or stem.startswith(candidate.stem.casefold() + "_"))]
+        if not candidates:
+            return None
+
+        def priority(candidate):
+            key = candidate.stem.casefold()
+            return key == stem, key == base, len(key)
+
+        match = max(candidates, key=priority)
+        if sum(priority(candidate) == priority(match) for candidate in candidates) != 1:
+            return None
+        raw = match.read_bytes()
+        if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            content = raw.decode("utf-16")
+        else:
+            try:
+                content = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                content = raw.decode("cp1252", errors="replace")
+    except (OSError, UnicodeError):
+        return None
+
+    masses = set()
+    for line in content.splitlines():
+        if found := _MPS_MASS.fullmatch(line):
+            value = found[1].replace(",", ".")
+            if _NUM.fullmatch(value):
+                mass = float(value)
+                if math.isfinite(mass) and mass > 0:
+                    masses.add(mass)
+    if len(masses) == 1:
+        return masses.pop(), match.name
+
 
 
 def _value(text: str):

@@ -17,7 +17,7 @@ The inspector is rebuilt whenever its record changes. Two rules make that safe:
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QToolButton, QVBoxLayout, QWidget)
 
@@ -38,6 +38,69 @@ def _label(text, role=None, wrap=True):
     lab.setWordWrap(wrap)
     lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
     return lab
+
+
+def _reference_combo():
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.NoInsert)
+    combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(6)
+    combo.setAccessibleName("Reference electrode")
+    combo.lineEdit().setPlaceholderText("Choose or type")
+    for reference in PRESETS:
+        combo.addItem(ref_text(reference), reference)
+    return combo
+
+
+def cell_defaults_dialog(parent, values):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Default cell information")
+    form = QFormLayout(dialog)
+    charge, configuration = QComboBox(), QComboBox()
+    for key, caption in ((None, "Ask on import"), ("ox", "Positive current"), ("red", "Negative current")):
+        charge.addItem(caption, key)
+    for key, caption in ((None, "Ask on import"), ("half", "Half-cell"), ("full", "Full-cell")):
+        configuration.addItem(caption, key)
+    charge.setCurrentIndex(max(0, charge.findData(values["charge"])))
+    configuration.setCurrentIndex(max(0, configuration.findData(values["configuration"])))
+    reference = _reference_combo()
+    reference.addItem("Custom", None)
+    reference.setEditText(ref_text(values["reference"]))
+
+    def reference_enabled():
+        reference.setEnabled(configuration.currentData() == "half")
+
+    def edit_custom(index):
+        if index == len(PRESETS):
+            reference.clearEditText()
+            reference.lineEdit().setFocus()
+
+    configuration.currentIndexChanged.connect(reference_enabled)
+    reference.activated.connect(edit_custom)
+    reference_enabled()
+    form.addRow("Charge current convention", charge)
+    form.addRow("Cell configuration", configuration)
+    form.addRow("Reference electrode", reference)
+    form.addRow(_label("Defaults apply to new imports. Individual cell settings can still be edited.", "muted"))
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Reset)
+
+    def reset():
+        charge.setCurrentIndex(0)
+        configuration.setCurrentIndex(0)
+        reference.clearEditText()
+
+    buttons.button(QDialogButtonBox.Reset).clicked.connect(reset)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+    if not dialog.exec():
+        return None
+    label = reference.currentText().strip() if reference.isEnabled() else ""
+    preset = reference.findText(ref_text(label))
+    if 0 <= preset < len(PRESETS):
+        label = reference.itemData(preset)
+    return {"charge": charge.currentData(), "configuration": configuration.currentData(), "reference": label}
 
 
 def metadata_checklist(parent, source, targets):
@@ -164,6 +227,7 @@ class Inspector(QScrollArea):
     metadataRequested = Signal(object)  # field key or None for the checklist
     clearRestored = Signal()             # "Clear them" on the restored-answers notice
     focusQuestion = Signal()
+    defaultInfoRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -203,6 +267,10 @@ class Inspector(QScrollArea):
         self.lay = QVBoxLayout(self.inner)
         self.lay.setContentsMargins(4, 4, 10, 12)
         self.lay.setSpacing(10)
+        defaults = QPushButton("Default cell information…")
+        defaults.setObjectName("default_cell_information")
+        defaults.clicked.connect(self.defaultInfoRequested.emit)
+        self.lay.addWidget(defaults)
 
     def _attach(self):
         """Attach the filled container. Filling first matters: children added to a container that is
@@ -417,15 +485,8 @@ class Inspector(QScrollArea):
                        ("full", "Full cell", "two-electrode terminal voltage")], rec.answers.configuration)
         row = QHBoxLayout()
         lab = QLabel("Reference")
-        combo = QComboBox()
-        combo.setEditable(True)
-        combo.setInsertPolicy(QComboBox.NoInsert)
-        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        combo.setMinimumContentsLength(6)
-        combo.setAccessibleName("Reference electrode")
+        combo = _reference_combo()
         combo.setToolTip("Names the potential reference. Choose Full-cell voltage to use the terminal-voltage signal.")
-        for reference in PRESETS:
-            combo.addItem(ref_text(reference), reference)
         combo.addItem("Full-cell voltage", "")
         combo.addItem("Custom", None)
         a = rec.answers
@@ -436,7 +497,6 @@ class Inspector(QScrollArea):
         ed.setObjectName("q_reference")
         ed.setAccessibleName("Reference electrode")
         ed.setProperty("committed", shown)
-        ed.setPlaceholderText("Choose or type")
         lab.setBuddy(combo)
         inner = self.inner
 
@@ -567,6 +627,10 @@ class Inspector(QScrollArea):
                     card.body.addWidget(b)
         self._number_row(card, "Active-material mass", "mass_mg", None if rec.answers.no_mass else rec.answers.mass_mg,
                          "mg", "q_mass", also={"no_mass": False})
+        if rec.answers.mass_mg is not None and not rec.answers.no_mass:
+            source = rec.answers.mass_mps_source
+            message = f"Automatically detected from {source}." if source else "Mass set for this cell."
+            card.body.addWidget(_label(message, "muted"))
         card.body.addWidget(_label("Active material only, not the composite or the whole electrode. "
                                    "A decimal point or comma; no thousands separator.", "muted"))
         b = ChoiceButton("No mass", "capacities in mAh, or per cm² if you give the electrode area")

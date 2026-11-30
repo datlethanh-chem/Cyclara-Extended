@@ -36,6 +36,7 @@ class Answers:
     configuration: str | None = None     # "half" (vs a reference or metal counter) or "full" (cell voltage)
     reference: str = ""                  # e.g. "Li+/Li", needed for "half"
     mass_mg: float | None = None
+    mass_mps_source: str = ""
     no_mass: bool = False                # "no mass": capacities in mAh, or per cm2 with an area
     area_cm2: float | None = None
     molar_mass_g_mol: float | None = None

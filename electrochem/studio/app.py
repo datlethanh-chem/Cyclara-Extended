@@ -45,7 +45,7 @@ from .help_dialogs import CiteDialog, MethodsDialog
 from .mapping import MappingPage
 from .motion import (DropOverlay, FadeStack, Ignition, IngestScreen, Motion, Reactor, Ripple, Sweep, ThemeReveal,
                      animate)
-from .inspector import Inspector, metadata_checklist
+from .inspector import Inspector, cell_defaults_dialog, metadata_checklist
 from .composition_controls import edit_axes, edit_material
 from .differential_controls import edit_differential
 from .model import DATASET_COLORS, Answers, DifferentialSettings, Record, metadata_values, open_questions
@@ -71,8 +71,10 @@ class AnswerCommand(QUndoCommand):
     """
 
     def __init__(self, win, rec, new: dict, text: str | None = None, restore=False):
+        if not restore and "mass_mg" in new and "mass_mps_source" not in new:
+            new = new | {"mass_mps_source": ""}
         old = {k: getattr(rec.answers, k) for k in new}
-        names = ", ".join(k.replace("_", " ") for k in new)
+        names = ", ".join(k.replace("_", " ") for k in new if k != "mass_mps_source")
         super().__init__(text or f"Set {names}")
         self.win, self.dataset_id, self.old, self.new = win, rec.dataset_id, old, dict(new)
         self.restore = restore                   # restoring a session's answers: the inspector says so
@@ -860,6 +862,7 @@ class MainWindow(QMainWindow):
         self.inspector = Inspector()
         self.inspector.answersChanged.connect(self._answer)
         self.inspector.metadataRequested.connect(self.answers_to_all)
+        self.inspector.defaultInfoRequested.connect(self.edit_cell_defaults)
         self.inspector.clearRestored.connect(self._clear_restored)
         self.info_panel = Panel(self.inspector, "Cell Info", edge="right")
         self.info_panel.toggled.connect(lambda on: self._set_panel("cell_info", on))
@@ -960,6 +963,7 @@ class MainWindow(QMainWindow):
         act("close_project", "Close project", "", self.project.close)
         act("open", "Open files…", QKeySequence.Open, lambda: self.open_files())
         act("folder", "Open a folder…", "Ctrl+Shift+O", lambda: self.open_folder())
+        act("cell_defaults", "Default cell information…", "", self.edit_cell_defaults)
         act("export", "Export figures and tables…", "Ctrl+E", lambda: self.export(None))
         act("close", "Close the selected file", QKeySequence.Close, lambda: self.close_record())
         act("close_all", "Close all files", "", self.close_all_records)
@@ -1024,7 +1028,7 @@ class MainWindow(QMainWindow):
         A, mb = self.act, self.menubar
         f = styled_menu(mb.addMenu("&File"))
         self.project.add_menus(f, styled_menu(mb.addMenu("&Project")), A)
-        f.addActions([A["open"], A["folder"]])
+        f.addActions([A["open"], A["folder"], A["cell_defaults"]])
         self.recent_menu = styled_menu(f.addMenu("Open recent"))
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         f.addSeparator(); f.addAction(A["export"])
@@ -1333,6 +1337,18 @@ class MainWindow(QMainWindow):
         self.toast.show_message(msg)
         self._status(msg)
 
+    def _cell_defaults(self):
+        return {key: self.settings.value(f"cell_defaults/{key}", blank)
+                for key, blank in (("charge", None), ("configuration", None), ("reference", ""))}
+
+    def edit_cell_defaults(self):
+        if (values := cell_defaults_dialog(self, self._cell_defaults())) is not None:
+            for key, value in values.items():
+                if value:
+                    self.settings.setValue(f"cell_defaults/{key}", value)
+                else:
+                    self.settings.remove(f"cell_defaults/{key}")
+
     def open_paths(self, paths):
         paths = [Path(path) for path in paths]
         projects = [path for path in paths if path.suffix.lower() == ".cyclara"]
@@ -1367,8 +1383,9 @@ class MainWindow(QMainWindow):
                          "opened instead; the Activity tab lists them")
         self.settings.setValue("last_dir", str(new[0].parent))
         recs = []
+        defaults = self._cell_defaults()
         for p in new:
-            rec = Record(p, default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)])
+            rec = Record(p, answers=Answers(**defaults), default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)])
             self._next_color += 1
             self.records.append(rec)
             recs.append(rec)
@@ -1416,6 +1433,8 @@ class MainWindow(QMainWindow):
             return
         rec.proposal = None
         if loaded.meta.get("profile"):
+            # Profile imports have already put current on a charge-positive convention.
+            rec.answers.charge = None
             rec.profile = loaded.meta.get("profile")
             if self._ingesting is rec:
                 self.ingest.step(f"Read with the {loaded.meta['instrument']} profile "
@@ -1433,7 +1452,16 @@ class MainWindow(QMainWindow):
             elif m:
                 self.ingest.step(f"The header states {m:g} mg of active material: offered, not applied", "note")
         self.results.activity.log(f"Read {rec.path.name}: {tab.n:,} rows, {tab.format}")
+        if loaded.mps_mass is not None and rec.answers.mass_mg is None and not rec.answers.no_mass:
+            mass, source = loaded.mps_mass
+            if mass > EC_LAB_DEFAULT_MASS_MG:
+                rec.answers.mass_mg, rec.answers.mass_mps_source = mass, source
         restored = self._restore_answers(rec)
+        if rec.answers.mass_mps_source and rec.answers.mass_mg is not None and not rec.answers.no_mass:
+            message = f"Detected {rec.answers.mass_mg:g} mg of active material from {rec.answers.mass_mps_source}"
+            self.results.activity.log(f"{rec.path.name}: {message}")
+            if self._ingesting is rec:
+                self.ingest.step(message, "note")
         if not restored and loaded.meta.get("profile") and rec.answers.charge is None:
             # the profile settled the direction (the step types named it, or the sign convention was declared
             # with evidence) and the reader made the current charge-positive: that answer is given, not guessed,
@@ -1463,15 +1491,29 @@ class MainWindow(QMainWindow):
     def _restore_answers(self, rec) -> bool:
         """Answers given for these exact bytes in an earlier session come back as one undo step."""
         saved = self.settings.value(self._source_answers_key(rec))
-        if not saved and not any(other is not rec and other.source_fingerprint == rec.source_fingerprint
-                                 for other in self.records):
-            saved = self.settings.value(f"answers/{rec.source_fingerprint}")
+        if not saved:
+            self.settings.beginGroup(f"source-answers/{rec.source_fingerprint}")
+            has_path_answers = bool(self.settings.childKeys())
+            self.settings.endGroup()
+            if not has_path_answers and not any(other is not rec and other.source_fingerprint == rec.source_fingerprint
+                                               for other in self.records):
+                saved = self.settings.value(f"answers/{rec.source_fingerprint}")
         if not saved:
             return False
         try:
             answers = Answers.from_dict(json.loads(saved))
         except Exception:
             return False
+        # Explicit saved answers take precedence. Fill gaps from this import.
+        current = rec.answers
+        if answers.charge is None:
+            answers.charge = "ox" if rec.profile else current.charge
+        if answers.configuration is None:
+            answers.configuration = current.configuration
+        if answers.configuration == "half" and not answers.reference:
+            answers.reference = current.reference
+        if answers.mass_mg is None and not answers.no_mass:
+            answers.mass_mg, answers.mass_mps_source = current.mass_mg, current.mass_mps_source
         diff = {k: v for k, v in answers.to_dict().items() if getattr(rec.answers, k) != v}
         if not diff:
             return False

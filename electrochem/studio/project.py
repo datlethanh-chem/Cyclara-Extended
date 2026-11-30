@@ -65,6 +65,7 @@ class ScientificAnswers(Model):
     configuration: Literal["half", "full"] | None = None
     reference: str = ""
     mass_mg: Positive | None = None
+    mass_mps_source: str = ""
     no_mass: StrictBool = False
     area_cm2: Positive | None = None
     molar_mass_g_mol: Positive | None = None
@@ -478,7 +479,7 @@ def signature(rec):
         for key in ("auto_clean", "tolerance_mV", "conservative", "keep_rows"):
             del processing[key]  # keep fingerprints of figures created with the historical methods
     inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
-                      rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(exclude={"active_material"}),
+                      rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(exclude={"active_material", "mass_mps_source"}),
                       processing]
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json", exclude={"molar_mass_mode"})})

@@ -30,7 +30,7 @@ from . import CREDIT, __version__, citation, differential, methods_text, origin_
 from .cleaning import exclude_voltage
 from .composition import Composition, ProfileAxes, chronology, profile_coordinates
 from .cycling import Settings, analyse, cumulative_charge, rows
-from .metadata import _raw_header, from_header, sibling_export, theoretical_from_header
+from .metadata import _raw_header, from_header, mps_active_mass, sibling_export, theoretical_from_header
 from .segment import segment
 from .table import load, with_potential
 
@@ -62,6 +62,7 @@ class Loaded:
     step has to map the columns and state the conventions before anything is computed."""
 
     header_sha256: str | None = None
+    mps_mass: tuple[float, str] | None = None
 
     @property
     def declared_mass_mg(self) -> float | None:
@@ -179,7 +180,7 @@ def open_file(path, *, native=False, encoding="cp1252", decimal=None, profile=No
     if hdr and source != path.name:
         with path.with_name(source).open("rb") as handle:
             header_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
-    return Loaded(path, tab, meta, meta["header_source"], header_sha256=header_sha256)
+    return Loaded(path, tab, meta, meta["header_source"], header_sha256=header_sha256, mps_mass=mps_active_mass(path))
 
 
 # --------------------------------------------------------------- analysing
