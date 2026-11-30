@@ -275,3 +275,63 @@ def test_selected_origin_exports_and_legend_layout(win, app, workspace, tmp_path
     assert [page["name"] for page in spec["pages"]] == ["Potential capacity", "Dqde", "Capacity efficiency"]
     assert "Building figure 3 of 3" in script
     assert not errors
+
+
+def test_figures_crossed_eye_is_preview_only(win, app, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from electrochem.studio import figures
+
+    monkeypatch.setattr(plateau_cell, "DT", 200.)
+    monkeypatch.setattr(plateau_cell, "N_CYCLES", 2)
+    load_cells(win, app, tmp_path)
+    studio = win.studio
+    win.show_view(win.stack.indexOf(studio))
+
+    paints, faded = [], []
+    icon = figures.invisibleEye.qicon
+
+    def paint_eye(painter, rect):
+        paints.append(rect)
+        icon.paint(painter, rect)
+
+    hide = figures._hidden_legend_entries
+
+    def fade(fig, page, name):
+        entries = hide(fig, page, name)
+        faded.extend(caption.get_alpha() for _, caption in entries)
+        return entries
+
+    monkeypatch.setattr(figures, "invisibleEye", SimpleNamespace(qicon=SimpleNamespace(paint=paint_eye)))
+    monkeypatch.setattr(figures, "_hidden_legend_entries", fade)
+    charge = Series("cell", "Cell", "#005599", "", "", 1, "charge", np.array([1., 2.]), np.array([3., 4.]),
+                    plot="profiles", point_numbers=np.array([1, 2]), excluded=np.zeros(2, dtype=bool))
+    discharge = replace(charge, branch="discharge")
+    panel = ComparisonData("profiles", "Capacity", "mAh", "Potential", "V", (charge, discharge))
+    studio.show_grid(Page((panel,), grid=GridOptions(rows=1, columns=1)))
+    pump(app)
+    assert not paints and not faded
+
+    def click_entry():
+        (left, bottom, right, top), = [bounds for _, _, _, texts, _ in studio.editor.targets
+                                     for kind, _, bounds, _ in texts if kind == "legend_entry"]
+        sheet = studio.sheet
+        pos = QPoint(round((left + right) * (sheet.width() - 2) / 2),
+                      round((1 - (bottom + top) / 2) * (sheet.height() - 2)))
+        QTest.mouseClick(sheet, Qt.LeftButton, pos=pos)
+        pump(app)
+
+    click_entry()
+    curves = studio.editable_page().panels[0].appearance.curves
+    assert all(not curves[trace.key].visible for trace in panel.series)
+    assert len(paints) == 1 and faded == [.35]
+
+    svg = figures._graph_bytes(*studio.displayed_figure, "svg")
+    assert b"<svg" in svg and b"Cell \xc2\xb7 cycle 1" not in svg and b"<image" not in svg
+    assert len(paints) == 1 and faded == [.35]
+
+    click_entry()
+    curves = studio.editable_page().panels[0].appearance.curves
+    assert all(curves[trace.key].visible for trace in panel.series)
+    assert len(paints) == 1 and faded == [.35]

@@ -11,11 +11,13 @@ import io
 from dataclasses import replace
 import threading
 
-from PySide6.QtCore import QMimeData, QSize, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QPixmap
+from PySide6.QtCore import QMimeData, QRect, QSize, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget, QToolButton)
+
+from pyqtgraph.icons import invisibleEye
 
 from .. import plotting, workflow
 from . import theme, worker
@@ -24,6 +26,7 @@ from .panels import Panel
 from ..palettes import CUSTOM, DIVERGING, SEQUENTIAL
 from .palette_controls import PaletteCombo
 from .plot_controls import ReadableCombo, plot_button
+from .plot_edit import CurveOptions
 from .publication import Page, PageOptions, build_page, click_targets
 
 RENDER_LOCK = threading.Lock()
@@ -111,19 +114,55 @@ def _graph_bytes(run, opts, name, format):
             plt.close(fig)
 
 
+def _hidden_legend_entries(fig, page, name):
+    """Fade captions and reserve their sample slots for the Qt preview icon."""
+    if page is None or all(style.visible for panel in page.panels for style in panel.appearance.curves.values()):
+        return []
+    hidden = []
+    for position, axis in enumerate(fig.axes):
+        panel = getattr(axis, "_cyclara_panel", position)
+        legend = axis.get_legend()
+        legends = ([legend] if legend is not None else []) + (fig.legends if position == 0 else [])
+        for legend in legends:
+            if not legend.get_visible():
+                continue
+            for sample, caption in zip(legend.legend_handles, legend.get_texts()):
+                label = getattr(caption, "_cyclara_legend_key", caption.get_text())
+                members = FigureEditor.legend_members(page, name, panel, label)
+                if members and not any(appearance.curves.get(key, CurveOptions()).visible
+                                       for _, appearance, keys in members for key in keys):
+                    caption.set_alpha(.35)
+                    if sample is not None:
+                        sample.set_visible(False)
+                    hidden.append((sample, caption))
+    return hidden
+
+
 def render(run, opts, name, dpi):
     """Draw the preview and record curve and axis hit locations in the worker."""
     with RENDER_LOCK:
         fig = _publication_figure(run, opts, name, interactive=True)
         fig.set_dpi(dpi)
+        page = opts.publication_page or opts.publication_source
+        hidden = _hidden_legend_entries(fig, page, name)
         checks = plotting.check_figure(fig, opts.journal)
         w, h = fig.get_size_inches() * 25.4
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=dpi, metadata={"Software": "electrochem-toolkit"})
         import matplotlib.pyplot as plt
         targets = click_targets(fig)
+        renderer = fig.canvas.get_renderer()
+        _, height = fig.canvas.get_width_height()
+        eyes = []
+        for sample, caption in hidden:
+            text = caption.get_window_extent(renderer)
+            marker = sample.get_window_extent(renderer) if sample is not None else None
+            center = text.x0 - renderer.points_to_pixels(caption.get_fontsize())
+            if marker is not None and 0 <= marker.x0 < marker.x1 <= text.x0:
+                center = marker.x0 + marker.width / 2
+            eyes.append((center, height - (text.y0 + text.height / 2), text.height))
         plt.close(fig)
-        return buf.getvalue(), checks, (w, h), targets, opts.publication_page or opts.publication_source
+        return buf.getvalue(), checks, (w, h), targets, page, eyes
 
 
 class FigureStudio(QWidget):
@@ -824,13 +863,22 @@ class FigureStudio(QWidget):
     def _rendered(self, token, out):
         if token != self._token:
             return
-        png, checks, (w, h), self.editor.targets, self.preview_page = out
+        png, checks, (w, h), self.editor.targets, self.preview_page, eyes = out
         self.displayed_figure = self._render_request
         self.preview_name = self.current
         self.measured_size = (self.current, self.journal.currentData(), (float(w), float(h)))
         pm = QPixmap()
         pm.loadFromData(png, "PNG")
-        pm.setDevicePixelRatio(self.devicePixelRatioF())
+        dpr = self.devicePixelRatioF()
+        pm.setDevicePixelRatio(dpr)
+        if eyes:
+            painter = QPainter(pm)
+            painter.setOpacity(.6)
+            icon = invisibleEye.qicon
+            for x, y, height in eyes:
+                size = max(8, min(16, round(height / dpr)))
+                icon.paint(painter, QRect(round(x / dpr - size / 2), round(y / dpr - size / 2), size, size))
+            painter.end()
         self.sheet.setPixmap(pm)
         self.sheet.setFixedSize(pm.size() / self.devicePixelRatioF() + QSize(2, 2))
         ppm, calibrated, zoom = self._scale

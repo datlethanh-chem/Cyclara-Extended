@@ -246,11 +246,10 @@ class FigureEditor(QObject):
                       "top": round(100 * (rect.top() - plot.top()) / plot.height(), 2)}
         self.change(index, legend_layout=data.appearance.legend_layout.model_copy(update=fields))
 
-    def toggle_legend(self, panel, label):
-        page = self.studio.editable_page()
+    @staticmethod
+    def legend_members(page, name, panel, label):
         if page is None or not 0 <= panel < len(page.panels):
-            return
-        name = self.studio.current
+            return []
         twins = {"capacity_efficiency": ((0, 1),), "average_voltage": ((0, 1),),
                  "summary": ((1, 4), (3, 5))}.get(name, ())
         indices = next((pair for pair in twins if panel in pair and max(pair) < len(page.panels)), (panel,))
@@ -258,7 +257,7 @@ class FigureEditor(QObject):
             indices = (0, 1)
         if page.grid and page.grid.shared_legend:
             indices = range(len(page.panels))
-        changes = []
+        members = []
         for index in indices:
             data = page.panels[index]
             keys = [trace.key for key, group in legend_groups(data) if key == label for trace in group]
@@ -270,7 +269,13 @@ class FigureEditor(QObject):
                         or (label == "Coulombic efficiency" and data.plot == "efficiency")
                         or (label.startswith("Hysteresis,") and data.plot == "hysteresis")]
             if keys:
-                changes.append((index, data.appearance, keys))
+                members.append((index, data.appearance, keys))
+        return members
+
+    def toggle_legend(self, panel, label):
+        page = self.studio.editable_page()
+        name = self.studio.current
+        changes = self.legend_members(page, name, panel, label)
         if not changes:
             return
         show = not any(appearance.curves.get(key, CurveOptions()).visible
