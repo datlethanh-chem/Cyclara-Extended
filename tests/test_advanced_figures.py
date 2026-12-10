@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 from matplotlib import pyplot as plt
 from PIL import Image
+from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QInputDialog
 
 import plateau_cell
@@ -111,3 +112,95 @@ def test_figure_transfer_and_preset_grid_project_roundtrip(workspace, win, app, 
     assert [curve.cycle for curve in win.studio.comparison.series] == [2, 2]
     assert control.figures["Overlay"].comparison.members[rec.dataset_id].cycles == "1"
     assert win.comparison.settings.members[rec.dataset_id].cycles == "1"
+
+
+def test_differential_orientation_guides_and_journal(workspace, win, app, tmp_path):
+    import csv
+
+    from electrochem import plotting
+    from electrochem.studio.figures import _publication_figure
+    from electrochem.studio.plot_clipboard import figure_columns
+    from electrochem.studio.publication import origin_appearance
+    from electrochem.studio.views import DifferentialView
+
+    control, messages = workspace
+    control.new()
+    win.open_paths([plateau_cell.write(tmp_path / "synthetic.mpt")])
+    pump(app)
+    win._answer({"charge": "ox", "configuration": "full", "mass_mg": 4.0})
+    pump(app)
+    run = win.rec.run
+    view = next(v for v in win.views if isinstance(v, DifferentialView))
+    view.show_record(win.rec, [1], 1)
+    before = [(t.x.copy(), t.y.copy()) for t in view.plot_tools.entries(view.plot)]
+    assert before
+
+    view.plot_tools.set_differential_orientation("horizontal")
+    for (x, y), trace in zip(before, view.plot_tools.entries(view.plot)):
+        np.testing.assert_array_equal(trace.x, y)
+        np.testing.assert_array_equal(trace.y, x)
+    assert win.rec.run is run
+
+    studio = win.studio
+    studio.journal.setCurrentIndex(studio.journal.findData("elsevier"))
+    win.open_native_publication("differential")
+    pump(app)
+    page = studio.editable_page()
+    source = page.panels[0]
+    assert studio.journal.currentData() == "nature"
+    assert source.appearance.potential_axis == "horizontal"
+    editor = studio.editor
+    editor.set_differential_orientation(0, "vertical")
+    pump(app)
+    current = studio.editable_page().panels[0]
+    for old, new in zip(source.series, current.series):
+        np.testing.assert_array_equal(old.x, new.y)
+        np.testing.assert_array_equal(old.y, new.x)
+    header = next(csv.reader(figure_columns(studio.editable_page(), (0,)).splitlines(), delimiter="\t"))
+    assert header[0].endswith(current.xlabel) and header[1].endswith(current.ylabel)
+    guides = editor.axis_values(0, "differential_guides")
+    assert guides["charge_arrow"].x < guides["charge_arrow"].end
+    editor.move_differential_guide(0, "discharge_arrow", QPointF(10, 10), QPointF(30, 20))
+    moved = studio.editable_page().panels[0].appearance.differential_guides["discharge_arrow"]
+    assert moved.x > guides["discharge_arrow"].x and moved.y < guides["discharge_arrow"].y
+    assert np.isclose(moved.end - moved.x, guides["discharge_arrow"].end - guides["discharge_arrow"].x)
+    editor.save_differential_guide(0, current, "charge_label", guides["charge_label"].model_copy(
+        update={"text": "Oxidation", "style": Typography(size=9, color="#123456"), "x": .71}))
+    editor.save_differential_guide(0, studio.editable_page().panels[0], "charge_arrow",
+                                   guides["charge_arrow"].model_copy(update={"visible": False}))
+    key = current.series[0].key
+    editor.change(0, curves={key: CurveOptions(label="Custom curve", visible=False, width=3.)},
+                  title="Custom title", x=AxisOptions(label="Custom derivative axis", interval=.5))
+    studio.journal.setCurrentIndex(studio.journal.findData("elsevier"))
+    studio._apply_journal_preset(studio.journal.currentIndex())
+    pump(app)
+    source_page, styled_page = studio.export_pages({"dqde"})["dqde"]
+    options = replace(studio.options(), publication_source=source_page, publication_page=styled_page)
+    figure = _publication_figure(run, options, "dqde")
+    try:
+        axis = figure.axes[0]
+        assert np.isclose(figure.get_figwidth(), plotting.col_width("single", "elsevier"))
+        assert axis.get_xlabel() == "Custom derivative axis"
+        assert axis.get_title() == "Custom title"
+        line = next(line for line in axis.lines if line.get_gid() == key)
+        assert not line.get_visible() and line.get_label() == "Custom curve" and line.get_linewidth() == 1.
+        charge = next(label for label in axis.texts if label.get_gid() == "differential-guide:charge_label")
+        assert charge.get_position()[0] == .71
+        assert charge.get_text() == "Oxidation" and charge.get_fontsize() == 9
+        assert not any(arrow.get_gid() == "differential-guide:charge_arrow" for arrow in axis.patches)
+        assert axis.get_legend().get_texts()[0].get_fontsize() == 7.
+        exported = origin_appearance(figure)[0][0]["differential_guides"]
+        assert any(note.get("text") == "Oxidation" for note in exported)
+        arrows = [note for note in exported if note["kind"] == "arrow"]
+        assert len(arrows) == 1 and len(arrows[0]["segments"]) > 1
+    finally:
+        plt.close(figure)
+    control.save_figure("Differential")
+    path = tmp_path / "differential.cyclara"
+    assert control.save(path) and control.open(path), messages
+    pump(app)
+    appearance = studio.editable_page().panels[0].appearance
+    assert studio.journal.currentData() == "elsevier"
+    assert appearance.potential_axis == "vertical"
+    assert appearance.differential_guides["charge_label"].text == "Oxidation"
+    assert not appearance.differential_guides["charge_arrow"].visible

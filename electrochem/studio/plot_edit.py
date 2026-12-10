@@ -23,7 +23,7 @@ class Options(BaseModel):
 
 class Typography(Options):
     family: str = ""
-    size: int | None = Field(default=None, ge=6, le=48)
+    size: float | None = Field(default=None, ge=5, le=48, allow_inf_nan=False)
     color: Color | Literal[""] = ""
     bold: bool | None = None
     italic: bool | None = None
@@ -44,7 +44,7 @@ class AxisOptions(Options):
     scientific: bool = False
     reversed: bool = False
     line_color: Color | Literal[""] = ""
-    minor_length: int | None = Field(default=None, ge=1, le=20)
+    minor_length: float | None = Field(default=None, ge=1, le=20, allow_inf_nan=False)
     minor_width: float | None = Field(default=None, gt=0, le=5)
     font: str = ""
     font_size: int | None = Field(default=None, ge=6, le=36)
@@ -180,10 +180,11 @@ class GraphicalGroup(Options):
 
 
 class Annotation(Options):
-    kind: Literal["text", "vertical", "horizontal", "x-range"]
+    kind: Literal["text", "vertical", "horizontal", "x-range", "y-range", "arrow"]
     x: Number = 0.0
     y: Number = 0.0
     end: Number = 0.0
+    end_y: Number = 0.0
     text: str = ""
     visible: bool = True
     style: Typography = Field(default_factory=Typography)
@@ -196,7 +197,8 @@ class Annotation(Options):
 
     @model_validator(mode="after")
     def range_order(self):
-        if self.kind == "x-range" and self.x >= self.end:
+        if ((self.kind == "x-range" and self.x >= self.end) or
+                (self.kind == "y-range" and self.y >= self.end)):
             raise ValueError("A shaded range needs an end greater than its start.")
         return self
 
@@ -247,6 +249,8 @@ class LegendLayout(Options):
 
 class PlotAppearance(Options):
     map_palette: str = ""
+    potential_axis: Literal["vertical", "horizontal"] = "vertical"
+    differential_guides: dict[str, Annotation] = Field(default_factory=dict)
 
     @field_validator("map_palette")
     @classmethod
@@ -289,6 +293,18 @@ class PlotAppearance(Options):
         if len(set(keys)) != len(keys) or len({g.id for g in self.graphical_groups}) != len(self.graphical_groups):
             raise ValueError("Each curve can belong to one graphical group in a plot.")
         return self
+
+
+def orient_differential(appearance, orientation):
+    """Keep axis properties and annotations attached to their physical quantities."""
+    if appearance.potential_axis == orientation:
+        return appearance
+    kinds = {"vertical": "horizontal", "horizontal": "vertical", "x-range": "y-range", "y-range": "x-range"}
+    notes = [note.model_copy(update={"kind": kinds.get(note.kind, note.kind), "x": note.y, "y": note.x,
+                                     **({"end": note.end_y, "end_y": note.end} if note.kind == "arrow" else {})})
+             for note in appearance.annotations]
+    return appearance.model_copy(update={"potential_axis": orientation, "x": appearance.y,
+                                         "y": appearance.x, "annotations": notes})
 
 
 def curve_presentation(data, trace):

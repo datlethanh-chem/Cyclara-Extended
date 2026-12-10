@@ -543,7 +543,7 @@ class DifferentialView(View):
             processing = QPushButton("dQ/dV processing…")
             processing.clicked.connect(self.processingRequested)
             lay.addWidget(processing, alignment=Qt.AlignLeft)
-        self.plot = self.new_plot()
+        self.plot = self.new_plot(source="differential")
         lay.addWidget(self.plot)
 
     def redraw(self):
@@ -562,9 +562,13 @@ class DifferentialView(View):
             self.set_empty(NO_CYCLES)
             return
         self.set_empty(None)
-        theme.style_plot(self.plot, xlabel=(f"dQ/d{sym} ({unit})", f"dQ/d{sym}"), ylabel=potential_titles(tab, s))
+        horizontal = self.plot_tools.appearance("differential").potential_axis == "horizontal"
+        derivative = f"dQ/d{sym} ({unit})", f"dQ/d{sym}"
+        potential = potential_titles(tab, s)
+        x_title, y_title = (potential, derivative) if horizontal else (derivative, potential)
+        theme.style_plot(self.plot, xlabel=x_title, ylabel=y_title)
         t = theme.tokens()
-        pi.addItem(pg.InfiniteLine(0, angle=90, pen=pg.mkPen(t.line_strong, width=1)))
+        pi.addItem(pg.InfiniteLine(0, angle=0 if horizontal else 90, pen=pg.mkPen(t.line_strong, width=1)))
         cols = self.colors()
         order = self.drawn()
         curves, withheld = differential_curves(run, order)
@@ -573,18 +577,19 @@ class DifferentialView(View):
             self.set_empty(NO_DQDE.format(sym=sym))
             return
         for c, cv in curves:
+            x, y = (cv.voltage_V, cv.dqdv) if horizontal else (cv.dqdv, cv.voltage_V)
             focus = c == self.focus
-            item = pg.PlotDataItem(cv.dqdv, cv.voltage_V, pen=_pen(cols.get(c, t.muted), 2.4 if focus else 1.2,
+            item = pg.PlotDataItem(x, y, pen=_pen(cols.get(c, t.muted), 2.4 if focus else 1.2,
                                                                    Qt.DashLine if self.preview(c) else Qt.SolidLine), connect="finite")
             item.setZValue(10 if focus else 1)
             if cv.reconstructed is not None and cv.reconstructed.any():
                 idx = cv.reconstructed
-                marker = pi.plot(cv.dqdv[idx], cv.voltage_V[idx], pen=None, symbol="o", symbolSize=6,
+                marker = pi.plot(x[idx], y[idx], pen=None, symbol="o", symbolSize=6,
                                  symbolBrush=None, symbolPen=cols.get(c, t.muted))
                 item._cyclara_companions = [marker]
-            pi.addItem(self.keep(item, cv.dqdv, cv.voltage_V, plot=self.plot, kind="differential", cycle=c,
+            pi.addItem(self.keep(item, x, y, plot=self.plot, kind="differential", cycle=c,
                                  branch=cv.direction, color=cols.get(c, t.muted)))
-            self._points.append((self.plot, cv.dqdv, cv.voltage_V,
+            self._points.append((self.plot, x, y,
                                  lambda k, c=c, cv=cv: f"Cycle {c}, {cv.direction}: dQ/d{sym} {cv.dqdv[k]:.4g} {unit} "
                                                        f"at {cv.voltage_V[k]:.4f} V ({cv.bin_mV:g} mV bins)"))
         origin = any(cv.origin_style for _, cv in curves)
@@ -605,7 +610,8 @@ class DifferentialView(View):
         self.set_note([] if self.compact else
                       [f"{grid_description}; constant-voltage stages excluded; "
                        + ("open circles mark reconstructed bins. Gaps indicate insufficient support."
-                          if run.interpolation is not None else "discharge left, charge right."),
+                          if run.interpolation is not None else
+                          "discharge below zero, charge above zero." if horizontal else "discharge left, charge right."),
                        *diagnostics, withheld_note(run, withheld, sym)])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()

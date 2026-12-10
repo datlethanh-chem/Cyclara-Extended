@@ -341,6 +341,16 @@ class NativePlotTools:
             curves[trace.key] = self.options(trace).model_copy(update={"visible": restore or trace.key in keys})
         self.save(entries[0].kind, curves=curves)
 
+    def set_differential_orientation(self, value):
+        from .plot_edit import orient_differential
+
+        current = self.appearance("differential")
+        if value != current.potential_axis:
+            self.owner.rec.plot_appearance["differential"] = orient_differential(current, value)
+            self.owner.redraw()
+            self.refresh()
+            self.owner.plotAppearanceChanged.emit()
+
     def menu(self, plot, traces, screen):
         menu = QMenu(self.owner)
         entries = self.entries(plot)
@@ -377,6 +387,13 @@ class NativePlotTools:
         menu.addAction("Rectangle zoom", lambda: self.owner.interaction.toggle("zoom"))
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
+        if source == "differential":
+            orientation = menu.addMenu("Potential axis")
+            current = self.appearance(source)
+            for value, label in (("vertical", "Vertical"), ("horizontal", "Horizontal")):
+                action = orientation.addAction(label, lambda _=False, value=value: self.set_differential_orientation(value))
+                action.setCheckable(True)
+                action.setChecked(value == current.potential_axis)
         if source in {"profiles", "differential", "waterfall", "peak_tracking", "capacity", "efficiency", "average_voltage",
                       "hysteresis", "voltage_time", "current_time"}:
             menu.addAction("Open in Figures", lambda: self.owner.publicationRequested.emit(source))

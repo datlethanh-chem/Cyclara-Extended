@@ -518,10 +518,10 @@ class ProjectUI:
         from .native_publication import GROUPS, comparison_appearance, single_settings
 
         if fig.layout is not None:
-            sources = [(f"layout:{panel.panel_id}", panel.study.settings(), panel.native_dq_units)
+            sources = [(f"layout:{panel.panel_id}", panel.study.settings(), panel.native_dq_units, panel.native_dq_orientation)
                        for panel in fig.layout.panels]
         elif fig.comparison is not None:
-            sources = [("comparison:0", fig.comparison.settings(), None)]
+            sources = [("comparison:0", fig.comparison.settings(), None, None)]
         else:
             from dataclasses import replace
 
@@ -532,17 +532,21 @@ class ProjectUI:
                 rec = replace(rec, plot_appearance=fig.appearance.plot_appearance)
             chosen = fig.appearance.picked or "potential_capacity"
             axes = fig.appearance.profile_axes or rec.profile_axes
+            differential = rec.plot_appearance.get("differential")
             sources = [(f"{chosen}:{index}", single_settings(rec, fig.cycles, kind, axes),
-                        fig.appearance.dqde_units if kind == "differential" else None)
+                        fig.appearance.dqde_units if kind == "differential" else None,
+                        differential.potential_axis if kind == "differential" and differential else "vertical")
                        for index, kind in enumerate(GROUPS.get(chosen, ()))
                        if kind != "efficiency" or fig.appearance.show_ce]
-        for key, settings, dq_units in sources:
+        for key, settings, dq_units, orientation in sources:
             settings.profile_axes = fig.appearance.publication_axes.get(key, settings.profile_axes)
             override = fig.appearance.publication_styles.get(key)
             if override is not None:
                 settings.appearance[settings.appearance_key] = (
                     comparison_appearance(override, "differential") if dq_units else override)
-            yield key, settings, dq_units
+                if dq_units or settings.plot == "differential" and "potential_axis" in override.model_fields_set:
+                    orientation = override.potential_axis
+            yield key, settings, dq_units, orientation
 
     def figure_sources(self):
         from .comparison import PLOTS
@@ -552,34 +556,39 @@ class ProjectUI:
         for name, fig in self.figures.items():
             if fig.layout is not None:
                 continue
-            for _, settings, dq_units in self._figure_panels(fig):
+            for _, settings, dq_units, orientation in self._figure_panels(fig):
                 label = f"Figure · {name}"
                 if fig.dataset_id is not None:
                     label += f" · {PLOTS[settings.plot]}"
                 sources[label] = project.FigurePanel(study=project.Study.model_validate(settings.to_dict()),
-                                                     native_dq_units=dq_units)
+                                                     native_dq_units=dq_units, native_dq_orientation=orientation or "vertical")
         return sources
 
     def apply_publication_preset(self, preset):
-        from .native_publication import native_differential
+        from .native_publication import native_differential, oriented_differential
 
         count = 0
         for name, fig in self.figures.items():
             updates = {}
-            for key, settings, dq_units in self._figure_panels(fig):
+            for key, settings, dq_units, orientation in self._figure_panels(fig):
                 if settings.plot == preset.plot:
                     data = collect(self.win.records, settings)
                     if dq_units:
-                        data = native_differential(data, dq_units)
+                        data = native_differential(data, dq_units, orientation)
+                    elif orientation is not None and data.plot == "differential":
+                        data = oriented_differential(data, orientation)
                     if data.series:
                         updates[key] = preset.for_plot(data)
             if not updates:
                 continue
             styles = fig.appearance.publication_styles | updates
-            appearance = fig.appearance.model_copy(update={"publication_styles": styles})
-            self.figures[name] = fig.model_copy(update={"appearance": appearance})
+            appearance = fig.appearance.model_copy(update={"publication_styles": styles,
+                                                           "journal": preset.journal or fig.appearance.journal})
+            size = preset.size_mm if preset.size_mm or preset.journal else fig.size_mm
+            self.figures[name] = fig.model_copy(update={"appearance": appearance, "size_mm": size})
             if name == self.active_figure:
                 self.win.studio.publication_styles = styles.copy()
+                self.win.studio.set_preset_dimensions(preset)
                 self.win.studio.publication_changed()
             count += 1
         self.changed()
@@ -692,7 +701,8 @@ class ProjectUI:
             panels = []
             for panel in figure.layout.panels:
                 data = collect(win.records, panel.study.settings())
-                panels.append(native_differential(data, panel.native_dq_units) if panel.native_dq_units else data)
+                panels.append(native_differential(data, panel.native_dq_units, panel.native_dq_orientation)
+                              if panel.native_dq_units else data)
             win.studio.show_grid(Page(tuple(panels), tuple(p.label for p in figure.layout.panels),
                                       figure.layout.options, panel_ids=tuple(p.panel_id for p in figure.layout.panels)))
         changed = signatures != figure.scientific_inputs

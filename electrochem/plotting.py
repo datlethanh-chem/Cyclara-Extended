@@ -611,6 +611,13 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     if any(cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, _, cv in curves):
         processing.append("Numerical curves include reconstructed dQ/dV bins.")
     fig._cyclara_processing = [*getattr(fig, "_cyclara_processing", ()), *processing]
+    left, right = "Discharge", "Charge"
+    if any(cv.reconstructed is not None for _, _, _, _, cv in curves):
+        signs = {side: sorted({cv.direction.capitalize() for _, _, _, _, cv in curves
+                               if side * np.nanmedian(cv.dqdv) > 0}) for side in (-1, 1)}
+        left = " / ".join(signs[-1]) or "Falling potential"
+        right = " / ".join(signs[1]) or "Rising potential"
+    ax._cyclara_differential_labels = left, right
     if orientation == "vertical":
         box(ax, lab, potential_label(tab, s))
         lim = (scale / norm) * 1.12
@@ -621,19 +628,6 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         data_lo = lo
         band = 0.15
         ax.set_ylim(lo, hi + (hi - lo) * band / (1 - band))
-        y_arrow = 1 - band * 0.42
-        left, right = "Discharge", "Charge"
-        if any(cv.reconstructed is not None for _, _, _, _, cv in curves):
-            signs = {side: sorted({cv.direction.capitalize() for _, _, _, _, cv in curves
-                                    if side * np.nanmedian(cv.dqdv) > 0}) for side in (-1, 1)}
-            left = " / ".join(signs[-1]) or "Falling potential"
-            right = " / ".join(signs[1]) or "Rising potential"
-        for x0, x1, text, xt in ((0.45, 0.06, left, 0.255), (0.55, 0.94, right, 0.745)):
-            ax.annotate("", xy=(x1, y_arrow), xytext=(x0, y_arrow), xycoords="axes fraction",
-                        arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18", lw=0.6, color=BLACK,
-                                        shrinkA=0, shrinkB=0))
-            ax.text(xt, y_arrow + 0.012, text, transform=ax.transAxes, ha="center", va="bottom",
-                    fontsize=_J.small_pt)
         if n and legend:
             legend_band(ax, n, ncol, "bottom")
         top = ax.get_ylim()[1]
@@ -646,10 +640,14 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
                          alignment="left")
     else:
         box(ax, potential_label(tab, s), lab)
-        ax.axhline(0, color=GREY, linewidth=0.5, zorder=1)
-        if n:
+        ax.axhline(0, color=GREY, linewidth=0.5, zorder=1, gid="zero")
+        lo, hi = ax.get_xlim()
+        ax.set_xlim(lo, hi + (hi - lo) * .15 / .85)
+        if n and legend:
             legend_band(ax, n, ncol, "top")
             ax.legend(loc="upper left", ncol=ncol, alignment="left")
+    from .studio.differential_guides import draw_guides
+    draw_guides(ax, (left, right), _J.small_pt, orientation, {})
     return fig
 
 

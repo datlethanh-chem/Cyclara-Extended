@@ -217,6 +217,7 @@ class FigurePanel(Model):
     study: Study
     label: str = Field(default="", max_length=80)
     native_dq_units: Literal["real", "au"] | None = None
+    native_dq_orientation: Literal["vertical", "horizontal"] = "vertical"
 
 
 class FigureGrid(Model):

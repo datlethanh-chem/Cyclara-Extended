@@ -93,7 +93,7 @@ def _font(name, style, *, ticks=False):
     if family:
         yield f'{name}.font=font("{_text(aliases.get(family, family))}");'
     if style.get("size"):
-        yield f"{name}.{'pt' if ticks else 'fsize'}={style['size']};"
+        yield f"{name}.{'pt' if ticks else 'fsize'}={style['size']:g};"
     if style.get("color"):
         yield f"{name}.color={_color(style['color'])};"
     if style.get("bold") is not None:
@@ -226,6 +226,13 @@ def _annotations(graph, notes):
         name = f"cyNote{i}"
         if note["kind"] == "text":
             yield from _note(name, note["text"], f"-a {note['x']} {note['y']}", note.get("style", {}))
+        elif note["kind"] == "arrow":
+            for j, points in enumerate(note["segments"]):
+                line = f"{name}_{j}"
+                coords = " ".join(f"{value:.12g}" for value in points)
+                yield f"draw -n {line} -w {note['width']} -l {coords};"
+                if note.get("color"):
+                    yield f"{line}.color={_color(note['color'])};"
         elif note["kind"] in {"horizontal", "vertical"} and (stroke := origin_line(note.get("line", "--"))) is not None:
             side, coord = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             yield f"draw -n {name} -a 2 -d {stroke} -w {note['width']} -l -{side} {note[coord]};"

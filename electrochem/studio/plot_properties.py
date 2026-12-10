@@ -90,7 +90,7 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None):
             "Title": (axis_fields["label"], *_text_fields("title_")),
             "Line and ticks": (axis_fields["width"], ("line_color", "Axis line color", "color"),
                                *(axis_fields[k] for k in ("direction", "length")),
-                               ("minor_length", "Minor tick length", int), ("minor_width", "Minor tick width", float)),
+                               ("minor_length", "Minor tick length", float), ("minor_width", "Minor tick width", float)),
             "Tick labels": (*_text_fields("tick_"), axis_fields["precision"], ("scientific", "Scientific notation", bool),
                             ("tick_text", "Custom tick labels (value=label; …)", "scientific")),
             "Visibility": AXIS_VISIBILITY,

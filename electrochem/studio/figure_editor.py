@@ -1,4 +1,6 @@
 """Appearance-only controls for the publication preview."""
+from math import atan2, cos, degrees, hypot, radians, sin
+
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
@@ -7,7 +9,7 @@ from .legend_item import drag_zone, legend_cursor
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
                             edit_fields)
 from .plot_clipboard import figure_columns
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend, curve_effective, legend_groups
+from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend, curve_effective, legend_groups, orient_differential
 from .publication import PageOptions, StylePreset
 
 
@@ -33,7 +35,8 @@ class FigureEditor(QObject):
     def menu(self, panel=None, target=None, text_hit=None):
         menu = QMenu(self.studio)
         if text_hit is not None:
-            menu.addAction("Edit this text…", lambda: self.edit_text_hit(panel, *text_hit))
+            label = "Edit this label or arrow…" if text_hit[0] == "differential_guide" else "Edit this text…"
+            menu.addAction(label, lambda: self.edit_text_hit(panel, *text_hit))
             if text_hit[0] == "annotation":
                 menu.addAction("Hide annotation", lambda: self.annotation_change(panel, text_hit[1], visible=False))
                 menu.addAction("Delete annotation", lambda: self.annotation_change(panel, text_hit[1], delete=True))
@@ -65,6 +68,20 @@ class FigureEditor(QObject):
         notes.addAction("Edit or delete annotation…", lambda: self.manage_annotations(panel))
         notes.addAction("Panel label…", lambda: self.edit_text_hit(panel, "panel_label", None, {}))
         notes.addAction("Clear annotations", lambda: self.change(panel, annotations=[]))
+        page = self.studio.editable_page()
+        if page and any(data.plot == "differential" for i, data in enumerate(page.panels) if panel is None or i == panel):
+            from .differential_guides import GUIDE_NAMES
+
+            orient = menu.addMenu("Potential axis")
+            for value, label in (("vertical", "Vertical"), ("horizontal", "Horizontal")):
+                action = orient.addAction(label, lambda _=False, value=value: self.set_differential_orientation(panel, value))
+                if panel is not None:
+                    action.setCheckable(True)
+                    action.setChecked(page.panels[panel].appearance.potential_axis == value)
+            guides = notes.addMenu("Differential capacity labels and arrows")
+            for key, name in GUIDE_NAMES.items():
+                guides.addAction(f"{name}…", lambda _=False, key=key: self.edit_differential_guide(panel, key))
+            guides.addAction("Restore default positions and appearance", lambda: self.change(panel, differential_guides={}))
         refs = menu.addMenu("Reference lines")
         refs.addAction("Add vertical line…", lambda: self.annotate(panel, kind="vertical"))
         refs.addAction("Add horizontal line…", lambda: self.annotate(panel, kind="horizontal"))
@@ -176,13 +193,16 @@ class FigureEditor(QObject):
             return True
         if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             hit = self.text_at(event.position())
-            if hit and hit[1] == "annotation":
+            if hit and hit[1] in {"annotation", "differential_guide"}:
                 self.drag = (hit, event.position())
         if event.type() == QEvent.MouseButtonRelease and self.drag is not None:
             hit, start = self.drag
             self.drag = None
             if (event.position() - start).manhattanLength() > 4:
-                self.move_annotation(hit[0], hit[2], start, event.position())
+                if hit[1] == "differential_guide":
+                    self.move_differential_guide(hit[0], hit[2], start, event.position())
+                else:
+                    self.move_annotation(hit[0], hit[2], start, event.position())
                 return True
         if event.type() == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
             self.drag = None
@@ -425,6 +445,9 @@ class FigureEditor(QObject):
         return next((axes.get(side, {}) for k, _, _, _, axes in self.targets if k == index), {})
 
     def edit_text_hit(self, index, kind, key, effective):
+        if kind == "differential_guide":
+            self.edit_differential_guide(index, key, effective)
+            return
         if kind == "annotation":
             self.annotate(index, key, effective)
             return
@@ -528,6 +551,80 @@ class FigureEditor(QObject):
             updates[side] = float(value)
         self.annotation_change(index, slot, **updates)
 
+    def set_differential_orientation(self, index, value):
+        if (chosen := self.panel(index)) is not None and chosen[1].plot == "differential":
+            appearance = chosen[1].appearance
+            if appearance.potential_axis != value:
+                self.apply(chosen[0], orient_differential(appearance, value))
+
+    def differential_guide(self, index, data, key):
+        from .differential_guides import defaults, transpose
+
+        if note := self.axis_values(index, "differential_guides").get(key):
+            return note
+        note = data.appearance.differential_guides.get(key) or defaults(("Discharge", "Charge"))[key]
+        return transpose(note) if data.appearance.potential_axis == "horizontal" else note
+
+    def save_differential_guide(self, index, data, key, note):
+        from .differential_guides import transpose
+
+        if data.appearance.potential_axis == "horizontal":
+            note = transpose(note)
+        self.change(index, differential_guides=data.appearance.differential_guides | {key: note})
+
+    def edit_differential_guide(self, index, key, effective=None):
+        from .differential_guides import GUIDE_NAMES
+
+        if (chosen := self.panel(index)) is None or chosen[1].plot != "differential":
+            return
+        index, data = chosen
+        note = self.differential_guide(index, data, key)
+        fields = (("visible", "Show", bool), ("x", "X position (axes fraction)", float),
+                  ("y", "Y position (axes fraction)", float))
+        saved = note.model_dump(exclude={"style"})
+        if note.kind == "arrow":
+            dx, dy = note.end - note.x, note.end_y - note.y
+            values = saved | {"length": hypot(dx, dy), "angle": degrees(atan2(dy, dx))}
+            fields += (("length", "Length (axes fraction)", float), ("angle", "Direction (degrees from +X)", float),
+                       ("width", "Arrow width (pt)", float), ("color", "Arrow color", "color"))
+        else:
+            values = saved | note.style.model_dump()
+            fields += (("text", "Text", "scientific"), *TEXT_FIELDS)
+            if effective is None:
+                effective = next((style for i, _, _, texts, _ in self.targets if i == index
+                                  for kind, k, _, style in texts if kind == "differential_guide" and k == key), {})
+
+        def validate(changes):
+            if note.kind == "arrow":
+                actual = values | changes
+                angle, length = radians(actual["angle"]), actual["length"]
+                if length <= 0:
+                    raise ValueError("Arrow length must be positive.")
+                actual.update(end=actual["x"] + length * cos(angle), end_y=actual["y"] + length * sin(angle))
+                return Annotation.model_validate({k: actual[k] for k in saved})
+            style = note.style.model_dump() | {k: v for k, v in changes.items() if k in Typography.model_fields}
+            actual = saved | {k: v for k, v in changes.items() if k in saved and k not in Typography.model_fields}
+            return Annotation.model_validate(actual | {"style": style})
+
+        result = edit_fields(self.studio, GUIDE_NAMES[key], fields, values, validate,
+                             effective=effective or {}, changed_only=True)
+        if result is not None:
+            self.save_differential_guide(index, data, key, result)
+
+    def move_differential_guide(self, index, key, start, end):
+        if (chosen := self.panel(index)) is None:
+            return
+        _, data = chosen
+        note = self.differential_guide(index, data, key)
+        _, (left, bottom, right, top), *_ = next(t for t in self.targets if t[0] == index)
+        (x0, y0), _ = self.position(start)
+        (x1, y1), _ = self.position(end)
+        dx, dy = float((x1 - x0) / (right - left)), float((y1 - y0) / (top - bottom))
+        changes = {"x": note.x + dx, "y": note.y + dy}
+        if note.kind == "arrow":
+            changes.update(end=note.end + dx, end_y=note.end_y + dy)
+        self.save_differential_guide(index, data, key, note.model_copy(update=changes))
+
     def select_curve(self, data, key):
         if not data.series:
             return []
@@ -604,7 +701,9 @@ class FigureEditor(QObject):
             return
         name = self.presets._name("Save publication style", self.presets.publication_presets)
         if name:
-            self.presets.publication_presets[name] = StylePreset.from_plot(chosen[1])
+            self.presets.publication_presets[name] = StylePreset.from_plot(
+                chosen[1], rendered=self.axis_values(chosen[0], "curves"),
+                journal=self.studio.journal.currentData(), size_mm=self.studio.saved_size())
             self.presets.enabled = True
             self.presets.changed()
 
@@ -624,10 +723,12 @@ class FigureEditor(QObject):
         presets = self.presets.publication_presets
         name = self.choose_preset([key for key, preset in presets.items() if preset.plot == data.plot])
         if name is not None:
+            preset = presets[name]
+            self.studio.set_preset_dimensions(preset)
             targets = (enumerate(self.studio.editable_page().panels) if all_panels else [(index, data)])
             for i, panel in targets:
                 if panel.plot == data.plot:
-                    self.apply(i, presets[name].for_plot(panel))
+                    self.apply(i, preset.for_plot(panel))
 
     def apply_saved_preset(self):
         presets = self.presets.publication_presets

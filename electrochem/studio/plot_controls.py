@@ -505,14 +505,14 @@ GENERAL_FIELDS = (
     ("grid", "Grid", {None: "Default", True: "Shown", False: "Hidden"}),
 )
 TEXT_FIELDS = (
-    ("family", "Font family", str), ("size", "Font size (pt)", int), ("color", "Text color", "color"),
+    ("family", "Font family", str), ("size", "Font size (pt)", float), ("color", "Text color", "color"),
     ("bold", "Bold", {None: "Inherited", True: "Bold", False: "Normal"}),
     ("italic", "Italic", {None: "Inherited", True: "Italic", False: "Upright"}),
 )
 ANNOTATION_FIELDS = (
     ("kind", "Type", {"text": "Text", "vertical": "Vertical line", "horizontal": "Horizontal line",
-                      "x-range": "Shaded X range"}),
-    ("x", "X / range start", float), ("y", "Y", float), ("end", "Range end", float), ("text", "Text", "scientific"), ("visible", "Show annotation", bool),
+                      "x-range": "Shaded X range", "y-range": "Shaded Y range"}),
+    ("x", "X", float), ("y", "Y", float), ("end", "Range end", float), ("text", "Text", "scientific"), ("visible", "Show annotation", bool),
 )
 
 

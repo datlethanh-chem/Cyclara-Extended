@@ -6,20 +6,14 @@ import numpy as np
 from ..cycling import capacity_basis
 from ..composition import ProfileAxes
 from .comparison import ComparisonSettings, Member, collect
-from .plot_edit import AxisOptions
+from .plot_edit import AxisOptions, orient_differential
 from .strip import compress
 
 
 def comparison_appearance(appearance, kind):
-    # The single-cell derivative has potential on Y; Comparison has it on X.
-    if kind != "differential":
-        return appearance.model_copy(deep=True)
-    annotations = [
-        note.model_copy(update={"kind": {"vertical": "horizontal", "horizontal": "vertical"}.get(note.kind, note.kind),
-                                "x": note.y, "y": note.x})
-        for note in appearance.annotations if note.kind != "x-range"
-    ]
-    return appearance.model_copy(update={"x": appearance.y, "y": appearance.x, "annotations": annotations}, deep=True)
+    if kind == "differential":
+        appearance = orient_differential(appearance, "horizontal")
+    return appearance.model_copy(deep=True)
 
 
 GROUPS = {
@@ -32,13 +26,21 @@ GROUPS = {
 }
 
 
-def native_differential(data, units):
+def native_differential(data, units, orientation="vertical"):
     magnitude = max((float(np.nanmax(np.abs(trace.y))) for trace in data.series), default=1.) or 1.
     divisor = magnitude if units == "au" else 1.
-    series = tuple(replace(trace, x=trace.y / divisor, y=trace.x) for trace in data.series)
+    series = tuple(replace(trace, y=trace.y / divisor) for trace in data.series)
+    return oriented_differential(replace(data, series=series, y_unit="a.u." if units == "au" else data.y_unit,
+                                         native_differential=True), orientation)
+
+
+def oriented_differential(data, orientation):
+    if data.appearance.potential_axis == orientation:
+        return data
+    series = tuple(replace(trace, x=trace.y, y=trace.x) for trace in data.series)
     return replace(data, series=series, x_quantity=data.y_quantity, y_quantity=data.x_quantity,
-                   x_unit="a.u." if units == "au" else data.y_unit, y_unit=data.x_unit,
-                   appearance=comparison_appearance(data.appearance, "differential"))
+                   x_unit=data.y_unit, y_unit=data.x_unit,
+                   appearance=orient_differential(data.appearance, orientation))
 
 
 def single_settings(rec, cycles, kind, axes):
@@ -78,7 +80,7 @@ def single_panels(run, options, name):
             data = replace(data, series=tuple(trace for trace in traces if np.isfinite(trace.y).any()))
         if kind == "differential":
             initial = rec.plot_appearance.get("differential")
-            data = native_differential(data, options.dqde_units)
+            data = native_differential(data, options.dqde_units, initial.potential_axis if initial else "vertical")
             if initial is not None:
                 data = replace(data, appearance=initial)
         if kind in {"efficiency", "hysteresis"} and panels:
@@ -129,7 +131,7 @@ def axis_visibility(ax, axis, options, side):
 
 
 def _axis_delta(ax, dimension, source, edited):
-    from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, FuncFormatter, MultipleLocator, ScalarFormatter
+    from matplotlib.ticker import AutoLocator, AutoMinorLocator, FormatStrFormatter, FuncFormatter, MultipleLocator, ScalarFormatter
     from ..scientific_text import decorate, mpl_text
 
     changes = {key for key in type(edited).model_fields if getattr(source, key) != getattr(edited, key)}
@@ -146,12 +148,11 @@ def _axis_delta(ax, dimension, source, edited):
             ax.autoscale_view()
         else:
             getattr(ax, f"set_{dimension}lim")(edited.low, edited.high)
-    if "interval" in changes and edited.interval is not None:
-        axis.set_major_locator(MultipleLocator(edited.interval))
+    if "interval" in changes and not edited.logarithmic:
+        axis.set_major_locator(MultipleLocator(edited.interval) if edited.interval is not None else AutoLocator())
     if {"minor", "minor_interval"} & changes:
         axis.set_minor_locator(MultipleLocator(edited.minor_interval) if edited.minor_interval else AutoMinorLocator())
-        if not edited.minor:
-            axis.set_tick_params(which="minor", **{side: False})
+        axis.set_tick_params(which="minor", **{side: edited.minor})
     if "width" in changes:
         ax.spines[side].set_linewidth(edited.width)
     if "line_color" in changes and edited.line_color:
@@ -166,12 +167,13 @@ def _axis_delta(ax, dimension, source, edited):
                              width=edited.minor_width or edited.width)
     if touches := changes & {"width", "length", "direction"}:
         axis.set_tick_params(which="major", **{key: getattr(edited, key) for key in touches})
-    if "scientific" in changes and edited.scientific:
-        formatter = ScalarFormatter(useMathText=True)
-        formatter.set_powerlimits((0, 0))
+    if {"scientific", "precision", "tick_labels"} & changes and not edited.logarithmic:
+        if edited.scientific:
+            formatter = ScalarFormatter(useMathText=True)
+            formatter.set_powerlimits((0, 0))
+        else:
+            formatter = ScalarFormatter() if edited.precision is None else FormatStrFormatter(f"%.{edited.precision}f")
         axis.set_major_formatter(formatter)
-    elif "precision" in changes and edited.precision is not None:
-        axis.set_major_formatter(FormatStrFormatter(f"%.{edited.precision}f"))
     if "tick_labels" in changes:
         labels = {float(key): mpl_text(text) for key, text in edited.tick_labels.items()}
         previous = axis.get_major_formatter()
@@ -201,6 +203,32 @@ def secondary_delta(ax, top, panel, before, edited):
     _axis_delta(top, "x", before, edited.model_copy(update={"low": before.low, "high": before.high,
                                                            "reversed": before.reversed}))
 
+
+def _transpose_axes(ax, orientation):
+    from copy import copy
+
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    xlabel, ylabel = ax.get_xlabel(), ax.get_ylabel()
+    xaxis, yaxis = ax.xaxis, ax.yaxis
+    xticks, yticks = [tuple(copy(getattr(axis, f"get_{name}")()) for name in
+                           ("major_locator", "minor_locator", "major_formatter")) for axis in (xaxis, yaxis)]
+    xscale, yscale = ax.get_xscale(), ax.get_yscale()
+    for axis, scale, ticks in ((xaxis, yscale, yticks), (yaxis, xscale, xticks)):
+        if axis.get_scale() != scale:
+            (ax.set_xscale if axis is xaxis else ax.set_yscale)(scale)
+        axis.set_major_locator(ticks[0])
+        axis.set_minor_locator(ticks[1])
+        axis.set_major_formatter(ticks[2])
+    ax.set_xlabel(ylabel)
+    ax.set_ylabel(xlabel)
+    for zero in [line for line in ax.lines if line.get_gid() == "zero"]:
+        (ax.axhline if orientation == "horizontal" else ax.axvline)(
+            0, color=zero.get_color(), linewidth=zero.get_linewidth(), zorder=zero.get_zorder(), gid="zero")
+        zero.remove()
+    ax.set_xlim(ylim)
+    ax.set_ylim(xlim)
+
+
 def apply_overrides(fig, base, page):
     """Modify the existing publication artists, leaving all untouched properties alone."""
     from ..scientific_text import decorate
@@ -218,12 +246,15 @@ def apply_overrides(fig, base, page):
         ax = fig.axes[index]
         ax._cyclara_panel = index
         before, after = original.appearance, panel.appearance
+        transposed = panel.plot == "differential" and before.potential_axis != after.potential_axis
+        if transposed:
+            _transpose_axes(ax, after.potential_axis)
         for trace in panel.series:
             line = by_key.get(trace.key, by_key.get(trace.key.split("/", 1)[-1]))
             if line is None:
                 continue
             line.set_gid(trace.key)
-            if trace.excluded.any():
+            if transposed or trace.excluded.any():
                 line.set_data(trace.x, trace.plotted_y)
             old, new = (app.curves.get(trace.key, CurveOptions()) for app in (before, after))
             edits = {name: getattr(new, key) for key, name in names.items()
@@ -261,7 +292,12 @@ def apply_overrides(fig, base, page):
             if old.label != new.label and new.label:
                 line.set_label(new.label)
         for dimension in ("x", "y"):
-            _axis_delta(ax, dimension, getattr(before, dimension), getattr(after, dimension))
+            source = AxisOptions() if transposed else getattr(before, dimension)
+            settings = getattr(after, dimension)
+            if transposed and settings.reversed:
+                # The swapped limits already carry the reversal.
+                source = source.model_copy(update={"reversed": True})
+            _axis_delta(ax, dimension, source, settings)
         for top in ax.child_axes:
             if hasattr(top, "xaxis"):
                 secondary_delta(ax, top, panel, before.top, after.top)
@@ -271,6 +307,8 @@ def apply_overrides(fig, base, page):
         if before.font != after.font or before.font_size != after.font_size:
             from matplotlib.text import Text
             for artist in ax.findobj(Text):
+                if (artist.get_gid() or "").startswith("differential-guide:"):
+                    continue
                 if before.font != after.font and after.font:
                     artist.set_fontfamily(after.font)
                 if before.font_size != after.font_size and after.font_size is not None:
@@ -319,10 +357,16 @@ def apply_overrides(fig, base, page):
                     decorate(label, **after.legend_style.model_dump())
                 if before.legend_font_size != after.legend_font_size and after.legend_font_size is not None:
                     label.set_fontsize(after.legend_font_size)
-        if before.annotations != after.annotations:
+        if transposed or before.annotations != after.annotations:
             for artist in (*ax.texts, *ax.lines, *ax.patches):
                 if (artist.get_gid() or "").startswith("annotation:"):
                     artist.remove()
             from .comparison import draw_annotations
             draw_annotations(ax, after.annotations)
+        if (labels := getattr(ax, "_cyclara_differential_labels", None)) and (
+                transposed or before.differential_guides != after.differential_guides):
+            from .. import plotting
+            from .differential_guides import draw_guides
+
+            draw_guides(ax, labels, plotting._J.small_pt, after.potential_axis, after.differential_guides)
     return fig

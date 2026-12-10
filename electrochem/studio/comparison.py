@@ -222,6 +222,7 @@ class ComparisonData:
     polarisation_results: tuple[PolarisationResult, ...] = ()
     stack_regions: bool = False
     nonstackable: frozenset[tuple[str, str]] = frozenset()
+    native_differential: bool = False
 
     @cached_property
     def statistics_available(self):
@@ -462,6 +463,8 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     if (plot != "rate" or options.rate.mode == "actual") and any(len(names) != len(inputs) for names in stage_markers.values()):
         warnings.append("Rate stage definitions vary by cell. The stage table lists each dataset’s definitions.")
     warnings.sort(key=lambda message: "Large cleaning gap reconstructed" not in message)
+    if plot == "differential":
+        appearance = appearance.model_copy(update={"potential_axis": "horizontal"})
     return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
                           stages, tuple(stage_summary), extracted, marker, axes, secondary,
                           rate=options.rate if plot == "rate" else None)
@@ -741,8 +744,10 @@ def draw_annotations(ax, notes):
                                    xycoords=("data", "axes fraction") if vertical else ("axes fraction", "data"),
                                    ha="right", va="bottom", gid=f"annotation:{index}")
                 decorate(text, note.text, **note.style.model_dump())
-        elif note.kind == "x-range":
-            ax.axvspan(note.x, note.end, color="gray", alpha=0.2, gid=f"annotation:{index}")
+        elif note.kind in {"x-range", "y-range"}:
+            vertical = note.kind == "x-range"
+            (ax.axvspan if vertical else ax.axhspan)(note.x if vertical else note.y, note.end,
+                                                     color="gray", alpha=0.2, gid=f"annotation:{index}")
         else:
             label = ax.text(note.x, note.y, note.text, gid=f"annotation:{index}")
             decorate(label, note.text, **note.style.model_dump())
@@ -896,6 +901,11 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
     if boundaries or data.stages or data.extraction_marker or appearance.annotations:
         ax.set_xlim(xlim)
         ax.set_ylim(ylim)
+    if data.plot == "differential" and (data.native_differential or appearance.differential_guides) and data.series:
+        from .differential_guides import draw_guides
+
+        draw_guides(ax, ("Discharge", "Charge"), plotting.JOURNALS[journal].small_pt,
+                    appearance.potential_axis, appearance.differential_guides)
     if branch_legend(data) and appearance.legend != "hidden":
         for label, fill in (("Charge", "none"), ("Discharge", "black")):
             ax.plot([], [], linestyle="none", marker="o", markeredgecolor="black",

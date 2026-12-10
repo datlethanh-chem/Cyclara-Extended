@@ -254,7 +254,10 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                  "legend_layout": data.appearance.legend_layout.model_dump(), "title": _origin_text(data.appearance.title),
                  "title_style": data.appearance.title_style.model_dump(),
                  "notes": list(dict.fromkeys(note for entry in entries for note in entry.warnings)),
-                 "annotations": exported_notes(data),
+                 "annotations": exported_notes(data) + [
+                     note | {"text": _origin_text(note.get("text", ""))}
+                     for note in axes.get(a, {}).get("differential_guides", ())
+                 ],
                  "stages": [stage.model_dump() | {"display": label} for stage, label in data.stages],
                  "waterfall": data.waterfall.model_dump() if data.waterfall else None,
                  "rate": data.rate.model_dump() if data.rate else None,
@@ -1056,6 +1059,13 @@ def custom_graph(graph):
             lt(primary, f'label -s -n {name} "{safe_text(note["text"])}";',
                f"{name}.x={note['x']};", f"{name}.y={note['y']};")
             font(primary, name, note.get("style", {}))
+        elif note["kind"] == "arrow":
+            for j, points in enumerate(note["segments"]):
+                line = f"{name}_{j}"
+                coords = " ".join(f"{value:.12g}" for value in points)
+                lt(primary, f"draw -n {line} -w {note['width']} -l {coords};")
+                if color := rgb(note.get("color")):
+                    lt(primary, f"{line}.color={color};")
         elif note["kind"] in {"horizontal", "vertical"} and note.get("line") != "none":
             direction, key = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             lt(primary, f"draw -n {name} -l -{direction} {note[key]};")

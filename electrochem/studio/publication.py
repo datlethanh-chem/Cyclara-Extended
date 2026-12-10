@@ -24,41 +24,99 @@ class GridOptions(Options):
     shared_legend: bool = False
 
 
+def journal_appearance(data, journal):
+    """Apply the existing journal defaults while retaining what the plot shows."""
+    from ..plotting import JOURNALS, style
+
+    template = JOURNALS[journal]
+    defaults = style(template)
+    appearance = data.appearance
+    family = defaults["font.family"]
+
+    def typography(current, size):
+        return current.model_copy(update={"family": family, "size": size})
+
+    updates = {
+        "font": family, "font_size": int(template.text_pt), "legend_font_size": None,
+        "legend_style": typography(appearance.legend_style, template.small_pt),
+        "title_style": typography(appearance.title_style, template.text_pt),
+        "panel_style": typography(appearance.panel_style, template.panel_pt),
+    }
+    for side in ("x", "y", "top", "right"):
+        axis = getattr(appearance, side)
+        prefix = "x" if side in {"x", "top"} else "y"
+        updates[side] = axis.model_copy(update={
+            "width": defaults["axes.linewidth"], "direction": defaults[f"{prefix}tick.direction"],
+            "length": int(defaults[f"{prefix}tick.major.size"]), "minor_width": defaults[f"{prefix}tick.minor.width"],
+            "minor": defaults[f"{prefix}tick.minor.visible"], "minor_length": defaults[f"{prefix}tick.minor.size"],
+            "interval": None, "minor_interval": None, "precision": None, "scientific": False,
+            "text_style": typography(axis.text_style, template.text_pt),
+            "tick_style": typography(axis.tick_style, template.text_pt),
+        })
+    curves = dict(appearance.curves)
+    for trace in data.series:
+        original = curves.get(trace.key, CurveOptions())
+        curves[trace.key] = original.model_copy(update={"width": defaults["lines.linewidth"],
+                                                        "size": defaults["lines.markersize"],
+                                                        "explicit_sizes": ["width", "size"]})
+    return appearance.model_copy(update=updates | {"curves": curves})
+
+
 class StylePreset(Options):
     plot: str
     appearance: PlotAppearance
     curves: list[CurveOptions] = Field(default_factory=list)
     quantities: tuple[str, str, str, str] | None = None
+    journal: str | None = None
+    size_mm: tuple[float, float] | None = None
 
     @classmethod
-    def from_plot(cls, data):
+    def from_plot(cls, data, *, rendered=None, journal=None, size_mm=None):
+        rendered = rendered or {}
         styles = []
         for trace in legend_series(data):
             options, color, *_ = curve_presentation(data, trace)
-            styles.append(options.model_copy(update={"color": color, "label": ""}))
+            values = rendered.get(trace.key, rendered.get(trace.key.split("/", 1)[-1], {}))
+            edits = {key: value for key, value in values.items()
+                     if key in CurveOptions.model_fields and key not in {"visible", "label"}}
+            styles.append(options.model_copy(update={"color": color, "label": "", **edits,
+                                                     "explicit_sizes": ["width", "size"]}))
         return cls(plot=data.plot, appearance=data.appearance.model_copy(update={"curves": {}}), curves=styles,
-                   quantities=(data.x_quantity, data.x_unit, data.y_quantity, data.y_unit))
+                   quantities=(data.x_quantity, data.x_unit, data.y_quantity, data.y_unit),
+                   journal=journal, size_mm=size_mm)
 
     def for_plot(self, data):
         if data.plot != self.plot:
             raise ValueError("Choose a preset for this plot type.")
         curves = dict(data.appearance.curves)
         for trace, style in zip(legend_series(data), self.curves):
-            name = curves.get(trace.key, CurveOptions()).label
-            curves[trace.key] = style.model_copy(update={"label": name})
+            previous = curves.get(trace.key, CurveOptions())
+            curves[trace.key] = style.model_copy(update={"label": previous.label, "visible": previous.visible})
         # Limits, scales and annotations are source-coordinate dependent.
-        changes = {"curves": curves, "annotations": data.appearance.annotations,
-                   "panel_label": data.appearance.panel_label, "legend_labels": data.appearance.legend_labels}
+        target = data.appearance
+        changes = {"curves": curves, "annotations": target.annotations, "graphical_groups": target.graphical_groups,
+                   "panel_label": target.panel_label, "legend_labels": target.legend_labels,
+                   "title": target.title, "legend_title": target.legend_title,
+                   "potential_axis": target.potential_axis, "differential_guides": target.differential_guides,
+                   "legend_layout": self.appearance.legend_layout.model_copy(update={
+                       key: getattr(target.legend_layout, key) for key in ("order", "breaks", "hidden")}),
+                   "statistics": self.appearance.statistics.model_copy(
+                       update={"individuals": target.statistics.individuals, "mean": target.statistics.mean})}
         for index, (side, quantity) in enumerate((("x", (data.x_quantity, data.x_unit)),
                                                   ("y", (data.y_quantity, data.y_unit)))):
-            source, target = getattr(self.appearance, side), getattr(data.appearance, side)
+            source, axis = getattr(self.appearance, side), getattr(target, side)
             compatible = self.quantities is None or self.quantities[index * 2:index * 2 + 2] == quantity
             changes[side] = source.model_copy(update={
-                "low": target.low, "high": target.high, "logarithmic": target.logarithmic,
-                "label": source.label if compatible else target.label,
-                "interval": source.interval if compatible and not target.logarithmic else target.interval,
-                "minor_interval": source.minor_interval if compatible and not target.logarithmic else target.minor_interval,
+                "low": axis.low, "high": axis.high, "logarithmic": axis.logarithmic,
+                "label": axis.label, "reversed": axis.reversed, "tick_labels": axis.tick_labels,
+                "interval": source.interval if compatible and not axis.logarithmic else axis.interval,
+                "minor_interval": source.minor_interval if compatible and not axis.logarithmic else axis.minor_interval,
             })
+        for side in ("top", "right"):
+            axis = getattr(target, side)
+            changes[side] = getattr(self.appearance, side).model_copy(update={
+                key: getattr(axis, key) for key in ("label", "low", "high", "reversed", "tick_labels",
+                                                   "interval", "minor_interval", "logarithmic")})
         return self.appearance.model_copy(update=changes)
 
 
@@ -74,11 +132,19 @@ class Page:
         return f"{name}:{self.panel_ids[index] if self.panel_ids else index}"
 
     def styled(self, styles, axes, name):
-        return replace(self, panels=tuple(
-            replace(data, appearance=styles.get(self.style_key(name, index), data.appearance),
-                    profile_axes=axes.get(self.style_key(name, index), data.profile_axes))
-            for index, data in enumerate(self.panels)
-        ))
+        from .native_publication import oriented_differential
+
+        panels = []
+        for index, data in enumerate(self.panels):
+            key = self.style_key(name, index)
+            appearance = styles.get(key, data.appearance)
+            # Old comparison figure overrides predate orientation and used potential on X.
+            if data.plot == "differential" and not data.native_differential and "potential_axis" not in appearance.model_fields_set:
+                appearance = appearance.model_copy(update={"potential_axis": "horizontal"})
+            if data.plot == "differential":
+                data = oriented_differential(data, appearance.potential_axis)
+            panels.append(replace(data, appearance=appearance, profile_axes=axes.get(key, data.profile_axes)))
+        return replace(self, panels=tuple(panels))
 
 
 def _axis_signature(data, side):
@@ -204,6 +270,14 @@ def click_targets(fig):
         texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
                   _text_values(artist)) for artist, kind, key in artists
                  if artist.get_visible() and artist.get_text()]
+        for artist in (*axis.texts, *axis.patches):
+            gid = artist.get_gid() or ""
+            if not gid.startswith("differential-guide:"):
+                continue
+            bounds = artist.get_window_extent(renderer).padded(4)
+            effective = _text_values(artist) if hasattr(artist, "get_text") else {}
+            texts.append(("differential_guide", gid.split(":", 1)[1],
+                          tuple(bounds.extents / np.tile(scale, 2)), effective))
         texts[:0] = [("legend_box", None, tuple(legend.get_window_extent(renderer).extents / np.tile(scale, 2)), {})
                      for legend in visible_legends]
         for legend in visible_legends:
@@ -216,6 +290,7 @@ def click_targets(fig):
                 key = getattr(label, "_cyclara_legend_key", label.get_text())
                 texts.append(("legend_entry", key, tuple(extent.extents / np.tile(scale, 2)), _text_values(label)))
         axes = effective_axes(axis, legends)
+        axes["differential_guides"] = getattr(axis, "_cyclara_differential_guides", {})
         targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets
 
@@ -289,6 +364,30 @@ def origin_appearance(fig):
         style["bounds"] = tuple(axis.get_position().bounds)
         style["legend_entries"] = entries
         style["curve_labels"] = {line.get_gid(): line.get_label() for line in axis.lines if line.get_gid()}
+        guide_prefix = "differential-guide:"
+        inverse = axis.transData.inverted()
+        notes = []
+        for label in axis.texts:
+            if (label.get_gid() or "").startswith(guide_prefix):
+                x, y = inverse.transform(label.get_transform().transform(label.get_position()))
+                text = _text_values(label)
+                notes.append({"kind": "text", "x": x, "y": y, "text": text.pop("text"), "style": text})
+        for arrow in axis.patches:
+            if (arrow.get_gid() or "").startswith(guide_prefix):
+                from matplotlib.colors import to_hex
+
+                # Export editable line segments using the final arrow geometry, including the head.
+                polygons = arrow.get_transform().transform_path(arrow.get_path()).to_polygons(closed_only=False)
+                segments = []
+                for polygon in polygons:
+                    vertices = inverse.transform(polygon)
+                    segments.extend([float(x1), float(y1), float(x2), float(y2)]
+                                    for (x1, y1), (x2, y2) in zip(vertices, vertices[1:])
+                                    if (x1, y1) != (x2, y2) and np.isfinite([x1, y1, x2, y2]).all())
+                notes.append({"kind": "arrow", "segments": segments, "width": arrow.get_linewidth(),
+                              "color": to_hex(arrow.get_edgecolor())})
+        if notes:
+            style["differential_guides"] = notes
         if legends and legends[0].get_visible():
             bbox = legends[0].get_window_extent(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
             style["legend_anchor"] = (float(bbox.x0), float(bbox.y1))
@@ -328,7 +427,7 @@ def _text_values(artist):
     from matplotlib.colors import to_hex
 
     return {"text": getattr(artist, "_cyclara_text", artist.get_text()), "family": artist.get_fontfamily()[0],
-            "size": round(artist.get_fontsize()), "color": to_hex(artist.get_color()),
+            "size": artist.get_fontsize(), "color": to_hex(artist.get_color()),
             "bold": artist.get_fontweight() in ("bold", 700), "italic": artist.get_fontstyle() != "normal"}
 
 

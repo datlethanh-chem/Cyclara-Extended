@@ -243,6 +243,7 @@ class FigureStudio(QWidget):
 
         combo("Journal rules", [(f"{j.name} ({', '.join(f'{v:g}' for v in j.widths_mm.values())} mm)", k)
                                 for k, j in plotting.JOURNALS.items()], "journal")
+        self.journal.activated.connect(self._apply_journal_preset)
         palette_label = QLabel("Cycle colours")
         self._option_labels["palette"] = palette_label
         sl.addWidget(palette_label)
@@ -528,6 +529,28 @@ class FigureStudio(QWidget):
         if self.comparison is not None:
             self.appearanceChanged.emit(*self._appearance())
 
+    def start_publication(self):
+        self.size_override = None
+        self.page_options = PageOptions()
+        self._apply_appearance("nature", self._appearance()[1])
+        self.publication_changed()
+
+    def set_preset_dimensions(self, preset):
+        if preset.journal in plotting.JOURNALS:
+            self._apply_appearance(preset.journal, self._appearance()[1])
+        if preset.size_mm is not None or preset.journal in plotting.JOURNALS:
+            self.size_override = preset.size_mm
+
+    def _apply_journal_preset(self, _index):
+        from .publication import journal_appearance
+
+        self.size_override = None
+        if page := self.editable_page():
+            for index, panel in enumerate(page.panels):
+                self.publication_styles[page.style_key(self.current, index)] = journal_appearance(
+                    panel, self.journal.currentData())
+        self.publication_changed()
+
     def show_comparison(self, data, settings, *, follow=True):
         from .comparison import ComparisonSettings
         self.comparison_settings = ComparisonSettings.from_dict(settings.to_dict())
@@ -772,9 +795,12 @@ class FigureStudio(QWidget):
         pages = {}
         overrides = self.publication_styles.keys() | self.publication_axes.keys()
         for name in workflow.ORDER:
-            if name not in plots or not (origin or any(key.startswith(f"{name}:") for key in overrides)):
+            if name not in plots or not (origin or name == "dqde" or any(key.startswith(f"{name}:") for key in overrides)):
                 continue
             if (source := self.source_page(name)) is not None:
+                if name == "dqde" and not origin and not any(key.startswith("dqde:") for key in overrides):
+                    if source.panels[0].appearance.potential_axis == "vertical":
+                        continue
                 pages[name] = (source, source.styled(self.publication_styles, self.publication_axes, name))
         return pages
 

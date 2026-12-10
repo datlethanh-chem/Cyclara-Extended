@@ -2337,6 +2337,7 @@ class MainWindow(QMainWindow):
             self.studio.plot_style_snapshot = None
             self.studio.picked = figure
             self.show_view(self.stack.indexOf(self.studio))
+            self.studio.start_publication()
 
     def _comparison_figure(self):
         data = self.comparison.data()
@@ -2349,6 +2350,7 @@ class MainWindow(QMainWindow):
             self.studio.publication_axes.pop("comparison:0", None)
             self.studio.show_comparison(data, self.comparison.settings)
             self.show_view(len(VIEWS), comparison_figure=True)
+            self.studio.start_publication()
 
     def open_detached_publication(self, view):
         from .comparison import ComparisonSettings
@@ -2370,6 +2372,7 @@ class MainWindow(QMainWindow):
             self.studio.publication_axes.pop("comparison:0", None)
             self.studio.show_comparison(data, settings, follow=False)
             self.show_view(self.stack.indexOf(self.studio), comparison_figure=True)
+            self.studio.start_publication()
 
     def _comparison_updated(self, data):
         self._refresh_plot_windows()

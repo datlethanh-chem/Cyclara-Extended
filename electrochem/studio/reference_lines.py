@@ -98,8 +98,13 @@ def draw_pg_annotations(plot, app, save):
                 if isfinite(value):
                     save(update_note(app.annotations, index, note.model_copy(update={side: value})))
             item.sigPositionChangeFinished.connect(moved)
-        elif note.kind == "x-range" and isfinite(x) and isfinite(end := coord(note.end, app.x)):
-            item = pg.LinearRegionItem((x, end), movable=False, brush=(128, 128, 128, 45))
+        elif note.kind in {"x-range", "y-range"}:
+            vertical = note.kind == "x-range"
+            start, end = (x, coord(note.end, app.x)) if vertical else (y, coord(note.end, app.y))
+            if not (isfinite(start) and isfinite(end)):
+                continue
+            item = pg.LinearRegionItem((start, end), orientation="vertical" if vertical else "horizontal",
+                                       movable=False, brush=(128, 128, 128, 45))
         elif note.kind == "text" and isfinite(x) and isfinite(y):
             item = pg.TextItem(html=qt_text(note.text), color=note.style.color or theme.tokens().ink)
             item.setPos(x, y)
