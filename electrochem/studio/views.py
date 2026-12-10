@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSiz
 
 from ..reference import reference_text as ref_text
 from ..cleaning import retained_voltage_points
-from ..composition import ProfileAxes, chronology, common_transform, primary_label, profile_coordinates
+from ..composition import (RELATIVE_CAPACITY, ProfileAxes, capacity_origins, chronology, common_transform,
+                           primary_label, profile_coordinates, signed_branch_value)
 from .composition_controls import CompositionTopAxis, configure_axes
 from ..cycling import CAPACITY_UNITS, capacity_basis as basis_of, cumulative_charge, cycle_capacity
 from ..palettes import CUSTOM, DIVERGING, SEQUENTIAL, palette_map
@@ -374,6 +375,13 @@ class ProfilesView(View):
         pairs = {p.index: p for p in run.seg.pairs}
         cols = self.colors()
         unit = capacity_unit(s)
+        relative = not self.compact and not converted and self.plot_tools.appearance("profiles").capacity_representation == "relative"
+        origins = {}
+        if relative:
+            last = max((br.index for c in order if c in pairs for br in (pairs[c].charge, pairs[c].discharge)
+                        if br is not None), default=None)
+            if last is not None:
+                origins = capacity_origins(tab, run.seg, s, last)
         for c in order:
             p = pairs.get(c)
             if p is None:
@@ -392,6 +400,8 @@ class ProfilesView(View):
                     unavailable |= entry[3] < len(q)
                 else:
                     q = capacity_basis(cumulative_charge(tab, run.seg, br, s.use_instrument_dq), s)
+                    if relative:
+                        q = capacity_basis(origins[br.index], s) + signed_branch_value(br.direction, q)
                 q, e, _ = retained_voltage_points(tab, run.seg, q, br)
                 focus = c == self.focus
                 item = pg.PlotDataItem(q, e, pen=_pen(cols[c], 2.6 if focus else 1.3,
@@ -409,7 +419,8 @@ class ProfilesView(View):
             notes.append("Composition needs material parameters, active mass and a valid charge anchor. Interrupted history is withheld.")
         if transforms and axes.mode not in {"capacity", "composition"} and secondary is None:
             notes.append("Different composition anchors prevent a shared top axis.")
-        theme.style_plot(self.plot, xlabel=title if converted else capacity_titles(s), ylabel=potential_titles(tab, s))
+        xlabel = title if converted else ((f"{RELATIVE_CAPACITY} ({unit})", "Q − Q₀") if relative else capacity_titles(s))
+        theme.style_plot(self.plot, xlabel=xlabel, ylabel=potential_titles(tab, s))
         if not self.compact:
             pi.getAxis("bottom").tick_precision = None
             pi.getAxis("bottom").setTickSpacing()
@@ -545,12 +556,18 @@ class DifferentialView(View):
             lay.addWidget(processing, alignment=Qt.AlignLeft)
         self.plot = self.new_plot(source="differential")
         lay.addWidget(self.plot)
+        self.guide_labels = ()
+        if not compact:
+            from .differential_guide_controls import PlotGuides
+            self.guides = PlotGuides(self.plot)
 
     def redraw(self):
         pi = self.plot.getPlotItem()
         pi.clear()
         self._points = []
         self._drawn = []
+        self.guide_labels = ()
+        self.refresh_guides()
         rec = self.rec
         if not rec or not rec.run:
             return
@@ -615,6 +632,46 @@ class DifferentialView(View):
                        *diagnostics, withheld_note(run, withheld, sym)])
         self.note.setProperty("role", "muted"); self.note.style().unpolish(self.note); self.note.style().polish(self.note)
         pi.enableAutoRange()
+        if curves and not self.compact:
+            from .differential_guides import branch_labels
+            self.guide_labels = branch_labels([curve for _, curve in curves])
+            self.refresh_guides()
+
+    def refresh_guides(self):
+        if self.compact:
+            return
+        if not self.rec or not self.guide_labels:
+            self.guides.update((), None, None)
+            return
+        record = self.rec
+        self.guides.update(self.guide_labels, self.plot_tools.appearance("differential"),
+                           lambda key, note: self._move_guide(key, note) if self.rec is record else None)
+
+    def _move_guide(self, key, note):
+        from .differential_guides import transpose
+
+        appearance = self.plot_tools.appearance("differential")
+        if appearance.potential_axis == "horizontal":
+            note = transpose(note)
+        self.plot_tools.save("differential", differential_guides=appearance.differential_guides | {key: note})
+
+    def edit_guides(self):
+        from .differential_guide_controls import GuideDialog
+        from PySide6.QtWidgets import QDialog
+
+        if dialog := self.findChild(QDialog, "differential-guide-properties"):
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        record = self.rec
+
+        def state():
+            return (self.plot_tools.appearance("differential"), self.guide_labels) if self.rec is record and self.guide_labels else None
+
+        dialog = GuideDialog(self, state, lambda guides: self.plot_tools.save("differential", differential_guides=guides),
+                             self.plotAppearanceChanged)
+        dialog.setObjectName("differential-guide-properties")
+        dialog.show()
 
 
 # ------------------------------------------------------------------ average voltage

@@ -6,7 +6,7 @@ import numpy as np
 from pydantic import Field
 
 from ..scientific_text import decorate
-from .comparison import ComparisonData, build_figure, write_tables
+from .comparison import ComparisonData, build_figure, represent_capacity, write_tables
 from .plot_edit import CurveOptions, Options, PlotAppearance, curve_presentation, legend_series
 
 
@@ -98,6 +98,7 @@ class StylePreset(Options):
                    "panel_label": target.panel_label, "legend_labels": target.legend_labels,
                    "title": target.title, "legend_title": target.legend_title,
                    "potential_axis": target.potential_axis, "differential_guides": target.differential_guides,
+                   "capacity_representation": target.capacity_representation,
                    "legend_layout": self.appearance.legend_layout.model_copy(update={
                        key: getattr(target.legend_layout, key) for key in ("order", "breaks", "hidden")}),
                    "statistics": self.appearance.statistics.model_copy(
@@ -143,6 +144,8 @@ class Page:
                 appearance = appearance.model_copy(update={"potential_axis": "horizontal"})
             if data.plot == "differential":
                 data = oriented_differential(data, appearance.potential_axis)
+            if data.plot == "profiles":
+                data = represent_capacity(data, appearance.capacity_representation)
             panels.append(replace(data, appearance=appearance, profile_axes=axes.get(key, data.profile_axes)))
         return replace(self, panels=tuple(panels))
 
@@ -291,6 +294,7 @@ def click_targets(fig):
                 texts.append(("legend_entry", key, tuple(extent.extents / np.tile(scale, 2)), _text_values(label)))
         axes = effective_axes(axis, legends)
         axes["differential_guides"] = getattr(axis, "_cyclara_differential_guides", {})
+        axes["differential_labels"] = getattr(axis, "_cyclara_differential_labels", ("Discharge", "Charge"))
         targets.append((index, tuple(np.array(box.extents) / np.tile(scale, 2)), lines, texts, axes))
     return targets
 

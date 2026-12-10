@@ -794,8 +794,13 @@ class FigureStudio(QWidget):
     def export_pages(self, plots, *, origin=False):
         pages = {}
         overrides = self.publication_styles.keys() | self.publication_axes.keys()
+        styles = self.options().studio_plot_record
+        profile = styles.plot_appearance.get("profiles") if styles else None
+        relative = profile is not None and profile.capacity_representation == "relative"
         for name in workflow.ORDER:
-            if name not in plots or not (origin or name == "dqde" or any(key.startswith(f"{name}:") for key in overrides)):
+            relative_profile = relative and name in {"potential_capacity", "summary"}
+            if name not in plots or not (origin or name == "dqde" or relative_profile or
+                                         any(key.startswith(f"{name}:") for key in overrides)):
                 continue
             if (source := self.source_page(name)) is not None:
                 if name == "dqde" and not origin and not any(key.startswith("dqde:") for key in overrides):

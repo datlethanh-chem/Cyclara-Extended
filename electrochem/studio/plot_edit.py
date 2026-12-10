@@ -190,6 +190,7 @@ class Annotation(Options):
     style: Typography = Field(default_factory=Typography)
     color: Color | Literal[""] = ""
     line: str = "--"
+    arrow_style: Literal["filled", "open", "line"] = "filled"
 
     _line_pattern = field_validator("line")(checked_line)
 
@@ -249,6 +250,7 @@ class LegendLayout(Options):
 
 class PlotAppearance(Options):
     map_palette: str = ""
+    capacity_representation: Literal["conventional", "relative"] = "conventional"
     potential_axis: Literal["vertical", "horizontal"] = "vertical"
     differential_guides: dict[str, Annotation] = Field(default_factory=dict)
 

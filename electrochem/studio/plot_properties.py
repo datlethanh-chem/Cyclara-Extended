@@ -66,7 +66,7 @@ def _pop_style(changes, prefix, original):
     })
 
 
-def edit_axes(parent, axes, effective, selected="x", *, preview=None):
+def edit_axes(parent, axes, effective, selected="x", *, preview=None, representation=None):
     """A single dialog with independent, transactional edits to each axis."""
     dialog = QDialog(parent)
     dialog.setWindowTitle("Axis properties")
@@ -95,6 +95,12 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None):
                             ("tick_text", "Custom tick labels (value=label; …)", "scientific")),
             "Visibility": AXIS_VISIBILITY,
         }
+        if side == "x" and representation is not None:
+            from ..composition import CAPACITY_REPRESENTATIONS
+
+            values["capacity_representation"] = representation
+            tabs["Scale"] = (("capacity_representation", "Capacity representation", CAPACITY_REPRESENTATIONS),
+                             *tabs["Scale"])
         fields = tuple(row for group in tabs.values() for row in group)
         widget, read = field_panel(dialog, fields, values, effective=display,
                                    tabs={name: [row[0] for row in group] for name, group in tabs.items()})
@@ -103,10 +109,13 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None):
     listing.setCurrentRow(names.index(selected) if selected in names else 0)
     result = {}
     applied = {}
+    current_representation = representation
 
     def submit(close):
+        nonlocal current_representation
         try:
             deltas = {side: reader() for side, reader in readers.items()}
+            choice = deltas.get("x", {}).pop("capacity_representation", representation)
             current = names[max(0, listing.currentRow())]
             local = {"automatic", "low", "high", "label", "tick_text", "interval", "minor_interval",
                      "logarithmic", "reversed"}
@@ -117,11 +126,16 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None):
                     deltas[side] = shared | deltas[side]
             updates = {side: axis_delta(axes[side], effective.get(side, {}), delta)
                        for side, delta in deltas.items() if delta or side in applied}
+            if choice != representation or choice != current_representation:
+                x = updates.get("x", axes["x"])
+                updates["capacity_representation"] = choice
+                updates["x"] = x.model_copy(update={"low": None, "high": None, "logarithmic": False})
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check axis properties", str(exc))
             return
         if preview is not None and updates != applied and updates:
             preview(updates)
+            current_representation = choice
             applied.update(updates)
         if close:
             result.update(updates)

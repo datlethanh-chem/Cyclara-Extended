@@ -69,9 +69,14 @@ class NativePlotTools:
         return self.appearance(trace.kind).curves.get(trace.key, CurveOptions())
 
     def save(self, kind, **changes):
-        self.owner.rec.plot_appearance[self.appearance_key(kind)] = self.appearance(kind).model_copy(update=changes)
+        current = self.appearance(kind)
+        self.owner.rec.plot_appearance[self.appearance_key(kind)] = current.model_copy(update=changes)
+        if changes.get("capacity_representation", current.capacity_representation) != current.capacity_representation:
+            self.owner.redraw()
         if hasattr(self.owner, "flexible") and ("curves" in changes or "trend_visibility" in changes):
             self.owner.flexible.redraw()
+        if kind == "differential" and "differential_guides" in changes:
+            self.owner.refresh_guides()
         self.refresh()
         self.owner.plotAppearanceChanged.emit()
 
@@ -249,7 +254,9 @@ class NativePlotTools:
             names.append("right")
         axes = {name: getattr(current, name) for name in names}
         edit_axes(self.owner, axes, {name: pg_axis_values(plot, name, value) for name, value in axes.items()},
-                  direction, preview=lambda updates: self.save(kind, **updates))
+                  direction, preview=lambda updates: self.save(kind, **updates),
+                  representation=current.capacity_representation if kind == "profiles" and
+                  self.owner.rec.profile_axes.mode == "capacity" else None)
 
     def copy(self, plot, traces):
         if traces:
@@ -388,6 +395,8 @@ class NativePlotTools:
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
         if source == "differential":
+            if entries and not self.owner.compact:
+                menu.addAction("Charge/Discharge annotations…", self.owner.edit_guides)
             orientation = menu.addMenu("Potential axis")
             current = self.appearance(source)
             for value, label in (("vertical", "Vertical"), ("horizontal", "Horizontal")):

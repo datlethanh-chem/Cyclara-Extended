@@ -16,6 +16,27 @@ MODES = {
     "capacity_bottom": "Dual axis: signed Q below",
     "composition_bottom": "Dual axis: apparent x below",
 }
+CAPACITY_REPRESENTATIONS = {
+    "conventional": "Conventional capacity (Q)",
+    "relative": "Relative capacity (Q − Q₀)",
+}
+RELATIVE_CAPACITY = "Relative capacity Q − Q₀"
+
+
+def capacity_origins(tab, seg, settings, last_branch):
+    """Signed charge in C at branch starts, relative to the first recorded branch."""
+    origins = {}
+    charge = 0.
+    for branch in seg.branches:
+        origins[branch.index] = charge
+        if branch.index == last_branch:
+            break
+        charge += signed_branch_value(branch.direction, cumulative_charge(tab, seg, branch, settings.use_instrument_dq)[-1])
+    return origins
+
+
+def signed_branch_value(direction, value):
+    return -value if direction == "discharge" else value
 
 
 class Composition(BaseModel):

@@ -28,7 +28,7 @@ import numpy as np
 
 from . import CREDIT, __version__, citation, differential, methods_text, origin_export, plotting
 from .cleaning import exclude_voltage
-from .composition import Composition, ProfileAxes, chronology, profile_coordinates
+from .composition import Composition, ProfileAxes, capacity_origins, chronology, profile_coordinates, signed_branch_value
 from .cycling import Settings, analyse, cumulative_charge, rows
 from .metadata import _raw_header, from_header, mps_active_mass, sibling_export, theoretical_from_header
 from .segment import segment
@@ -468,9 +468,15 @@ def export_ica_review(path, run, curves, interpolation, interval_mV):
             archive.writestr(name, output.getvalue())
 
 
-def curve_rows(tab, seg, s, selected):
+def curve_rows(tab, seg, s, selected, *, relative=False):
     out = []
     pairs = {p.index: p for p in seg.pairs}
+    origins = {}
+    if relative:
+        last = max((br.index for c in selected if c in pairs for br in (pairs[c].charge, pairs[c].discharge)
+                    if br is not None), default=None)
+        if last is not None:
+            origins = capacity_origins(tab, seg, s, last)
     for c in selected:
         p = pairs.get(c)
         if p is None:
@@ -480,11 +486,16 @@ def curve_rows(tab, seg, s, selected):
                 continue
             q = cumulative_charge(tab, seg, br, s.use_instrument_dq)
             qb = plotting.capacity_basis(q, s)
+            if relative:
+                relative_mAh = origins[br.index] / 3.6 + signed_branch_value(br.direction, q / 3.6)
+                relative_basis = plotting.capacity_basis(origins[br.index], s) + signed_branch_value(br.direction, qb)
             e = tab.e[br.rows]; t = tab.t[br.rows]; i = tab.i[br.rows]
             for k in range(len(q)):
                 out.append({"cycle": c, "branch": br.index, "direction": br.direction, "time_s": float(t[k]),
                             "capacity_mAh": float(q[k] / 3.6), "capacity_basis": float(qb[k]),
                             "potential_V": float(e[k]), "current_mA": float(i[k] * 1e3)})
+                if relative:
+                    out[-1].update(relative_capacity_mAh=float(relative_mAh[k]), relative_capacity_basis=float(relative_basis[k]))
     return out
 
 
@@ -684,7 +695,15 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
     checks = {}
     builders = figure_builders(run, o)
     if tab.e is not None:
-        write_csv(out / "curves_potential_capacity.csv", curve_rows(tab, seg, s, selected))
+        pages = [page for name, (_, page) in o.publication_figures.items() if name in o.plots]
+        if o.publication_name in o.plots and o.publication_page is not None:
+            pages.append(o.publication_page)
+        profile = o.studio_plot_record.plot_appearance.get("profiles") if o.studio_plot_record else None
+        relative = any(panel.plot == "profiles" and panel.profile_axes.mode == "capacity" and
+                       panel.appearance.capacity_representation == "relative" for page in pages for panel in page.panels)
+        relative |= (not pages and profile is not None and profile.capacity_representation == "relative"
+                     and (o.profile_axes is None or o.profile_axes.mode == "capacity"))
+        write_csv(out / "curves_potential_capacity.csv", curve_rows(tab, seg, s, selected, relative=relative))
         if o.composition is not None:
             write_csv(out / "curves_potential_composition.csv", list(composition_rows(run, o.composition)))
         crv = []

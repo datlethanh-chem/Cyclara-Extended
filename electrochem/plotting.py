@@ -611,13 +611,10 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     if any(cv.reconstructed is not None and cv.reconstructed.any() for _, _, _, _, cv in curves):
         processing.append("Numerical curves include reconstructed dQ/dV bins.")
     fig._cyclara_processing = [*getattr(fig, "_cyclara_processing", ()), *processing]
-    left, right = "Discharge", "Charge"
-    if any(cv.reconstructed is not None for _, _, _, _, cv in curves):
-        signs = {side: sorted({cv.direction.capitalize() for _, _, _, _, cv in curves
-                               if side * np.nanmedian(cv.dqdv) > 0}) for side in (-1, 1)}
-        left = " / ".join(signs[-1]) or "Falling potential"
-        right = " / ".join(signs[1]) or "Rising potential"
-    ax._cyclara_differential_labels = left, right
+    from .studio.differential_guides import branch_labels, draw_guides
+
+    labels = branch_labels([cv for _, _, _, _, cv in curves])
+    ax._cyclara_differential_labels = labels
     if orientation == "vertical":
         box(ax, lab, potential_label(tab, s))
         lim = (scale / norm) * 1.12
@@ -646,8 +643,7 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         if n and legend:
             legend_band(ax, n, ncol, "top")
             ax.legend(loc="upper left", ncol=ncol, alignment="left")
-    from .studio.differential_guides import draw_guides
-    draw_guides(ax, (left, right), _J.small_pt, orientation, {})
+    draw_guides(ax, labels, _J.small_pt, orientation, {})
     return fig
 
 

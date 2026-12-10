@@ -14,10 +14,11 @@ import numpy as np
 from .. import plotting
 from ..cleaning import retained_voltage_points
 from ..scientific_text import decorate, mpl_text
-from ..composition import ProfileAxes, Transform, chronology, common_transform, profile_coordinates
-from ..cycling import CAPACITY_UNITS, capacity_basis, cumulative_charge, cycle_capacity
+from ..composition import (RELATIVE_CAPACITY, ProfileAxes, Transform, capacity_origins, chronology, common_transform,
+                           profile_coordinates, signed_branch_value)
+from ..cycling import CAPACITY_UNITS, Settings, capacity_basis, cumulative_charge, cycle_capacity
 from ..table import CELL_NAMES
-from ..workflow import parse_cycles
+from ..workflow import Run, parse_cycles
 from .views import ref_text
 from .line_styles import mpl_line
 from .plot_cache import differential_curves
@@ -223,6 +224,7 @@ class ComparisonData:
     stack_regions: bool = False
     nonstackable: frozenset[tuple[str, str]] = frozenset()
     native_differential: bool = False
+    profile_inputs: dict[str, tuple[Run, Settings]] = field(default_factory=dict, repr=False, compare=False)
 
     @cached_property
     def statistics_available(self):
@@ -239,6 +241,30 @@ class ComparisonData:
 
 def axis_title(quantity, unit):
     return f"{quantity} ({unit})" if unit else quantity
+
+
+def represent_capacity(data, representation):
+    """Convert profile X coordinates while preserving voltage, row IDs and curve settings."""
+    if data.plot != "profiles" or data.profile_axes.mode != "capacity":
+        return data
+    relative = representation == "relative"
+    if relative == (data.x_quantity == RELATIVE_CAPACITY):
+        return data
+    offsets = {}
+    for dataset_id, (run, settings) in data.profile_inputs.items():
+        pairs = {pair.index: pair for pair in run.seg.pairs}
+        branches = {(trace.cycle, trace.branch): getattr(pairs[trace.cycle], trace.branch)
+                    for trace in data.series if trace.dataset_id == dataset_id}
+        if branches:
+            origins = capacity_origins(run.tab, run.seg, run.settings, max(branch.index for branch in branches.values()))
+            offsets.update({(dataset_id, *key): plotting.capacity_basis(origins[branch.index], settings)
+                            for key, branch in branches.items()})
+    series = []
+    for trace in data.series:
+        offset = offsets[trace.dataset_id, trace.cycle, trace.branch]
+        x = offset + signed_branch_value(trace.branch, trace.x) if relative else signed_branch_value(trace.branch, trace.x - offset)
+        series.append(replace(trace, x=x))
+    return replace(data, series=tuple(series), x_quantity=RELATIVE_CAPACITY if relative else "Capacity")
 
 
 def _capacity_settings(settings, basis):
@@ -465,9 +491,12 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     warnings.sort(key=lambda message: "Large cleaning gap reconstructed" not in message)
     if plot == "differential":
         appearance = appearance.model_copy(update={"potential_axis": "horizontal"})
-    return ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
+    data = ComparisonData(plot, *qty, tuple(series), tuple(warnings), appearance, cleaning,
                           stages, tuple(stage_summary), extracted, marker, axes, secondary,
-                          rate=options.rate if plot == "rate" else None)
+                          rate=options.rate if plot == "rate" else None,
+                          profile_inputs={rec.dataset_id: (run, settings) for rec, _, _, run, settings, _ in inputs}
+                          if plot == "profiles" and not compositional else {})
+    return represent_capacity(data, appearance.capacity_representation)
 
 
 def _compose_profiles(traces, rec, run, axes, warnings):
@@ -824,6 +853,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
+    if data.x_quantity == RELATIVE_CAPACITY:
+        decorate(ax.xaxis.label, appearance.x.label or data.xlabel)
     if data.plot in {"differential", "waterfall"}:
         notes = {warning for warning in data.warnings if "reconstruct" in warning.lower() or "interpolat" in warning.lower()
                  or "resampl" in warning.lower()}

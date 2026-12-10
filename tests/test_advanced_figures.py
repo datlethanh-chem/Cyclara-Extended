@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 from matplotlib import pyplot as plt
 from PIL import Image
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtWidgets import QInputDialog
 
 import plateau_cell
@@ -204,3 +204,131 @@ def test_differential_orientation_guides_and_journal(workspace, win, app, tmp_pa
     assert appearance.potential_axis == "vertical"
     assert appearance.differential_guides["charge_label"].text == "Oxidation"
     assert not appearance.differential_guides["charge_arrow"].visible
+
+
+def test_relative_capacity_uses_one_reference_in_both_views_and_exports(workspace, win, app, tmp_path):
+    from electrochem import workflow
+    from electrochem.studio.figures import _publication_figure
+    from electrochem.studio.plot_clipboard import figure_columns
+    from electrochem.studio.views import ProfilesView
+
+    control, messages = workspace
+    control.new()
+    win.open_paths([plateau_cell.write(tmp_path / "synthetic.mpt")])
+    pump(app)
+    win._answer({"charge": "ox", "configuration": "full", "mass_mg": 4.0})
+    pump(app)
+    rec = win.rec
+    run = rec.run
+    run.selected = [1, 2]
+    win.studio.cycle_override = (1, 2)
+    view = next(v for v in win.views if isinstance(v, ProfilesView))
+    view.show_record(rec, [1, 2], 1)
+    before = {(trace.cycle, trace.branch): trace for trace in view.plot_tools.entries(view.plot)}
+    view.plot_tools.save("profiles", capacity_representation="relative")
+    shown = {(trace.cycle, trace.branch): trace for trace in view.plot_tools.entries(view.plot)}
+    c1, d1, c2 = (shown[key].x for key in ((1, "charge"), (1, "discharge"), (2, "charge")))
+    assert c1[0] == 0.
+    np.testing.assert_allclose((d1[0], c2[0]), (c1[-1], d1[-1]))
+    assert c2[0] > 0. and np.all(np.diff(d1) <= 0)
+    np.testing.assert_allclose(d1, c1[-1] - before[1, "discharge"].x)
+    np.testing.assert_array_equal(shown[1, "discharge"].y, before[1, "discharge"].y)
+    absolute = collect([rec], ComparisonSettings({rec.dataset_id: Member(cycles="2", branch="charge")},
+                       appearance={"profiles": rec.plot_appearance["profiles"]}, normalization="absolute"))
+    np.testing.assert_allclose(absolute.series[0].x, c2 * .004)
+    rows = workflow.curve_rows(run.tab, run.seg, run.settings, [2], relative=True)
+    assert rows[0]["capacity_mAh"] == 0.
+    np.testing.assert_allclose(rows[0]["relative_capacity_mAh"], absolute.series[0].x[0])
+    assert rec.run is run
+
+    win.open_native_publication("profiles")
+    win.studio.cycle_override = (1, 2)
+    pump(app)
+    studio = win.studio
+    source, page = studio.export_pages({"potential_capacity"})["potential_capacity"]
+    assert "Q − Q₀" in figure_columns(page, (0,)).splitlines()[0]
+    trace = next(trace for trace in page.panels[0].series if (trace.cycle, trace.branch) == (1, "discharge"))
+    np.testing.assert_allclose(trace.x, d1)
+    figure = _publication_figure(run, replace(studio.options(), publication_source=source, publication_page=page),
+                                 "potential_capacity")
+    try:
+        axis = figure.axes[0]
+        assert axis.xaxis.label._cyclara_text == page.panels[0].xlabel
+        line = next(line for line in axis.lines if line.get_gid() == trace.key)
+        np.testing.assert_array_equal(line.get_xdata(), trace.x)
+    finally:
+        plt.close(figure)
+    studio.editor.change(0, capacity_representation="conventional")
+    np.testing.assert_allclose(studio.editable_page().panels[0].series[0].x, before[1, "charge"].x)
+    assert rec.plot_appearance["profiles"].capacity_representation == "relative"
+    studio.editor.change(0, capacity_representation="relative")
+    control.save_figure("Relative capacity")
+    path = tmp_path / "relative.cyclara"
+    assert control.save(path) and control.open(path), messages
+    pump(app)
+    assert studio.editable_page().panels[0].appearance.capacity_representation == "relative"
+
+
+def test_shared_differential_guide_dialog_updates_both_backends(workspace, win, app, tmp_path):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton
+
+    from electrochem.studio.differential_guide_controls import GuideDialog
+    from electrochem.studio.views import DifferentialView
+
+    control, _ = workspace
+    control.new()
+    win.open_paths([plateau_cell.write(tmp_path / "synthetic.mpt")])
+    pump(app)
+    win._answer({"charge": "ox", "configuration": "full", "mass_mg": 4.0})
+    pump(app)
+    rec = win.rec
+    view = next(v for v in win.views if isinstance(v, DifferentialView))
+    win.show_view(win.stack.indexOf(view))
+    view.edit_guides()
+    dialog = view.findChild(GuideDialog)
+    assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
+        "General", "Charge label", "Charge arrow", "Discharge label", "Discharge arrow"]
+    dialog.tabs.currentWidget().findChild(QPushButton, "hide_arrow").click()
+    assert set(view.guides.items) == {"charge_label", "discharge_label"}
+    dialog.tabs.currentWidget().findChild(QPushButton, "show_arrow").click()
+    dialog.tabs.currentWidget().findChild(QLineEdit, "label_size").setText("10")
+    pump(app)
+    assert all(guide.style.size == 10 for guide in rec.plot_appearance["differential"].differential_guides.values()
+               if guide.kind == "text")
+    dialog.tabs.setCurrentIndex(2)
+    style = dialog.tabs.currentWidget().findChild(QComboBox, "arrow_style")
+    style.setCurrentIndex(style.findData("open"))
+    pump(app)
+    assert view.guides.items["charge_arrow"][1].arrow_style == "open"
+    item, guide = view.guides.items["charge_arrow"]
+    start = view.plot.mapFromScene(item.mapToScene(item.path().pointAtPercent(.3)))
+    viewport = view.plot.viewport()
+    QTest.mousePress(viewport, Qt.LeftButton, Qt.NoModifier, start)
+    QTest.mouseMove(viewport, start + QPoint(20, 0))
+    QTest.mouseRelease(viewport, Qt.LeftButton, Qt.NoModifier, start + QPoint(20, 0))
+    pump(app)
+    assert float(dialog.tabs.currentWidget().findChild(QLineEdit, "x").text()) > guide.x
+    dialog.close()
+
+    view.plot_tools.set_differential_orientation("horizontal")
+    win.open_native_publication("differential")
+    pump(app)
+    studio = win.studio
+    editor = studio.editor
+    editor.edit_differential_guides(0, "discharge_label")
+    dialog = studio.findChild(GuideDialog)
+    page = dialog.tabs.currentWidget()
+    page.findChild(QLineEdit, "size").setText("12")
+    pump(app)
+    appearance = studio.editable_page().panels[0].appearance
+    assert appearance.potential_axis == "horizontal"
+    assert appearance.differential_guides["charge_label"].style.size == 10
+    assert appearance.differential_guides["discharge_label"].style.size == 12
+    assert appearance.differential_guides["charge_arrow"].arrow_style == "open"
+    assert rec.plot_appearance["differential"].differential_guides["discharge_label"].style.size == 10
+    dialog.tabs.setCurrentIndex(0)
+    reset = next(button for button in dialog.findChildren(QPushButton) if button.text() == "Reset all to defaults")
+    reset.click()
+    assert studio.editable_page().panels[0].appearance.differential_guides == {}
+    dialog.close()

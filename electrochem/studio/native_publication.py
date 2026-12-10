@@ -247,6 +247,8 @@ def apply_overrides(fig, base, page):
         ax._cyclara_panel = index
         before, after = original.appearance, panel.appearance
         transposed = panel.plot == "differential" and before.potential_axis != after.potential_axis
+        new_capacity = (panel.plot == "profiles" and panel.profile_axes.mode == "capacity"
+                        and original.x_quantity != panel.x_quantity)
         if transposed:
             _transpose_axes(ax, after.potential_axis)
         for trace in panel.series:
@@ -254,7 +256,7 @@ def apply_overrides(fig, base, page):
             if line is None:
                 continue
             line.set_gid(trace.key)
-            if transposed or trace.excluded.any():
+            if transposed or new_capacity or trace.excluded.any():
                 line.set_data(trace.x, trace.plotted_y)
             old, new = (app.curves.get(trace.key, CurveOptions()) for app in (before, after))
             edits = {name: getattr(new, key) for key, name in names.items()
@@ -298,6 +300,16 @@ def apply_overrides(fig, base, page):
                 # The swapped limits already carry the reversal.
                 source = source.model_copy(update={"reversed": True})
             _axis_delta(ax, dimension, source, settings)
+        if new_capacity:
+            decorate(ax.xaxis.label, after.x.label or panel.xlabel)
+            if after.x.low is not None:
+                ax.set_xlim(*sorted((after.x.low, after.x.high), reverse=after.x.reversed))
+            elif panel.series:
+                lo = min(float(np.nanmin(trace.x)) for trace in panel.series)
+                hi = max(float(np.nanmax(trace.x)) for trace in panel.series)
+                lower = min(0., lo) if after.capacity_representation == "conventional" else lo
+                padding = .05 * (hi - lower or 1.)
+                ax.set_xlim(*sorted((lower - padding, hi + padding), reverse=after.x.reversed))
         for top in ax.child_axes:
             if hasattr(top, "xaxis"):
                 secondary_delta(ax, top, panel, before.top, after.top)

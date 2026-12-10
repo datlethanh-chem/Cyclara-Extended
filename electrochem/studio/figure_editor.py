@@ -1,9 +1,7 @@
 """Appearance-only controls for the publication preview."""
-from math import atan2, cos, degrees, hypot, radians, sin
-
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
 
 from .legend_item import drag_zone, legend_cursor
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
@@ -34,9 +32,9 @@ class FigureEditor(QObject):
 
     def menu(self, panel=None, target=None, text_hit=None):
         menu = QMenu(self.studio)
-        if text_hit is not None:
-            label = "Edit this label or arrow…" if text_hit[0] == "differential_guide" else "Edit this text…"
-            menu.addAction(label, lambda: self.edit_text_hit(panel, *text_hit))
+        guide_hit = text_hit is not None and text_hit[0] == "differential_guide"
+        if text_hit is not None and not guide_hit:
+            menu.addAction("Edit this text…", lambda: self.edit_text_hit(panel, *text_hit))
             if text_hit[0] == "annotation":
                 menu.addAction("Hide annotation", lambda: self.annotation_change(panel, text_hit[1], visible=False))
                 menu.addAction("Delete annotation", lambda: self.annotation_change(panel, text_hit[1], delete=True))
@@ -70,18 +68,14 @@ class FigureEditor(QObject):
         notes.addAction("Clear annotations", lambda: self.change(panel, annotations=[]))
         page = self.studio.editable_page()
         if page and any(data.plot == "differential" for i, data in enumerate(page.panels) if panel is None or i == panel):
-            from .differential_guides import GUIDE_NAMES
-
+            menu.addAction("Charge/Discharge annotations…",
+                           lambda: self.edit_differential_guides(panel, text_hit[1] if guide_hit else None))
             orient = menu.addMenu("Potential axis")
             for value, label in (("vertical", "Vertical"), ("horizontal", "Horizontal")):
                 action = orient.addAction(label, lambda _=False, value=value: self.set_differential_orientation(panel, value))
                 if panel is not None:
                     action.setCheckable(True)
                     action.setChecked(page.panels[panel].appearance.potential_axis == value)
-            guides = notes.addMenu("Differential capacity labels and arrows")
-            for key, name in GUIDE_NAMES.items():
-                guides.addAction(f"{name}…", lambda _=False, key=key: self.edit_differential_guide(panel, key))
-            guides.addAction("Restore default positions and appearance", lambda: self.change(panel, differential_guides={}))
         refs = menu.addMenu("Reference lines")
         refs.addAction("Add vertical line…", lambda: self.annotate(panel, kind="vertical"))
         refs.addAction("Add horizontal line…", lambda: self.annotate(panel, kind="horizontal"))
@@ -391,7 +385,9 @@ class FigureEditor(QObject):
             if "right" in updates:
                 self.change(1, y=updates["right"])
 
-        edit_axes(self.studio, axes, effective, side, preview=apply)
+        edit_axes(self.studio, axes, effective, side, preview=apply,
+                  representation=data.appearance.capacity_representation if data.plot == "profiles" and
+                  data.profile_axes.mode == "capacity" else None)
 
     def general(self, index, tab=None):
         from .plot_properties import edit_plot_panels
@@ -446,7 +442,7 @@ class FigureEditor(QObject):
 
     def edit_text_hit(self, index, kind, key, effective):
         if kind == "differential_guide":
-            self.edit_differential_guide(index, key, effective)
+            self.edit_differential_guides(index, key)
             return
         if kind == "annotation":
             self.annotate(index, key, effective)
@@ -558,12 +554,11 @@ class FigureEditor(QObject):
                 self.apply(chosen[0], orient_differential(appearance, value))
 
     def differential_guide(self, index, data, key):
-        from .differential_guides import defaults, transpose
+        from .differential_guides import guide_coordinates
 
-        if note := self.axis_values(index, "differential_guides").get(key):
-            return note
-        note = data.appearance.differential_guides.get(key) or defaults(("Discharge", "Charge"))[key]
-        return transpose(note) if data.appearance.potential_axis == "horizontal" else note
+        appearance = data.appearance
+        labels = self.axis_values(index, "differential_labels") or ("Discharge", "Charge")
+        return guide_coordinates(labels, appearance.potential_axis, appearance.differential_guides)[key]
 
     def save_differential_guide(self, index, data, key, note):
         from .differential_guides import transpose
@@ -572,46 +567,36 @@ class FigureEditor(QObject):
             note = transpose(note)
         self.change(index, differential_guides=data.appearance.differential_guides | {key: note})
 
-    def edit_differential_guide(self, index, key, effective=None):
-        from .differential_guides import GUIDE_NAMES
+    def edit_differential_guides(self, index, selected=None):
+        from .differential_guide_controls import GuideDialog
 
         if (chosen := self.panel(index)) is None or chosen[1].plot != "differential":
             return
-        index, data = chosen
-        note = self.differential_guide(index, data, key)
-        fields = (("visible", "Show", bool), ("x", "X position (axes fraction)", float),
-                  ("y", "Y position (axes fraction)", float))
-        saved = note.model_dump(exclude={"style"})
-        if note.kind == "arrow":
-            dx, dy = note.end - note.x, note.end_y - note.y
-            values = saved | {"length": hypot(dx, dy), "angle": degrees(atan2(dy, dx))}
-            fields += (("length", "Length (axes fraction)", float), ("angle", "Direction (degrees from +X)", float),
-                       ("width", "Arrow width (pt)", float), ("color", "Arrow color", "color"))
-        else:
-            values = saved | note.style.model_dump()
-            fields += (("text", "Text", "scientific"), *TEXT_FIELDS)
-            if effective is None:
-                effective = next((style for i, _, _, texts, _ in self.targets if i == index
-                                  for kind, k, _, style in texts if kind == "differential_guide" and k == key), {})
+        if dialog := self.studio.findChild(QDialog, "differential-guide-properties"):
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        index, _ = chosen
+        labels = self.axis_values(index, "differential_labels") or ("Discharge", "Charge")
 
-        def validate(changes):
-            if note.kind == "arrow":
-                actual = values | changes
-                angle, length = radians(actual["angle"]), actual["length"]
-                if length <= 0:
-                    raise ValueError("Arrow length must be positive.")
-                actual.update(end=actual["x"] + length * cos(angle), end_y=actual["y"] + length * sin(angle))
-                return Annotation.model_validate({k: actual[k] for k in saved})
-            style = note.style.model_dump() | {k: v for k, v in changes.items() if k in Typography.model_fields}
-            actual = saved | {k: v for k, v in changes.items() if k in saved and k not in Typography.model_fields}
-            return Annotation.model_validate(actual | {"style": style})
+        def target():
+            return self.studio.current, id(self.studio.rec), id(self.studio.comparison), id(self.studio.grid_page)
 
-        result = edit_fields(self.studio, GUIDE_NAMES[key], fields, values, validate,
-                             effective=effective or {}, changed_only=True)
-        if result is not None:
-            self.save_differential_guide(index, data, key, result)
+        initial = target()
+
+        def state():
+            if target() == initial and (page := self.studio.editable_page()) and index < len(page.panels):
+                return page.panels[index].appearance, labels
+            return None
+
+        dialog = GuideDialog(self.studio, state, lambda guides: self.change(index, differential_guides=guides),
+                             self.studio.configurationChanged, selected)
+        dialog.setObjectName("differential-guide-properties")
+        dialog.show()
 
     def move_differential_guide(self, index, key, start, end):
+        from .differential_guides import translate
+
         if (chosen := self.panel(index)) is None:
             return
         _, data = chosen
@@ -620,10 +605,7 @@ class FigureEditor(QObject):
         (x0, y0), _ = self.position(start)
         (x1, y1), _ = self.position(end)
         dx, dy = float((x1 - x0) / (right - left)), float((y1 - y0) / (top - bottom))
-        changes = {"x": note.x + dx, "y": note.y + dy}
-        if note.kind == "arrow":
-            changes.update(end=note.end + dx, end_y=note.end_y + dy)
-        self.save_differential_guide(index, data, key, note.model_copy(update=changes))
+        self.save_differential_guide(index, data, key, translate(note, dx, dy))
 
     def select_curve(self, data, key):
         if not data.series:
