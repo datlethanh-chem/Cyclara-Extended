@@ -403,8 +403,9 @@ class FigureEditor(QObject):
                          "font_size": data.appearance.font_size or actual.get("size"),
                          "background": data.appearance.background or "#ffffff"}
             for prefix, source in (("title_", "title"), ("legend_style_", "legend_title")):
+                rendered = self.axis_values(i, "legend_style") if source == "legend_title" else actual
                 style = next((item for k, _, _, texts, _ in self.targets if k == i
-                              for kind, _, _, item in texts if kind == source), actual)
+                              for kind, _, _, item in texts if kind == source), rendered or actual)
                 effective.update({prefix + key: val for key, val in style.items() if key in Typography.model_fields})
                 if style.get("text"):
                     effective[source] = style["text"]

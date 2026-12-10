@@ -57,6 +57,42 @@ def test_publication_style_layout_and_export_use_the_same_scientific_data(record
     assert (tmp_path / "panel_2.csv").read_bytes() == reference.read_bytes()
 
 
+def test_new_publication_uses_ready_made_nature_format(workspace, win, app, tmp_path):
+    from electrochem import plotting
+    from electrochem.studio.figures import _publication_figure
+
+    control, messages = workspace
+    control.new()
+    win.open_paths([plateau_cell.write(tmp_path / "cell.mpt")])
+    pump(app)
+    win._answer({"charge": "ox", "configuration": "full", "mass_mg": 4.0})
+    pump(app)
+    win._comparison_figure()
+    pump(app)
+    studio = win.studio
+    page = studio.editable_page()
+    figure = _publication_figure(studio.comparison, replace(studio.options(), publication_page=page), "comparison")
+    try:
+        axis = figure.axes[0]
+        np.testing.assert_allclose(figure.get_size_inches() * 25.4, plotting.single_panel_size_mm())
+        np.testing.assert_allclose(figure.get_size_inches() * 25.4, (89, 76.54))
+        assert axis.xaxis.label.get_fontsize() == 7.
+        assert axis.spines["left"].get_linewidth() == .6
+        assert axis.xaxis.majorTicks[0].tick1line.get_markersize() == 3.
+        assert axis.lines[0].get_linewidth() == .9 and axis.lines[0].get_markersize() == 3.2
+        assert axis.get_legend().get_texts()[0].get_fontsize() == plotting.JOURNALS["nature"].small_pt
+    finally:
+        plt.close(figure)
+    studio.size_override = (110., 78.)
+    studio.editor.change(0, font_size=11)
+    control.save_figure("Custom")
+    path = tmp_path / "styled.cyclara"
+    assert control.save(path) and control.open(path), messages
+    pump(app)
+    assert studio.saved_size() == (110., 78.)
+    assert studio.editable_page().panels[0].appearance.font_size == 11
+
+
 def test_figure_transfer_and_preset_grid_project_roundtrip(workspace, win, app, tmp_path, monkeypatch):
     control, messages = workspace
     control.new()

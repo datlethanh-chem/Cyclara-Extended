@@ -66,7 +66,8 @@ class Table:
     paused: np.ndarray | None = None   # rows that follow a pause the instrument marked (LANHE .cex): the record
                                        # time does not count the pause, so the edge before such a row is integrated
 
-    excluded_voltage_rows: frozenset[int] = frozenset()  # analysis overlay, zero-based original rows
+    excluded_voltage_rows: frozenset[int] = frozenset()  # analysis overlay, zero-based rows of this table
+    source_rows: np.ndarray | None = None  # original row numbers when project measurements were compacted
 
     @property
     def n(self) -> int:

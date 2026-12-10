@@ -24,9 +24,10 @@ class GridOptions(Options):
     shared_legend: bool = False
 
 
-def journal_appearance(data, journal):
+def journal_appearance(data, journal, *, initial=False, native=False):
     """Apply the existing journal defaults while retaining what the plot shows."""
-    from ..plotting import JOURNALS, style
+    from ..plotting import JOURNALS, PUBLICATION_TRACE_WIDTH, style
+    from .plot_edit import AxisOptions
 
     template = JOURNALS[journal]
     defaults = style(template)
@@ -36,29 +37,40 @@ def journal_appearance(data, journal):
     def typography(current, size):
         return current.model_copy(update={"family": family, "size": size})
 
-    updates = {
+    updates = {} if initial else {
         "font": family, "font_size": int(template.text_pt), "legend_font_size": None,
         "legend_style": typography(appearance.legend_style, template.small_pt),
         "title_style": typography(appearance.title_style, template.text_pt),
         "panel_style": typography(appearance.panel_style, template.panel_pt),
     }
-    for side in ("x", "y", "top", "right"):
+    for side in (() if initial and native else ("x", "y", "top", "right")):
         axis = getattr(appearance, side)
         prefix = "x" if side in {"x", "top"} else "y"
-        updates[side] = axis.model_copy(update={
+        axis_updates = {
             "width": defaults["axes.linewidth"], "direction": defaults[f"{prefix}tick.direction"],
             "length": int(defaults[f"{prefix}tick.major.size"]), "minor_width": defaults[f"{prefix}tick.minor.width"],
             "minor": defaults[f"{prefix}tick.minor.visible"], "minor_length": defaults[f"{prefix}tick.minor.size"],
             "interval": None, "minor_interval": None, "precision": None, "scientific": False,
             "text_style": typography(axis.text_style, template.text_pt),
             "tick_style": typography(axis.tick_style, template.text_pt),
-        })
+        }
+        if initial:
+            axis_updates = {key: value for key, value in axis_updates.items()
+                            if getattr(axis, key) == getattr(AxisOptions(), key)}
+        updates[side] = axis.model_copy(update=axis_updates)
     curves = dict(appearance.curves)
     for trace in data.series:
         original = curves.get(trace.key, CurveOptions())
-        curves[trace.key] = original.model_copy(update={"width": defaults["lines.linewidth"],
-                                                        "size": defaults["lines.markersize"],
-                                                        "explicit_sizes": ["width", "size"]})
+        sizes = {"width": PUBLICATION_TRACE_WIDTH if journal == "nature" else defaults["lines.linewidth"],
+                 "size": defaults["lines.markersize"]}
+        if initial:
+            inherited = CurveOptions()
+            sizes = {key: value for key, value in sizes.items()
+                     if key not in original.explicit_sizes and getattr(original, key) == getattr(inherited, key)}
+        curves[trace.key] = original.model_copy(update=sizes | {
+            "explicit_sizes": sorted(set(original.explicit_sizes) | sizes.keys())})
+    if initial:
+        updates["paper_defaults"] = True
     return appearance.model_copy(update=updates | {"curves": curves})
 
 
@@ -97,6 +109,7 @@ class StylePreset(Options):
         changes = {"curves": curves, "annotations": target.annotations, "graphical_groups": target.graphical_groups,
                    "panel_label": target.panel_label, "legend_labels": target.legend_labels,
                    "title": target.title, "legend_title": target.legend_title,
+                   "paper_defaults": target.paper_defaults,
                    "potential_axis": target.potential_axis, "differential_guides": target.differential_guides,
                    "capacity_representation": target.capacity_representation,
                    "legend_layout": self.appearance.legend_layout.model_copy(update={

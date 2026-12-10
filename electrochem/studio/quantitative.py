@@ -52,6 +52,8 @@ def retention_reference(run, choice):
     }
     requested = (min(capacities, default=None) if choice == "first" else
                  run.settings.reference_cycle if choice == "default" else int(choice))
+    if choice == "first" and "cycle_removal" in run.loaded.meta:
+        requested = run.loaded.meta["cycle_removal"]["first_retention"]
     return requested, capacities.get(requested), capacities
 
 

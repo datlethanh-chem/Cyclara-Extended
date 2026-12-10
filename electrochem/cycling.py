@@ -49,7 +49,7 @@ from dataclasses import dataclass, asdict
 
 import numpy as np
 
-from .segment import Segmentation, Branch, Pair, CV, REST
+from .segment import Segmentation, Branch, Pair, CV, REST, REMOVED_CYCLES
 from .table import Table
 
 F = 96485.33212  # C/mol
@@ -299,13 +299,14 @@ def _rests(tab: Table, seg: Segmentation) -> list:
     out = []
     starts = {b.start: b.index for b in seg.branches}
     ends = {b.end: b.index for b in seg.branches}
+    seams = {row for row, reason in seg.edges.reason.items() if reason == REMOVED_CYCLES}
     k = 0
     while k < n:
         if mode[k] != REST:
             k += 1
             continue
         a = k
-        while k + 1 < n and mode[k + 1] == REST:
+        while k + 1 < n and k not in seams and mode[k + 1] == REST:
             k += 1
         b = k
         e = tab.e
@@ -313,7 +314,8 @@ def _rests(tab: Table, seg: Segmentation) -> list:
         v1 = float(e[b]) if e is not None and np.isfinite(e[b]) else None
         steps = "+".join(str(int(x)) for x in dict.fromkeys(tab.ns[a:b + 1])) if tab.ns is not None else ""
         out.append(RestResult(
-            rest=len(out) + 1, after_branch=ends.get(a - 1), before_branch=starts.get(b + 1),
+            rest=len(out) + 1, after_branch=None if a - 1 in seams else ends.get(a - 1),
+            before_branch=None if b in seams else starts.get(b + 1),
             t_start_s=float(tab.t[a]), duration_s=float(tab.t[b] - tab.t[a]),
             voltage_start_V=v0, voltage_end_V=v1,
             relaxation_V=(v1 - v0) if (v0 is not None and v1 is not None) else None, steps=steps))

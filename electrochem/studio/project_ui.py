@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from hashlib import file_digest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID
 from zipfile import BadZipFile
 
@@ -114,7 +116,8 @@ class ProjectUI:
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
               rec.automatic_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
               rec.peak_tracking, rec.capacity_regions, rec.polarisation, rec.evolution_mode, rec.evolution_branch,
-              rec.composition, rec.profile_axes, dict(rec.plot_appearance)) for rec in self.win.records],
+              rec.composition, rec.profile_axes, dict(rec.plot_appearance),
+              rec.loaded.meta.get("cycle_removal") if rec.loaded else None) for rec in self.win.records],
             self._live_study(), self.comparisons.copy(), self.figures.copy(), self.publication_presets.copy(), self.notes,
             self._single_appearance(), self._saved_ticks(),
             self.win.rec.dataset_id if self.win.rec else None, self._workspace(),
@@ -166,13 +169,22 @@ class ProjectUI:
         chosen = Path(path)
         return chosen if chosen.suffix.lower() == project.SUFFIX else chosen.with_name(chosen.name + project.SUFFIX)
 
-    def _manifest(self):
+    def _manifest(self, staging):
         datasets, files = [], []
         for rec in self.win.records:
             if rec.source_fingerprint is None:
                 raise ValueError(f"Finish opening or close {rec.source_name} before saving the project.")
-            asset = project.Asset(name=rec.source_name, sha256=rec.source_fingerprint)
-            files.append((asset, rec.path))
+            reduced = rec.loaded.compact_seg is not None
+            source, digest = rec.path, rec.source_fingerprint
+            if reduced:
+                from .cycle_removal import write_measurements
+
+                source = staging / rec.dataset_id
+                write_measurements(source, rec.loaded)
+                with source.open("rb") as handle:
+                    digest = file_digest(handle, "sha256").hexdigest()
+            asset = project.Asset(name=rec.source_name, sha256=digest)
+            files.append((asset, source))
             sidecar = None
             if rec.loaded.header_source and rec.loaded.header_source != rec.source_name:
                 sidecar = project.Asset(name=rec.loaded.header_source, sha256=rec.loaded.header_sha256)
@@ -184,7 +196,7 @@ class ProjectUI:
             review = ([project.IcaVoltageDecision(**asdict(point)) for point in run.ica_voltage_review()]
                       if run is not None else [])
             datasets.append(project.Dataset(
-                dataset_id=UUID(rec.dataset_id), source=asset, sidecar=sidecar, mapping=mapping,
+                dataset_id=UUID(rec.dataset_id), source=asset, sidecar=sidecar, mapping=mapping, reduced=reduced,
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
@@ -218,13 +230,16 @@ class ProjectUI:
         try:
             if path.suffix.lower() != project.SUFFIX:
                 raise ValueError("Use the .cyclara project file extension.")
-            manifest, files = self._manifest()
-            if any(source.resolve() == path for _, source in files):
+            if any(rec.path.resolve() == path for rec in self.win.records):
                 raise ValueError("Choose a project filename separate from the original measurement files.")
             stamp = self.stamp if path == self.path else project.file_stamp(path)
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                project.save_archive(path, manifest, files, stamp)
+                with TemporaryDirectory(prefix="cyclara-save-") as staging:
+                    manifest, files = self._manifest(Path(staging))
+                    if any(source.resolve() == path for _, source in files):
+                        raise ValueError("Choose a project filename separate from the original measurement files.")
+                    project.save_archive(path, manifest, files, stamp)
             finally:
                 QApplication.restoreOverrideCursor()
         except (ValueError, OSError, RuntimeError, BadZipFile) as exc:
@@ -617,9 +632,18 @@ class ProjectUI:
                 })
                 figure = existing.model_copy(update={"layout": layout, "appearance": appearance, "scientific_inputs": {}})
             else:
+                from ..plotting import single_panel_size_mm
+                from .publication import journal_appearance
+
+                styles = {}
+                for panel in layout.panels:
+                    data = collect(self.win.records, panel.study.settings())
+                    styles[f"layout:{panel.panel_id}"] = journal_appearance(data, "nature", initial=True)
                 appearance = self.win.studio.project_appearance(single=False).model_copy(
-                    update={"picked": None, "publication_styles": {}, "publication_axes": {}, "plot_appearance": None})
-                figure = project.Figure(layout=layout, appearance=appearance)
+                    update={"picked": None, "journal": "nature", "publication_styles": styles,
+                            "publication_axes": {}, "plot_appearance": None})
+                figure = project.Figure(layout=layout, appearance=appearance,
+                                        size_mm=single_panel_size_mm() if len(layout.panels) == 1 else None)
             figure.scientific_inputs.update(self._signatures(figure))
             self.figures[name] = figure
             self.enabled = True

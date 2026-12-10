@@ -1701,7 +1701,17 @@ class MainWindow(QMainWindow):
     def _answer(self, new: dict):
         if self.rec is None:
             return
-        self.undo.push(AnswerCommand(self, self.rec, new))
+        if new := self._allowed_answers(self.rec, new):
+            self.undo.push(AnswerCommand(self, self.rec, new))
+
+    def _allowed_answers(self, rec, values):
+        fixed = {key for key in ("charge", "cycle_order") if key in values and values[key] != getattr(rec.answers, key)}
+        if fixed and rec.loaded and rec.loaded.compact_seg is not None:
+            self._status("Current direction and cycle order are fixed for a dataset with cycles removed.")
+            if rec is self.rec:
+                self.inspector.show_record(rec, rec.focus_cycle)
+            return {key: value for key, value in values.items() if key not in fixed}
+        return values
 
     def _clear_restored(self):
         rec = self.rec
@@ -1724,6 +1734,8 @@ class MainWindow(QMainWindow):
     def _apply_answers(self, rec, values, undo=False):
         if rec not in self.records:
             self._status("That file was closed; the step was dropped")
+            return
+        if not (values := self._allowed_answers(rec, values)):
             return
         for k, v in values.items():
             setattr(rec.answers, k, v)
@@ -2176,7 +2188,80 @@ class MainWindow(QMainWindow):
         menu.addAction("Show cycle curves", lambda: visibility(True))
         menu.addAction("Hide cycle curves", lambda: visibility(False))
         menu.addAction("Isolate cycle curves", lambda: visibility(True, True))
+        menu.addSeparator()
+        menu.addAction("Delete selected cycles…", lambda: self.delete_cycles_dialog(rec, fallback=cycle))
         menu.exec(screen)
+
+    def delete_cycles_dialog(self, rec, fallback=None):
+        run = rec.valid_run()
+        if run is None or not run.all_cycles:
+            self._status("Wait for a current analysis before deleting cycles.")
+            return
+        available = run.all_cycles
+        default = rec.selected_cycles() or ([fallback] if fallback in available else [])
+        spec, ok = QInputDialog.getText(self, "Delete selected cycles", f"Cycles in {rec.label} (e.g. 2,5:10)",
+                                       text=compress(default))
+        if not ok:
+            return
+        missing = []
+        cycles = parse_cycles(spec, available, missing)
+        if not cycles or missing:
+            self._status("Enter valid cycle numbers or ranges for the selected dataset.")
+            return
+        all_cycles = set(cycles) == set(available)
+        action = ("Remove this dataset and all its measurements from the project?" if all_cycles else
+                  f"Permanently remove measurements for cycles {compress(sorted(cycles))} from this dataset?")
+        details = ("The original experiment files stay on disk. Save the project to update the archive."
+                   if all_cycles else "The retained cycles keep their numbers, current direction and pairing. "
+                   "The original experiment files stay on disk. This clears the undo history.")
+        if run.settings.reference_cycle in cycles and not all_cycles:
+            details += f" Retention reference cycle {run.settings.reference_cycle} will be unavailable."
+        answer = QMessageBox.warning(self, "Permanently delete cycle data?", f"{action}\n\n{details}",
+                                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes or rec not in self.records or rec.valid_run() is not run:
+            return
+        if all_cycles:
+            self.project.enabled = True
+            self.close_record(rec)
+        else:
+            try:
+                self._delete_cycles(rec, run, set(cycles))
+            except (ValueError, MemoryError) as exc:
+                QMessageBox.warning(self, "Could not delete cycles", str(exc) or "Insufficient memory to compact the measurements.")
+
+    def _delete_cycles(self, rec, run, cycles):
+        from .cycle_removal import remove_cycles
+        from .quantitative import retention_reference
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            loaded, keep, position = remove_cycles(run, cycles, retention_reference(run, "first")[0])
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        def reindex(rows):
+            return frozenset(int(position[row]) for row in rows if 0 <= row < len(keep) and keep[row])
+
+        selected = [cycle for cycle in rec.selected_cycles() if cycle not in cycles]
+        self.undo.clear()
+        for name in ("voltage_exclusions", "draft_voltage_exclusions",
+                     "automatic_voltage_exclusions", "draft_automatic_voltage_exclusions"):
+            setattr(rec, name, reindex(getattr(rec, name)))
+        rec.differential = replace(rec.differential, keep_rows=tuple(sorted(reindex(rec.differential.keep_rows))))
+        row_masks = reindex(int(key.split(":")[1]) for key in rec.plot_masks if key.startswith("row:"))
+        rec.plot_masks = {f"row:{row}" for row in row_masks}
+        rec.loaded, rec.run, rec.run_settings = loaded, None, None
+        rec.cycles_spec = compress(selected)
+        rec._cycles_explicit = bool(selected)
+        if rec.focus_cycle in cycles:
+            rec.focus_cycle = None
+        self.project.enabled = True
+        self.studio._page_cache = None
+        self.studio.invalidate_scientific_preview()
+        self.request_analysis(rec)
+        if rec is self.rec:
+            self._show_record()
+        self._status(f"Removed {len(cycles)} cycles from {rec.label}. Save the project to update the archive.")
 
     def _strip_selection(self, sel):
         if not self.rec:
@@ -2772,6 +2857,7 @@ class MainWindow(QMainWindow):
             menu.addAction("Reset dataset color", lambda: self.set_dataset_presentation(rec.dataset_id, color=""))
         if rec is self.rec:
             menu.addAction("Apply metadata to all datasets…", self.answers_to_all)
+        menu.addAction("Delete selected cycles…", lambda: self.delete_cycles_dialog(rec)).setEnabled(bool(rec.available_cycles()))
         menu.addSeparator()
         menu.addAction("Close", lambda: self.close_record(rec))
         menu.exec(self.files.mapToGlobal(pos))

@@ -53,7 +53,8 @@ class Measurements(QAbstractTableModel):
                     for branch in (pair.charge, pair.discharge):
                         if branch is not None:
                             cycles[branch.rows] = pair.index
-        self.arrays = (np.arange(n) + 1, cycles, tab.ns if tab is not None and tab.ns is not None else empty,
+        ids = tab.source_rows if tab is not None and tab.source_rows is not None else np.arange(n)
+        self.arrays = (ids + 1, cycles, tab.ns if tab is not None and tab.ns is not None else empty,
                        branches, tab.t if tab is not None else empty,
                        tab.e if tab is not None and tab.e is not None else empty,
                        tab.i * 1000 if tab is not None and tab.i is not None else empty,
@@ -591,7 +592,8 @@ class CleaningView(QWidget):
                 writer = csv.writer(handle)
                 if name == "exclusions":
                     writer.writerow(("original_row_id", "scope", "source_sha256"))
-                    writer.writerows((row + 1, "voltage", self.record.source_fingerprint) for row in sorted(applied))
+                    writer.writerows((self.model.arrays[0][row], "voltage", self.record.source_fingerprint)
+                                     for row in sorted(applied))
                     continue
                 writer.writerow(self.model.headers[1:])
                 for row in range(len(self.model.mask)):

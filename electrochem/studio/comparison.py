@@ -12,7 +12,7 @@ from math import isfinite
 import numpy as np
 
 from .. import plotting
-from ..cleaning import retained_voltage_points
+from ..cleaning import retained_time_points, retained_voltage_points
 from ..scientific_text import decorate, mpl_text
 from ..composition import (RELATIVE_CAPACITY, ProfileAxes, Transform, capacity_origins, chronology, common_transform,
                            profile_coordinates, signed_branch_value)
@@ -584,7 +584,7 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
             if plot == "voltage_time":
                 t, values, numbers = retained_voltage_points(run.tab, run.seg, t)
             else:
-                values, numbers = values * 1e3, np.arange(len(values))
+                t, values, numbers = retained_time_points(run.seg, t, values * 1e3)
             add(t, values, scope="row:", numbers=numbers)
     elif plot in CURVES:
         pairs = {pair.index: pair for pair in run.seg.pairs}
@@ -790,14 +790,16 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
     from matplotlib.ticker import MaxNLocator
 
     plotting.apply_style(journal)
-    width = plotting.col_width("double", journal)
+    appearance = data.appearance
     if ax is None:
-        fig, ax = plt.subplots(figsize=(width, width * 0.63), layout="constrained")
+        role = "single" if appearance.paper_defaults else "double"
+        width = plotting.col_width(role, journal)
+        ratio = plotting.SINGLE_PANEL_ASPECT if appearance.paper_defaults else .63
+        fig, ax = plt.subplots(figsize=(width, width * ratio), layout="constrained")
     else:
         fig = ax.figure
     from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
 
-    appearance = data.appearance
     labels = {visible.key: label for label, group in legend_groups(data)
               if (visible := next((trace for trace in group if visible_curve(data, trace)
                                    or visible_uncertainty(data, trace)), None))}
@@ -879,7 +881,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
             ax.spines[side].set_color(settings.line_color)
             axis.set_tick_params(which="both", color=settings.line_color)
         ax.spines[opposite].set_visible(appearance.frame == "full")
-        axis.set_tick_params(which="major", length=settings.length * 0.6, width=settings.width,
+        length = settings.length if appearance.paper_defaults else settings.length * .6
+        axis.set_tick_params(which="major", length=length, width=settings.width,
                              direction=settings.direction, **{opposite: appearance.frame == "full"})
         axis.set_tick_params(which="minor", length=settings.minor_length or settings.length * 0.35, width=settings.minor_width or settings.width,
                              direction=settings.direction, **{opposite: appearance.frame == "full"})
@@ -895,7 +898,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
             lo, hi = sorted(current())
             interval = settings.minor_interval
             axis.set_minor_locator(MultipleLocator(interval) if interval and hi - lo <= 500 * interval
-                                   else AutoMinorLocator())
+                                   else AutoMinorLocator(2) if appearance.paper_defaults else AutoMinorLocator())
         if settings.precision is not None and not settings.logarithmic:
             axis.set_major_formatter(FormatStrFormatter(f"%.{settings.precision}f"))
         if settings.scientific and not settings.logarithmic:
@@ -946,7 +949,12 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
     default_legend = {"loc": appearance.legend}
     if appearance.legend == "default":
         default_legend = {"loc": "best" if panel or data.secondary else "lower left", "ncols": min(3, len(data.series))}
-        if not panel and not data.secondary:
+        if appearance.paper_defaults and not panel and labels:
+            captions = list(labels.values())
+            ncol = plotting._ncol(len(captions), ax, max(captions, key=len))
+            plotting.legend_band(ax, len(captions), ncol, "top")
+            default_legend = {"loc": "upper left", "ncols": ncol}
+        elif not panel and not data.secondary:
             default_legend["bbox_to_anchor"] = (0, 1.01)
     entries = list(zip(*ax.get_legend_handles_labels()))
     if interactive:

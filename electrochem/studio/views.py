@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel, QSiz
                                QCheckBox, QDoubleSpinBox, QInputDialog, QMessageBox, QPushButton, QSlider, QSplitter)
 
 from ..reference import reference_text as ref_text
-from ..cleaning import retained_voltage_points
+from ..cleaning import retained_time_points, retained_voltage_points
 from ..composition import (RELATIVE_CAPACITY, ProfileAxes, capacity_origins, chronology, common_transform,
                            primary_label, profile_coordinates, signed_branch_value)
 from .composition_controls import CompositionTopAxis, configure_axes
@@ -821,6 +821,8 @@ class TimelineView(View):
             x = th
             if w is self.top and rec.run is not None:
                 x, y, _ = retained_voltage_points(tab, rec.run.seg, th)
+            elif rec.run is not None and tab.source_rows is not None:
+                x, y, _ = retained_time_points(rec.run.seg, th, y)
             item = pg.PlotDataItem(x, y, pen=_pen(col, 1.0))
             kind = "voltage_time" if w is self.top else "current_time"
             label = f"{rec.label} · {'Potential' if w is self.top else 'Current'}"

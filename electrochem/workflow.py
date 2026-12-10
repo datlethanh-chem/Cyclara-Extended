@@ -63,6 +63,7 @@ class Loaded:
 
     header_sha256: str | None = None
     mps_mass: tuple[float, str] | None = None
+    compact_seg: object = None        # fixed branch and cycle identities after project cycle removal
 
     @property
     def declared_mass_mg(self) -> float | None:
@@ -372,17 +373,26 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
     w = getattr(s, "peak_pair_window_mV", differential.PEAK_PAIR_WINDOW_MV)
     if not (isinstance(w, (int, float)) and w == w and 0 < w < float("inf")):
         raise ValueError("the peak-pairing window must be a positive number of mV")
+    if loaded.compact_seg is not None:
+        convention = loaded.compact_seg.convention
+        if (s.charge, s.cycle_order) != (convention["charge_current"], convention["cycle_order"]):
+            raise ValueError("A reduced dataset uses the current direction and cycle order saved at cycle removal.")
     same_source = previous_run is not None and previous_run.loaded is loaded and previous_run.settings == s
     same_mask = same_source and previous_run.tab.excluded_voltage_rows == excluded_voltage_rows
     if same_mask:
         tab, seg, an = previous_run.tab, previous_run.seg, previous_run.an
     else:
         original = with_potential(loaded.tab, s.potential_role)
-        seg = previous_run.seg if same_source else segment(
+        seg = previous_run.seg if same_source else loaded.compact_seg or segment(
             original, charge=s.charge, order=s.cycle_order, rest_current_a=s.rest_current_a)
         tab = exclude_voltage(original, excluded_voltage_rows)
         an = analyse(tab, seg, s)
     warnings = mass_warnings(loaded, s)
+    if loaded.compact_seg is not None:
+        warnings.append("Cycle data were removed from this project. Remaining cycle numbers are original. "
+                        "Relative capacity uses the retained history.")
+        if s.reference_cycle not in {pair.index for pair in seg.pairs}:
+            warnings.append(f"Retention reference cycle {s.reference_cycle} is unavailable. Choose a retained reference cycle.")
     if excluded_voltage_rows:
         warnings.append(f"Scientific voltage-only cleaning: {len(excluded_voltage_rows)} original rows excluded. "
                         "Charge and cycle boundaries use the original current and time. "
@@ -450,7 +460,8 @@ def ica_measurement_rows(run, curves):
                 status, reason = "outside ICA", "Constant voltage or rest"
             elif not np.isfinite(voltage):
                 status, reason = "outside ICA", "Missing measured voltage"
-            yield {"cycle": cycle, "branch": cv.direction, "measurement_id": row + 1,
+            measurement_id = int(original.source_rows[row]) + 1 if original.source_rows is not None else row + 1
+            yield {"cycle": cycle, "branch": cv.direction, "measurement_id": measurement_id,
                    "voltage_V": voltage if np.isfinite(voltage) else "", "capacity": capacity[row - branch.start],
                    "capacity_unit": cv.capacity_unit, "status": status, "reason": reason}
 

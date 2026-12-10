@@ -41,13 +41,15 @@ from matplotlib import transforms as mtransforms
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 import numpy as np
 
-from .cleaning import retained_voltage_points
+from .cleaning import retained_time_points, retained_voltage_points
 from .cycling import capacity_basis as basis_of, cumulative_charge, cycle_capacity
 from .composition import chronology, common_transform, primary_label, profile_coordinates, secondary_mapping
 
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 
 MM = 1 / 25.4
+SINGLE_PANEL_ASPECT = .86
+PUBLICATION_TRACE_WIDTH = .9
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,11 @@ def _script_scale(j: Journal):
 def col_width(role: str, journal: str = "nature") -> float:
     j = JOURNALS[journal]
     return j.widths_mm.get(role, j.widths_mm["single"]) * MM
+
+
+def single_panel_size_mm(journal="nature"):
+    width = JOURNALS[journal].widths_mm["single"]
+    return width, width * SINGLE_PANEL_ASPECT
 
 
 # backwards-compatible constants (Nature)
@@ -489,7 +496,7 @@ def _composition_profiles(tab, seg, s, selected, axes, material, ax, palette):
 def voltage_capacity(tab, seg, s, cycles, ax=None, width=None, palette="blues", ocv_marker=False, journal="nature", *, profile_axes=None, material=None):
     """Potential against capacity for the selected cycles (1-based)."""
     apply_style(journal)
-    fig, ax = _new(ax, width or col_width("single", journal), 0.86)
+    fig, ax = _new(ax, width or col_width("single", journal), SINGLE_PANEL_ASPECT)
     sel = _selected_pairs(seg, cycles)
     if profile_axes is not None and profile_axes.mode != "capacity":
         _composition_profiles(tab, seg, s, sel, profile_axes, material, ax, palette)
@@ -570,7 +577,7 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
     """
     from .differential import curve
     apply_style(journal)
-    fig, ax = _new(ax, width or col_width("single", journal), 0.86)
+    fig, ax = _new(ax, width or col_width("single", journal), SINGLE_PANEL_ASPECT)
     sel = _selected_pairs(seg, cycles)
     colors = cycle_colors(len(sel), palette)
     sym = potential_symbol(s)
@@ -590,9 +597,11 @@ def dqde(tab, seg, s, cycles, ax=None, width=None, bin_mV=10.0, palette="blues",
         lab = f"Cycle {c}" if c not in seen else None
         seen.add(c)
         if orientation == "vertical":
-            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
+            ax.plot(cv.dqdv / norm, cv.voltage_V, color=color, lw=PUBLICATION_TRACE_WIDTH, zorder=3, label=lab,
+                    gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
         else:
-            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=0.9, zorder=3, label=lab, gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
+            ax.plot(cv.voltage_V, cv.dqdv / norm, color=color, lw=PUBLICATION_TRACE_WIDTH, zorder=3, label=lab,
+                    gid=f"differential/{c}/{br.direction}", **_cycle_marker(marker))
     if units == "au":
         unit = "a.u."
     else:
@@ -700,7 +709,8 @@ def overview_time(tab, s, width=None, journal="nature", *, seg=None):
     th = tab.t / 3600.0
     t, voltage, _ = retained_voltage_points(tab, seg, th) if seg is not None else (th, tab.e, None)
     a1.plot(t, voltage, color=BLUE, linewidth=0.6, gid="voltage_time/0/")
-    a2.plot(th, tab.i * 1e3, color=VERMILION, linewidth=0.6, gid="current_time/0/")
+    t, current, _ = retained_time_points(seg, th, tab.i * 1e3)
+    a2.plot(t, current, color=VERMILION, linewidth=0.6, gid="current_time/0/")
     a2.axhline(0, color=GREY, linewidth=0.45, zorder=0)
     box(a1, None, potential_label(tab, s))
     box(a2, "Time (h)", "Current (mA)")

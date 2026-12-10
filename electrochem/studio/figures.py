@@ -533,6 +533,15 @@ class FigureStudio(QWidget):
         self.size_override = None
         self.page_options = PageOptions()
         self._apply_appearance("nature", self._appearance()[1])
+        from .publication import journal_appearance
+
+        if page := self.source_page():
+            native = self.comparison is None and self.grid_page is None
+            for index, panel in enumerate(page.panels):
+                self.publication_styles[page.style_key(self.current, index)] = journal_appearance(
+                    panel, "nature", initial=True, native=native)
+            if self.current not in SHAPES:
+                self.size_override = plotting.single_panel_size_mm()
         self.publication_changed()
 
     def set_preset_dimensions(self, preset):
@@ -705,6 +714,16 @@ class FigureStudio(QWidget):
 
     def _figure_list_menu(self, position):
         menu = QMenu(self)
+        if self.rec is not None and self.current is not None:
+            def new_figure():
+                name = self.current
+                if self.editor.presets is not None:
+                    self.editor.presets.leave_figure()
+                self.picked = name
+                self.show_record(self.rec)
+                self.start_publication()
+
+            menu.addAction("New figure with Nature defaults", new_figure)
         self.add_export_actions(menu)
         menu.exec(self.list.viewport().mapToGlobal(position))
 
@@ -847,7 +866,8 @@ class FigureStudio(QWidget):
             if self.grid_page is not None:
                 role, ratio = "double", min(1.6, .62 * self.grid_page.grid.rows)
             else:
-                role, ratio = ("double", .63) if self.comparison is not None else SHAPES.get(self.current, ("single", .86))
+                role, ratio = (("double", .63) if self.comparison is not None else
+                               SHAPES.get(self.current, ("single", plotting.SINGLE_PANEL_ASPECT)))
             wmm = j.widths_mm.get(role, j.widths_mm["single"])
             hmm = wmm * ratio
             if self.size_override is not None:

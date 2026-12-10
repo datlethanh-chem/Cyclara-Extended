@@ -3,6 +3,17 @@ from dataclasses import replace
 
 import numpy as np
 
+from .segment import REMOVED_CYCLES
+
+
+def retained_time_points(seg, x, y):
+    rows = np.arange(len(x))
+    gaps = ([row + 1 for row, reason in seg.edges.reason.items() if reason == REMOVED_CYCLES]
+            if seg and seg.convention.get("removed_cycles") else [])
+    if not gaps:
+        return x, y, rows
+    return np.insert(x, gaps, np.nan), np.insert(y, gaps, np.nan), np.insert(rows, gaps, -1)
+
 
 def exclude_voltage(table, rows):
     rows = frozenset(rows)
@@ -28,7 +39,7 @@ def retained_voltage_points(table, seg, x, branch=None):
     rows = np.arange(start, end)
     voltage = table.e[start:end]
     if branch is None and not table.excluded_voltage_rows:
-        return x, voltage, rows
+        return retained_time_points(seg, x, voltage)
 
     masked = np.isin(rows, np.fromiter(table.excluded_voltage_rows, dtype=int)) if table.excluded_voltage_rows else None
     if masked is not None:

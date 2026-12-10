@@ -250,6 +250,7 @@ class LegendLayout(Options):
 
 class PlotAppearance(Options):
     map_palette: str = ""
+    paper_defaults: bool = False
     capacity_representation: Literal["conventional", "relative"] = "conventional"
     potential_axis: Literal["vertical", "horizontal"] = "vertical"
     differential_guides: dict[str, Annotation] = Field(default_factory=dict)

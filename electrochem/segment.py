@@ -51,6 +51,7 @@ ZERO_DURATION = "zero-duration programmed discontinuity"
 CURRENT_INVALID = "missing or invalid current"
 ERROR_FLAG = "instrument error flag"
 REVERSAL = "current sign change across programmed boundary"
+REMOVED_CYCLES = "cycles removed from project"
 CURVE_BREAKS = (TIME_INVALID, CURRENT_INVALID, ERROR_FLAG)
 
 

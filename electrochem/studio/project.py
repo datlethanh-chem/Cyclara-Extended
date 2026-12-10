@@ -102,6 +102,7 @@ class Dataset(Model):
     dataset_id: UUID
     source: Asset
     sidecar: Asset | None = None
+    reduced: bool = False
     mapping: ImportProfile | None = None
     display_label: str = ""
     color: Color | None = None
@@ -284,6 +285,8 @@ class Manifest(Model):
         if len(ids) != len(self.datasets) or (self.active_dataset is not None and str(self.active_dataset) not in ids):
             raise ValueError("Invalid dataset identifiers or active dataset")
         for dataset in self.datasets:
+            if dataset.reduced and dataset.sidecar is not None:
+                raise ValueError("A reduced dataset cannot include an original sidecar")
             if dataset.sidecar and dataset.sidecar.name.casefold() == dataset.source.name.casefold():
                 raise ValueError("Source and sidecar filenames collide")
         studies = [self.comparison, *self.comparisons.values()]
@@ -417,12 +420,18 @@ def load_archive(path: Path):
                 for asset in (dataset.source, dataset.sidecar):
                     if asset is not None:
                         name = _member(asset.sha256)
-                        with archive.open(name) as source, (directory / asset.name).open("xb") as dest:
+                        filename = "retained.cyclara-table" if dataset.reduced else asset.name
+                        with archive.open(name) as source, (directory / filename).open("xb") as dest:
                             _copy_verified(source, dest, asset.sha256, archive.getinfo(name).file_size)
                 source = directory / dataset.source.name
                 try:
-                    loaded = workflow.open_file(source, profile=dataset.mapping)
-                    if loaded.tab is None or loaded.tab.source_sha256 != dataset.source.sha256:
+                    if dataset.reduced:
+                        from .cycle_removal import read_measurements
+
+                        loaded = read_measurements(directory / "retained.cyclara-table", dataset.source.name)
+                    else:
+                        loaded = workflow.open_file(source, profile=dataset.mapping)
+                    if loaded.tab is None or (not dataset.reduced and loaded.tab.source_sha256 != dataset.source.sha256):
                         raise ValueError("Could not reproduce the saved import")
                     expected_sidecar = dataset.sidecar.name if dataset.sidecar is not None else None
                     found_sidecar = loaded.header_source if loaded.header_source != source.name else None
@@ -482,6 +491,8 @@ def signature(rec):
     inputs = [workflow.VERSION, rec.source_fingerprint, rec.loaded.header_sha256 if rec.loaded else None,
                       rec.import_mapping, ScientificAnswers.model_validate(rec.answers.to_dict()).model_dump(exclude={"active_material", "mass_mps_source"}),
                       processing]
+    if rec.loaded is not None and rec.loaded.compact_seg is not None:
+        inputs.append({"cycle_removal": rec.loaded.meta["cycle_removal"]})
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json", exclude={"molar_mass_mode"})})
     if rec.differential.method == "qv" and not rec.differential.conservative:

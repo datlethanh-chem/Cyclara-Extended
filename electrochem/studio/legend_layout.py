@@ -31,6 +31,14 @@ def mpl_legend(axis, entries, appearance, default, *, figure=False, title=None):
     default = dict(default)
     default_columns = default.pop("ncols", 1)
     columns = options.columns or default_columns
+    if appearance.paper_defaults and not figure and options == type(options)() and not appearance.legend_labels:
+        size = appearance.legend_style.size or appearance.legend_font_size or appearance.font_size
+        extra = {"fontsize": size} if size is not None else {}
+        legend = axis.legend(handles, labels, ncols=columns, **default, **extra)
+        legend.set_title(appearance.legend_title if title is None else title)
+        for label in (*legend.get_texts(), legend.get_title()):
+            decorate(label, **appearance.legend_style.model_dump())
+        return legend
     size = appearance.legend_style.size or appearance.legend_font_size or appearance.font_size
     kwargs = default | {"frameon": options.border or bool(options.background)}
     if size is not None:
