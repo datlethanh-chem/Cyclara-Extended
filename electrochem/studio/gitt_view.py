@@ -7,7 +7,8 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSpinBox,
                                QVBoxLayout, QWidget)
 
-from ..gitt import FitInterval, Parameters, sqrt_fit_points
+from ..gitt import (FitInterval, Parameters, POINT_NAMES, original_row, point_candidates, quality_issues,
+                    sqrt_fit_points)
 from . import theme
 from .gitt_data import (AXES, DIFFUSION_METHODS, PLOTS, appearance_for, dataset_analysis, dataset_sqrt_fits,
                         effective_parameters, plot_data)
@@ -23,7 +24,7 @@ def edit_parameters(parent, rec):
                ("duration_s", "Programmed pulse duration (s)", float),
                ("tail_points", "Points for the relaxation fit", int),
                ("ignore_last", "Final relaxation points to ignore", int))
-    characteristics = tuple(field for key in ("e1", "e2", "e3", "e4") for field in (
+    characteristics = tuple(field for key in POINT_NAMES for field in (
         (f"{key}_anchor", f"{key.upper()} anchor", {"start": "Region start", "end": "Region end"}),
         (f"{key}_offset", f"{key.upper()} rows inward from anchor", int)))
     material = (
@@ -34,9 +35,14 @@ def edit_parameters(parent, rec):
         ("electrons", "Electrons per ion", float),
         ("charge_decreases_x", "Charging changes alkali content",
          {None: "Use composition or notebook default", True: "Decreases", False: "Increases"}))
+    quality = (("duration_tolerance_pct", "Pulse duration deviation tolerance (%)", float),
+               ("min_relaxation_s", "Minimum measured relaxation (s)", float),
+               ("max_tail_slope_mV_h", "Maximum absolute relaxation-tail slope (mV/h)", float),
+               ("min_sqrt_r_squared", "Minimum √t fit R²", float))
     saved = rec.gitt_parameters.model_dump()
     initial = {key: value for key, value in saved.items() if key not in {"e1", "e2", "e3", "e4"}}
-    for key in ("e1", "e2", "e3", "e4"):
+    initial.update(saved["quality"])
+    for key in POINT_NAMES:
         initial.update({f"{key}_{name}": value for name, value in saved[key].items()})
     inherited = effective_parameters(rec).model_dump()
     effective = {key: inherited[key] for key, *_ in material}
@@ -44,8 +50,9 @@ def edit_parameters(parent, rec):
 
     def validate(changes):
         merged = saved | {key: value for key, value in changes.items() if key in saved}
-        for key in ("e1", "e2", "e3", "e4"):
+        for key in POINT_NAMES:
             merged[key] = {name: changes.get(f"{key}_{name}", value) for name, value in saved[key].items()}
+        merged["quality"] = {name: changes.get(name, value) for name, value in saved["quality"].items()}
         if not merged.get("ion"):
             merged["ion"] = None
         return Parameters.model_validate(merged)
@@ -54,8 +61,9 @@ def edit_parameters(parent, rec):
         "Pulse and fit": [field[0] for field in general],
         "Characteristic points": [field[0] for field in characteristics],
         "Material and composition": [field[0] for field in material],
+        "Quality thresholds": [field[0] for field in quality],
     }
-    return edit_fields(parent, "GITT parameters", (*general, *characteristics, *material), initial, validate,
+    return edit_fields(parent, "GITT parameters", (*general, *characteristics, *material, *quality), initial, validate,
                        effective=effective, tabs=tabs, changed_only=True)
 
 
@@ -63,7 +71,9 @@ class GittView(View):
     title = "GITT"
     configurationChanged = Signal()
     resultsChanged = Signal(object)
+    qualityResultsChanged = Signal(object)
     sqrtResultsChanged = Signal(object, object)
+    parametersChanged = Signal(object, object, str)
     originRequested = Signal()
     compositionRequested = Signal(object)
 
@@ -74,7 +84,10 @@ class GittView(View):
         self.data = None
         self.result = None
         self.sqrt_rows = (), ()
+        self.quality_rows = ()
         self.fit_region = None
+        self.point_picker = None
+        self.picking = None
         top = QHBoxLayout()
         second = QHBoxLayout()
         body = QVBoxLayout(self.body)
@@ -183,6 +196,7 @@ class GittView(View):
         updated = self.display.model_copy(update=fields)
         if updated == self.display:
             return
+        self.picking = None
         if self.detached:
             self.local_display = updated
         else:
@@ -195,6 +209,96 @@ class GittView(View):
 
     def inspect_sqrt(self, step):
         self.change(plot="sqrt_time", pulse=int(step))
+
+    def set_point(self, step, name, measurement):
+        table, result = dataset_analysis(self.rec) if self.rec is not None else (None, None)
+        if result is None or not 1 <= step <= len(result.pulses):
+            return False
+        pulse = result.pulses[step - 1]
+        key = pulse.summary.pulse_start_row
+        params = self.rec.gitt_parameters
+        overrides = dict(params.point_overrides)
+        points = dict(overrides.get(key, {}))
+        if name is None:
+            points.clear()
+        elif measurement is None:
+            points.pop(name, None)
+        else:
+            candidates = point_candidates(table, pulse, name)
+            ids = candidates + 1 if table.source_rows is None else table.source_rows[candidates] + 1
+            if not np.any(ids == measurement):
+                self.set_note([f"{name.upper()} requires a measured row with valid potential in its region, "
+                               "ordered before or after its partner."])
+                return False
+            points[name] = measurement
+        if points:
+            overrides[key] = points
+        else:
+            overrides.pop(key, None)
+        self.picking = None
+        self.parametersChanged.emit(self.rec, params.model_copy(update={"point_overrides": overrides}),
+                                    f"Set GITT {name.upper()}" if measurement is not None else "Reset GITT points")
+        # Also remove temporary selection markers when the selected point was already set.
+        if self.point_picker is not None:
+            self.redraw()
+        return True
+
+    def toggle_exclusion(self, step):
+        _, result = dataset_analysis(self.rec) if self.rec is not None else (None, None)
+        if result is None or not 1 <= step <= len(result.pulses):
+            return
+        params = self.rec.gitt_parameters
+        key = result.pulses[step - 1].summary.pulse_start_row
+        action = "Restore" if key in params.excluded_pulses else "Exclude"
+        self.parametersChanged.emit(self.rec, params.model_copy(update={"excluded_pulses": params.excluded_pulses ^ {key}}),
+                                    f"{action} GITT pulse {step}")
+
+    def pulse_menu(self, menu):
+        if self.rec is None or not self.result or not self.result.pulses or self.display.plot not in {"pulse", "sqrt_time"}:
+            return
+        step = self.display.pulse
+        pulse = self.result.pulses[step - 1]
+        if self.display.plot == "pulse":
+            choose = menu.addMenu("Select characteristic point")
+            reset = menu.addMenu("Reset points to automatic")
+            overrides = self.rec.gitt_parameters.point_overrides.get(pulse.summary.pulse_start_row, {})
+            for name in POINT_NAMES:
+                choose.addAction(name.upper(), lambda _=False, name=name: self.pick_point(name))
+                reset.addAction(name.upper(), lambda _=False, name=name: self.set_point(step, name, None)).setEnabled(
+                    name in overrides)
+            reset.addAction("Entire pulse", lambda: self.set_point(step, None, None)).setEnabled(bool(overrides))
+            if self.picking:
+                menu.addAction("Cancel point selection", lambda: self.pick_point(None))
+        label = "Restore pulse to kinetic analysis" if pulse.summary.excluded else "Exclude pulse from kinetic analysis"
+        menu.addAction(label, lambda: self.toggle_exclusion(step))
+
+    def pick_point(self, name):
+        self.picking = name
+        self.redraw()
+
+    def _show_point_picker(self, table, pulse):
+        name, rec = self.picking, self.rec
+        rows = point_candidates(table, pulse, name)
+        if not len(rows):
+            self.set_note([f"No eligible measured points for {name.upper()}."])
+            return
+        zero = table.t[pulse.start] if self.display.relative_time else 0.
+        item = self.point_picker = pg.PlotDataItem(table.t[rows] - zero, table.e[rows], pen=None, symbol="o",
+                                                  symbolSize=10, symbolBrush=None, symbolPen="#E69F00")
+        item.setZValue(5)
+        self.plot.addItem(item, ignoreBounds=True)
+        self.set_note([f"Click a highlighted measured point to set {name.upper()}."])
+
+        def finish(measurement):
+            if self.point_picker is item and self.rec is rec:
+                self.set_point(pulse.summary.step, name, measurement)
+
+        def clicked(_, points, __):
+            if points:
+                measurement = original_row(table, rows[points[0].index()])
+                QTimer.singleShot(0, lambda: finish(measurement))
+
+        item.sigPointsClicked.connect(clicked)
 
     def edit_interval(self, *, shared=False, bounds=None):
         if self.rec is None or self.result is None or not self.result.pulses or self.display.plot != "sqrt_time":
@@ -247,14 +351,12 @@ class GittView(View):
 
     def edit_parameters(self):
         if self.rec is not None and (params := edit_parameters(self, self.rec)) is not None:
-            if params != self.rec.gitt_parameters:
-                self.rec.gitt_parameters = params
-                self.redraw()
-                self.configurationChanged.emit()
+            self.parametersChanged.emit(self.rec, params, "Edit GITT parameters")
 
     def show_record(self, rec, selected, focus):
         if self.rec is not rec:
             self.local_display = None
+            self.picking = None
             self.result = None
             self.data = None
             self.plot_tools.traces.clear()
@@ -273,6 +375,7 @@ class GittView(View):
 
     def redraw(self):
         self.fit_region = None
+        self.point_picker = None
         self.plot.clear()
         self.right.clear()
         self.plot_tools.traces.clear()
@@ -283,6 +386,7 @@ class GittView(View):
             self.set_empty("Open a measurement file to analyse GITT.")
             self.resultsChanged.emit(None)
             self._update_sqrt_tables((), ())
+            self._update_quality_table(())
             return
         table, result = dataset_analysis(self.rec)
         display = self.display
@@ -361,8 +465,19 @@ class GittView(View):
             chosen = fits.get(display.pulse)
             points = sqrt_fit_points(table, result.pulses[display.pulse - 1], chosen) if chosen else ()
             self._update_sqrt_tables(tuple(fit.summary for fit in fits.values()), points)
+            thresholds = self.rec.gitt_parameters.quality
+            self._update_quality_table(tuple(
+                replace(pulse.summary, quality=" • ".join(quality_issues(
+                    table, pulse, fits[pulse.summary.step].summary, thresholds))) for pulse in result.pulses))
         if sqrt_mode and result.pulses:
             self._show_interval(table, result.pulses[display.pulse - 1], data.gitt_sqrt_fits[0])
+        if display.plot == "pulse" and result.pulses and self.picking:
+            self._show_point_picker(table, result.pulses[display.pulse - 1])
+
+    def _update_quality_table(self, rows):
+        if self.quality_rows != rows:
+            self.quality_rows = rows
+            self.qualityResultsChanged.emit(rows)
 
     def _update_sqrt_tables(self, summaries, points):
         updated = summaries, points
@@ -399,6 +514,7 @@ class GittWindow(QDialog):
         self.view.compositionRequested.connect(main._edit_composition)
         self.view.detachRequested.connect(lambda _: main.open_plot_window("gitt"))
         self.view.configurationChanged.connect(main.gitt_configuration_changed)
+        self.view.parametersChanged.connect(main.change_gitt_parameters)
         self.view.plotAppearanceChanged.connect(main.update_plot_appearance)
         self.resize(900, 600)
 

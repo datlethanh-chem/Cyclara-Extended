@@ -173,9 +173,11 @@ def plot_data(rec, display, appearance=None):
                 rows = np.arange(start, stop)
                 add(series, label, track, table.t[rows] - zero, table.e[rows], rows, color=color)
             for index, row in enumerate(pulse.points, 1):
+                if row is None:
+                    continue
                 add(series, f"E{index}", f"e{index}", [table.t[row] - zero], [table.e[row]], [row],
                     marker="circle", line="none", color=("#CC79A7", "#D55E00", "#009E73", "#0072B2")[index - 1])
-            if display.fit and pulse.fitted is not None:
+            if display.fit and pulse.fitted is not None and not pulse.summary.excluded:
                 x, y = pulse.fitted
                 add(series, "Relaxation tail fit", "fit", np.asarray(x) - zero, y, [-1, -1], line="--", color="#777777")
         return ComparisonData("gitt", time_title, "s", voltage_title, "V", tuple(series), warnings, appearance, exclusions)
@@ -216,7 +218,8 @@ def plot_data(rec, display, appearance=None):
             if display.plot == "diffusion":
                 title += " · " + ("Original GITT" if method == "original" else "√t fit")
             add(series, title, f"sqrt:{segment}" if method == "sqrt_time" else str(segment),
-                [get_x(pulse.summary) for pulse in pulses], [getter(pulse) for pulse in pulses],
+                [get_x(pulse.summary) for pulse in pulses],
+                [None if pulse.summary.excluded else getter(pulse) for pulse in pulses],
                 [pulse.summary.step for pulse in pulses], color="#0072B2" if branch in {"charge", "positive"} else "#D55E00",
                 marker="square" if method == "sqrt_time" else "circle", line="--" if method == "sqrt_time" else "-", scope="")
     warnings = analysis.warnings

@@ -401,6 +401,8 @@ class NativePlotTools:
         menu.addAction("Rectangle zoom", lambda: self.owner.interaction.toggle("zoom"))
         menu.addAction("Fit", plot.enableAutoRange)
         source = entries[0].kind if entries else self.owner.plot_sources.get(plot)
+        if source == "gitt":
+            self.owner.pulse_menu(menu)
         if source == "differential":
             if entries and not self.owner.compact:
                 menu.addAction("Charge/Discharge annotations…", self.owner.edit_guides)

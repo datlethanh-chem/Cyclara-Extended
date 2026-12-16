@@ -1,9 +1,11 @@
 from zipfile import ZipFile
 
 import numpy as np
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog
 from openpyxl import load_workbook
 
+from electrochem.gitt import QualityThresholds
 from electrochem.studio.figures import _graph_bytes
 from electrochem.studio.origin_options import OriginOptions
 from electrochem.studio.publication import PageOptions, export_page
@@ -131,3 +133,69 @@ def test_sqrt_time_controls_cache_and_project_reopen(workspace, win, app, tmp_pa
     reopened = studio.editable_page().panels[0]
     assert reopened.gitt_sqrt_fits == page.panels[0].gitt_sqrt_fits
     assert reopened.gitt_sqrt_points == page.panels[0].gitt_sqrt_points
+
+
+def test_gitt_quality_edit_filter_undo_and_reopen(workspace, win, app, tmp_path):
+    control, messages = workspace
+    control.new()
+    rec = open_sample(win, app, tmp_path, sqrt_measurements())
+    view = win.gitt
+    table = win.results.gitt_tables[0]
+    original_rows = tuple(pulse.summary for pulse in view.result.pulses)
+    step = 2
+    key = original_rows[step - 1].pulse_start_row
+    view.inspect(step)
+    view.pick_point("e1")
+    pick = view.point_picker
+    pick.sigPointsClicked.emit(pick, [pick.scatter.points()[0]], None)
+    pump(app)
+    assert rec.gitt_parameters.point_overrides[key] == {"e1": key}
+    assert view.result.pulses[step - 1].summary.e1_row == key
+    assert view.point_picker is None
+
+    column = table.model_.cols.index("e4_row")
+    table.sortByColumn(0, Qt.DescendingOrder)
+    index = table.proxy.index(2, column)
+    assert table.proxy.mapToSource(index).row() == step - 1
+    e4 = original_rows[step - 1].e4_row + 1
+    assert table.proxy.setData(index, str(e4), Qt.EditRole)
+    assert rec.gitt_parameters.point_overrides[key] == {"e1": key, "e4": e4}
+    assert view.set_point(step, "e1", None)
+    assert rec.gitt_parameters.point_overrides[key] == {"e4": e4}
+    assert view.set_point(step, None, None)
+    assert rec.gitt_parameters.point_overrides == {}
+    win.undo.undo()
+    assert rec.gitt_parameters.point_overrides[key] == {"e4": e4}
+
+    thresholds = QualityThresholds(min_relaxation_s=800., max_tail_slope_mV_h=0.)
+    win.change_gitt_parameters(rec, rec.gitt_parameters.model_copy(update={"quality": thresholds}), "Test thresholds")
+    win.results.gittExclusionToggled.emit(step)
+    assert view.result.pulses[step - 1].summary.excluded
+    assert all(pulse.summary.alkali_after_pulse == row.alkali_after_pulse
+               for pulse, row in zip(view.result.pulses, original_rows))
+    win.undo.undo()
+    assert not view.result.pulses[step - 1].summary.excluded
+    win.undo.redo()
+    win.results.gitt_filter.setCurrentIndex(win.results.gitt_filter.findData("excluded"))
+    assert table.proxy.rowCount() == 1
+    assert table.proxy.index(0, 0).data() == str(step)
+    win.results.gitt_filter.setCurrentIndex(win.results.gitt_filter.findData("flagged"))
+    assert table.proxy.rowCount() == 3
+    quality = table.proxy.index(0, table.model_.cols.index("quality"))
+    assert not quality.data(Qt.DecorationRole).isNull()
+    assert "relaxation" in quality.data(Qt.ToolTipRole).lower()
+    win.results.gitt_filter.setCurrentIndex(win.results.gitt_filter.findData("valid"))
+    assert table.proxy.rowCount() == 0
+
+    view.change(plot="diffusion", diffusion_method="both")
+    for trace in view.data.series:
+        assert not np.isfinite(trace.y[trace.point_numbers == step]).any()
+    path = tmp_path / "gitt_quality.cyclara"
+    assert control.save(path) and control.open(path), messages
+    pump(app)
+    assert win.rec.gitt_parameters.quality == thresholds
+    assert win.rec.gitt_parameters.point_overrides == {key: {"e4": e4}}
+    assert win.rec.gitt_parameters.excluded_pulses == {key}
+    view.inspect(step)
+    assert view.result.pulses[step - 1].summary.e4_row == e4
+    assert view.result.pulses[step - 1].summary.increment_mAh_g == original_rows[step - 1].increment_mAh_g

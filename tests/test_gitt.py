@@ -105,3 +105,52 @@ def test_missing_points_and_interruptions_keep_supported_measurements():
     result = gitt.analyse(source, gitt.Parameters(e2=gitt.Point(anchor="start", offset=1)), charge_sign=1)
     assert "overlapping" in result.pulses[0].summary.reason
     assert result.pulses[0].summary.diffusion_cm2_s is None
+
+
+def test_manual_characteristics_exclude_kinetics_but_preserve_charge():
+    table = sqrt_measurements()
+    params = parameters()
+    automatic = gitt.analyse(table, params, charge_sign=1)
+    first, second, third, fourth = automatic.pulses
+    # Move E1 and E4 to measured rows in different regions, retaining the other automatic points.
+    key = second.summary.pulse_start_row
+    overrides = {key: {"e1": second.summary.e1_row - 1, "e4": second.summary.e4_row + 1}}
+    manual = params.model_copy(update={"point_overrides": overrides})
+    changed = gitt.analyse(table, manual, charge_sign=1).pulses[1]
+    assert changed.summary.e1_V == table.e[overrides[key]["e1"] - 1]
+    assert changed.summary.equilibrium_V == table.e[overrides[key]["e4"] - 1]
+    assert changed.summary.diffusion_cm2_s != second.summary.diffusion_cm2_s
+    assert changed.kinetic.instantaneous_ohm != second.kinetic.instantaneous_ohm
+    masked = exclude_voltage(table, {overrides[key]["e1"] - 1})
+    withheld = gitt.analyse(masked, manual, charge_sign=1).pulses[1].summary
+    assert withheld.e1_V is None and withheld.diffusion_cm2_s is None
+
+    excluded = manual.model_copy(update={"excluded_pulses": frozenset({key})})
+    result = gitt.analyse(table, excluded, charge_sign=1)
+    pulse = result.pulses[1]
+    fit = gitt.fit_sqrt_time(table, pulse, gitt.FitInterval(), params.diffusion_length_cm, first.summary)
+    assert pulse.summary.excluded and pulse.summary.diffusion_cm2_s is None
+    assert pulse.kinetic.instantaneous_ohm is None and fit.summary.sqrt_diffusion_cm2_s is None
+    assert pulse.summary.e1_V == changed.summary.e1_V
+    assert result.pulses[2].kinetic.instantaneous_ohm is None
+    assert result.preceding_equilibria[2] == first.summary
+    assert result.energy[0].specific_energy_Wh_kg is None
+    for before, after in zip(automatic.pulses, result.pulses):
+        assert after.summary.increment_mAh_g == before.summary.increment_mAh_g
+        assert after.summary.accumulated_mAh_g == before.summary.accumulated_mAh_g
+        assert after.summary.alkali_after_pulse == before.summary.alkali_after_pulse
+
+
+def test_quality_thresholds_flag_measurements_without_excluding():
+    table = measurements()
+    params = parameters().model_copy(update={"duration_s": 599.})
+    analysis = gitt.analyse(table, params, charge_sign=1)
+    pulse = analysis.pulses[0]
+    fit = gitt.fit_sqrt_time(table, pulse, gitt.FitInterval(), params.diffusion_length_cm)
+    thresholds = gitt.QualityThresholds(duration_tolerance_pct=.1, min_relaxation_s=900.,
+                                        max_tail_slope_mV_h=10., min_sqrt_r_squared=1.)
+    issues = " ".join(gitt.quality_issues(table, pulse, fit.summary, thresholds))
+    for reason in ("Detected duration", "Measured relaxation", "relaxation-tail slope", "fit R²", "diffusivity unavailable"):
+        assert reason in issues
+    assert pulse.summary.valid and not pulse.summary.excluded
+    assert pulse.summary.diffusion_cm2_s is not None

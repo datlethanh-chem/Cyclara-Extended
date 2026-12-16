@@ -106,6 +106,32 @@ class AnswerCommand(QUndoCommand):
         self.win._apply_answers(rec, self.old, undo=True)
 
 
+class GittParametersCommand(QUndoCommand):
+    def __init__(self, win, rec, parameters, text):
+        super().__init__(text)
+        self.win, self.dataset_id = win, rec.dataset_id
+        self.before, self.after = rec.gitt_parameters, parameters
+        self.started = False
+
+    def redo(self):
+        self.apply(self.after, self.started)
+        self.started = True
+
+    def undo(self):
+        self.apply(self.before, True)
+
+    def apply(self, parameters, show_record):
+        rec = self.win.record_by_id(self.dataset_id)
+        if rec is None:
+            self.win._status("That file was closed; the step was dropped")
+            self.setObsolete(True)
+            return
+        if show_record:
+            self.win._bring_forward(rec)
+        rec.gitt_parameters = parameters
+        self.win.gitt_configuration_changed()
+
+
 # ------------------------------------------------------------------ small pieces
 def app_icon() -> QIcon:
     """The app icon at every size the platforms ask for, from the bundled renders."""
@@ -795,6 +821,7 @@ class MainWindow(QMainWindow):
         self.gitt.detachRequested.connect(lambda _: self.open_plot_window("gitt"))
         self.gitt.plotAppearanceChanged.connect(self.update_plot_appearance)
         self.gitt.configurationChanged.connect(lambda: self.gitt_configuration_changed(self.gitt))
+        self.gitt.parametersChanged.connect(self.change_gitt_parameters)
         self.gitt.interaction.changed.connect(self._sync_modes)
         self.views.append(self.gitt)
         self.stack.addWidget(self.gitt)
@@ -837,7 +864,10 @@ class MainWindow(QMainWindow):
         lo = QVBoxLayout(lower); lo.setContentsMargins(8, 4, 8, 8)
         self.results = Results()
         self.gitt.resultsChanged.connect(self.results.set_gitt_results)
+        self.gitt.qualityResultsChanged.connect(self.results.set_gitt_quality_results)
         self.results.gittPulseRequested.connect(self.gitt.inspect)
+        self.results.gittPointEdited.connect(self.gitt.set_point)
+        self.results.gittExclusionToggled.connect(self.gitt.toggle_exclusion)
         self.gitt.sqrtResultsChanged.connect(self.results.set_gitt_sqrt_results)
         self.results.gittSqrtPulseRequested.connect(self.gitt.inspect_sqrt)
         self.gitt.originRequested.connect(lambda: self.export_plot_origin(self.gitt))
@@ -2382,6 +2412,10 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self._sync_modes()
         self.project.changed()
+
+    def change_gitt_parameters(self, rec, parameters, description):
+        if rec in self.records and rec.gitt_parameters != parameters:
+            self.undo.push(GittParametersCommand(self, rec, parameters, description))
 
     def gitt_configuration_changed(self, source=None):
         if source is not self.gitt and self.gitt.isVisible():

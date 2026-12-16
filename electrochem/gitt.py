@@ -5,10 +5,12 @@ from math import isfinite, pi
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
 
 # The notebook's Faraday constant, in mAh per mole of electrons.
 F_MAH_PER_MOL = 96485.33212 / 3.6
+PointName = Literal["e1", "e2", "e3", "e4"]
+POINT_NAMES = ("e1", "e2", "e3", "e4")
 
 
 class Point(BaseModel):
@@ -18,6 +20,14 @@ class Point(BaseModel):
 
     def row(self, start, end):
         return start + self.offset if self.anchor == "start" else end - self.offset
+
+
+class QualityThresholds(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    duration_tolerance_pct: FiniteFloat = Field(default=5., ge=0)
+    min_relaxation_s: FiniteFloat = Field(default=0., ge=0)
+    max_tail_slope_mV_h: FiniteFloat = Field(default=10., ge=0)
+    min_sqrt_r_squared: FiniteFloat = Field(default=.95, ge=0, le=1)
 
 
 class Parameters(BaseModel):
@@ -39,6 +49,9 @@ class Parameters(BaseModel):
     initial_x: FiniteFloat | None = None
     electrons: FiniteFloat | None = Field(default=None, gt=0)
     charge_decreases_x: bool | None = None
+    point_overrides: dict[PositiveInt, dict[PointName, PositiveInt]] = Field(default_factory=dict)
+    excluded_pulses: frozenset[PositiveInt] = Field(default_factory=frozenset)
+    quality: QualityThresholds = Field(default_factory=QualityThresholds)
 
     @property
     def diffusion_length_cm(self):
@@ -91,6 +104,8 @@ class Summary:
     alkali_after_pulse: float | None
     valid: bool
     reason: str
+    excluded: bool = False
+    quality: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,7 +153,7 @@ class Pulse:
     start: int
     end: int
     stop: int                         # exclusive, including relaxation
-    points: tuple[int, ...]
+    points: tuple[int | None, ...]
     fitted: tuple[tuple[float, float], tuple[float, float]] | None
     summary: Summary
     kinetic: Kinetic
@@ -224,6 +239,9 @@ def fit_sqrt_time(table, pulse, interval, length_cm, preceding=None):
                    equilibrium_V=equilibrium, delta_es_V=delta_es, length_cm=length_cm,
                    original_diffusion_cm2_s=row.diffusion_cm2_s)
 
+    if row.excluded:
+        return SqrtFit(SqrtFitSummary(**summary, fit_status="Pulse excluded from kinetic analysis.",
+                                      diffusion_status="Pulse excluded from kinetic analysis."))
     if table.e is None:
         return SqrtFit(SqrtFitSummary(**summary, fit_status="Measured potential is unavailable.",
                                       diffusion_status="A valid √t fit is required."))
@@ -271,6 +289,71 @@ def original_row(table, row):
     return int(table.source_rows[row]) + 1 if table.source_rows is not None else row + 1
 
 
+def point_candidates(table, pulse, name):
+    """Finite measured rows within this point's pulse or relaxation region, in order."""
+    index = POINT_NAMES.index(name)
+    start, stop = ((pulse.start, pulse.end + 1) if index < 2 else (pulse.end + 1, pulse.stop))
+    partner = pulse.points[index ^ 1]
+    if partner is not None:
+        if index % 2:
+            start = max(start, partner + 1)
+        else:
+            stop = min(stop, partner)
+    rows = np.arange(start, stop, dtype=int)
+    return rows[np.isfinite(table.e[rows])] if table.e is not None else rows[:0]
+
+
+def _characteristic_points(table, params, start, end_pulse, stop):
+    overrides = params.point_overrides.get(original_row(table, start), {})
+    points = []
+    for index, name in enumerate(POINT_NAMES):
+        lo, hi = (start, end_pulse) if index < 2 else (end_pulse, stop)
+        row = getattr(params, name).row(lo, hi - 1)
+        if name in overrides:
+            measurement = overrides[name]
+            row = (measurement - 1 if table.source_rows is None
+                   else int(np.searchsorted(table.source_rows, measurement - 1)))
+            if not (lo <= row < hi and original_row(table, row) == measurement
+                    and table.e is not None and isfinite(table.e[row])):
+                row = None
+        points.append(row if row is not None and lo <= row < hi else None)
+    return tuple(points)
+
+
+def quality_issues(table, pulse, sqrt_fit, thresholds):
+    row = pulse.summary
+    issues = []
+    if row.detected_s is None:
+        issues.append("Pulse duration is unavailable.")
+    elif abs(row.duration_difference_s) > row.programmed_s * thresholds.duration_tolerance_pct / 100:
+        issues.append(f"Detected duration {row.detected_s:g} s differs from the programmed {row.programmed_s:g} s "
+                      f"by more than {thresholds.duration_tolerance_pct:g}%.")
+    start = pulse.end + 1
+    duration = float(table.t[pulse.stop - 1] - table.t[start]) if pulse.stop > start else 0.
+    if pulse.relaxation.reason or duration < thresholds.min_relaxation_s:
+        issues.append(pulse.relaxation.reason or
+                      f"Measured relaxation is {duration:g} s. Minimum is {thresholds.min_relaxation_s:g} s.")
+    slope = pulse.relaxation.absolute_slope_mV_h
+    if slope is not None and slope > thresholds.max_tail_slope_mV_h:
+        issues.append(f"Absolute relaxation-tail slope {slope:.4g} mV/h exceeds "
+                      f"{thresholds.max_tail_slope_mV_h:g} mV/h.")
+    if not row.excluded:
+        r_squared = sqrt_fit.r_squared
+        if r_squared is None or r_squared < thresholds.min_sqrt_r_squared:
+            issues.append(sqrt_fit.fit_status or ("√t fit R² is unavailable." if r_squared is None else
+                          f"√t fit R² {r_squared:.4g} is below {thresholds.min_sqrt_r_squared:g}."))
+    if (pulse.end - pulse.start + 1 < 3 or pulse.stop - pulse.end - 1 < 3
+            or None in (row.e1_V, row.e2_V, row.e3_V, row.e4_V)) or not (
+            row.e1_row < row.e2_row < row.e3_row < row.e4_row):
+        issues.append("One or more characteristic potentials are missing, unavailable or out of order.")
+    if not row.excluded:
+        if row.diffusion_cm2_s is None or row.diffusion_cm2_s <= 0:
+            issues.append("Original GITT diffusivity is missing or non-positive.")
+        if sqrt_fit.sqrt_diffusion_cm2_s is None:
+            issues.append(f"√t diffusivity unavailable. {sqrt_fit.diffusion_status}")
+    return tuple(issues)
+
+
 def measurement_breaks(table):
     """Split at known acquisition interruptions, without treating sparse logging as a pause."""
     dt = np.diff(table.t)
@@ -312,6 +395,9 @@ def _tail(table, start, stop, params, step, direction, interrupted):
 def _energy(rows):
     first = rows[0]
     capacity = rows[-1].accumulated_mAh_g
+    if any(row.excluded for row in rows):
+        return Energy(first.segment, first.direction, len(rows), capacity, None, None,
+                      "Energy withheld because this segment contains an excluded equilibrium step.")
     if capacity is None or capacity <= 0 or any(row.equilibrium_V is None for row in rows):
         return Energy(first.segment, first.direction, len(rows), capacity, None, None,
                       "Complete equilibrium points and specific capacity are required.")
@@ -387,25 +473,29 @@ def analyse(table, params, charge_sign=None):
         else:
             content = None
 
-        points = (params.e1.row(start, end_pulse - 1), params.e2.row(start, end_pulse - 1),
-                  params.e3.row(end_pulse, stop - 1), params.e4.row(end_pulse, stop - 1))
-        usable = (start <= points[0] < points[1] < end_pulse <= points[2] < points[3] < stop
+        pulse_id = original_row(table, start)
+        points = _characteristic_points(table, params, start, end_pulse, stop)
+        usable = (None not in points and points[0] < points[1] and points[2] < points[3]
                   and end_pulse - start >= 3 and stop - end_pulse >= 3)
         interrupted_tail = stop == boundaries[block + 1] and stop < table.n
         if not usable:
             reasons.append("Missing relaxation or invalid/overlapping characteristic points.")
-            points = ()
         elif interrupted_tail:
             reasons.append("Relaxation truncated by an acquisition interruption.")
-        voltage = tuple(float(table.e[row]) if table.e is not None and isfinite(table.e[row]) else None
-                        for row in points) or (None,) * 4
-        point_ids = tuple(original_row(table, row) for row in points) or (None,) * 4
+        voltage = tuple(float(table.e[row]) if row is not None and table.e is not None and isfinite(table.e[row])
+                        else None for row in points)
+        point_ids = tuple(original_row(table, row) if row is not None else None for row in points)
+        if not usable and pulse_id not in params.point_overrides:
+            voltage = point_ids = (None,) * 4
         e1, e2, e3, e4 = voltage
         if usable and None in voltage:
             reasons.append("A characteristic voltage is missing or excluded.")
-        valid = usable and not clipped and not interrupted_tail and None not in voltage
-        et = e1 - e2 if e1 is not None and e2 is not None else None
-        es = e3 - e4 if e3 is not None and e4 is not None else None
+        excluded = pulse_id in params.excluded_pulses
+        if excluded:
+            reasons.append("Pulse excluded from kinetic analysis.")
+        valid = usable and not clipped and not interrupted_tail and None not in voltage and not excluded
+        et = e1 - e2 if usable and not excluded and e1 is not None and e2 is not None else None
+        es = e3 - e4 if usable and not excluded and e3 is not None and e4 is not None else None
         diffusion = None
         if valid and length is not None and et:
             value = (4 / (pi * params.duration_s)) * length**2 * (es / et)**2
@@ -420,15 +510,16 @@ def analyse(table, params, charge_sign=None):
                               abs(polarisation) / (abs(current) / 1000), "")
         else:
             kinetic = Kinetic(step, direction, before, previous_e4, None, None, None, None,
+                              "Pulse excluded from kinetic analysis." if excluded else
                               "Requires this pulse and the immediately preceding equilibrium in the same acquisition.")
         relaxation, fitted = _tail(table, end_pulse, stop, params, step, direction, interrupted_tail)
-        equilibrium = e4 if usable and not clipped and not interrupted_tail else None
+        equilibrium = e4 if usable and not clipped and not interrupted_tail and not excluded else None
         summary = Summary(step, segment, direction, original_row(table, start), original_row(table, end_pulse - 1),
                           original_row(table, end_pulse) if stop > end_pulse else None,
                           original_row(table, stop - 1) if stop > end_pulse else None, current, params.duration_s,
                           detected, detected - params.duration_s if detected is not None else None,
                           *point_ids, *voltage, equilibrium, et, es, diffusion, increment, accumulated,
-                          ion, before, content, valid, " ".join(reasons))
+                          ion, before, content, valid, " ".join(reasons), excluded)
         previous = block, summary
         pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation, block))
         segment_rows.append(summary)

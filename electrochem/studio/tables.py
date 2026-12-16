@@ -15,12 +15,15 @@ from datetime import datetime
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                               QStackedWidget, QTabBar, QTableView, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QStackedWidget, QStyle, QTabBar,
+                               QTableView, QToolButton, QVBoxLayout, QWidget)
 
+from ..gitt import POINT_NAMES
 from . import theme
 from .model import reason_for
 from .platform_support import shortcut_text
+from .plot_controls import ReadableCombo
 
 UNITS = [("_V_sqrt_s", "V/√s"), ("_sqrt_s", "√s"), ("_cm2_s", "cm²/s"), ("_mV_h", "mV/h"), ("_V_s", "V/s"), ("_ohm", "Ω"),
          ("_mAh_g", "mAh g⁻¹"), ("_mAh_cm2", "mAh cm⁻²"), ("_mA_g", "mA g⁻¹"),
@@ -123,10 +126,10 @@ class SortProxy(QSortFilterProxyModel):
 class Table(QTableView):
     rowActivated = Signal(dict)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, model=RowsModel, proxy=SortProxy):
         super().__init__(parent)
-        self.model_ = RowsModel(self)
-        self.proxy = SortProxy(self)
+        self.model_ = model(self)
+        self.proxy = proxy(self)
         self.proxy.setSourceModel(self.model_)
         self.setModel(self.proxy)
         self.setSortingEnabled(True)
@@ -209,6 +212,65 @@ class Table(QTableView):
             lines.append("\t".join("" if row[c] is None else repr(row[c]) if isinstance(row[c], float) else str(row[c])
                                    for c in cols) + "\t" + ("; ".join(states) or "available"))
         QGuiApplication.clipboard().setText("\n".join(lines))
+
+
+class GittSummaryModel(RowsModel):
+    pointEdited = Signal(int, object, object)
+    point_columns = {f"{name}_row": name for name in POINT_NAMES}
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.isValid() and self.cols[index.column()] in self.point_columns:
+            flags |= Qt.ItemIsEditable
+        return flags
+
+    def data(self, index, role=Qt.DisplayRole):
+        if index.isValid():
+            row, name = self.rows[index.row()], self.cols[index.column()]
+            if name in self.point_columns:
+                if role == Qt.EditRole:
+                    return str(row[name]) if row[name] is not None else ""
+                if role == Qt.ToolTipRole:
+                    return "Edit the original 1-based measurement row. Clear the entry to restore its automatic value."
+            if name == "quality":
+                status = "Excluded" if row["excluded"] else "Flagged" if row["quality"] else "Valid"
+                if role == Qt.DecorationRole and status != "Valid":
+                    icon = QStyle.SP_BrowserStop if row["excluded"] else QStyle.SP_MessageBoxWarning
+                    return self.parent().style().standardIcon(icon)
+                if role == Qt.DisplayRole:
+                    return ""
+                if role in (Qt.ToolTipRole, Qt.AccessibleDescriptionRole):
+                    return "\n".join(part for part in (status, row["quality"].replace(" • ", "\n")) if part)
+                if role == Qt.UserRole:
+                    return (0, status)
+        return super().data(index, role)
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if not index.isValid() or role != Qt.EditRole:
+            return False
+        name = self.point_columns.get(self.cols[index.column()])
+        if name is None:
+            return False
+        value = str(value).strip()
+        try:
+            measurement = int(value) if value else None
+        except ValueError:
+            return False
+        self.pointEdited.emit(self.rows[index.row()]["step"], name, measurement)
+        return True
+
+
+class GittQualityFilter(SortProxy):
+    def filterAcceptsRow(self, row, parent):
+        mode = self.filterRegularExpression().pattern()
+        values = self.sourceModel().rows[row]
+        if mode == "excluded":
+            return values["excluded"]
+        if mode == "flagged":
+            return bool(values["quality"]) and not values["excluded"]
+        if mode == "valid":
+            return not values["excluded"] and not values["quality"]
+        return True
 
 
 class Diagnostics(QListWidget):
@@ -343,6 +405,8 @@ class Results(QWidget):
     peakCorrection = Signal(dict, str)
     gittPulseRequested = Signal(int)
     gittSqrtPulseRequested = Signal(int)
+    gittPointEdited = Signal(int, object, object)
+    gittExclusionToggled = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -416,7 +480,8 @@ class Results(QWidget):
         self.gitt_tabs = []
         for label in ("GITT summary", "Kinetic resistance", "Relaxation diagnostics", "Capacity and energy",
                       "√t fits", "√t fitted points"):
-            table = Table()
+            summary = label == "GITT summary"
+            table = Table(model=GittSummaryModel, proxy=GittQualityFilter) if summary else Table()
             table.setAccessibleName(label)
             table.set_placeholder("Open the GITT workspace to see these results.")
             panel = QWidget()
@@ -425,14 +490,30 @@ class Results(QWidget):
             button = QPushButton("Export CSV or Excel…")
             button.clicked.connect(lambda _=False, t=table, title=label: self._export_rows(
                 t, title.lower().replace("√t", "sqrt_time").replace(" ", "_") + ".csv", title, excel=True))
-            layout.addWidget(button, 0, Qt.AlignLeft)
+            if summary:
+                controls = QHBoxLayout()
+                controls.addWidget(button)
+                self.gitt_filter = ReadableCombo()
+                self.gitt_filter.setAccessibleName("GITT pulse quality filter")
+                for mode, title in (("", "All pulses"), ("valid", "Valid"), ("flagged", "Flagged"),
+                                    ("excluded", "Excluded")):
+                    self.gitt_filter.addItem(title, mode)
+                self.gitt_filter.currentIndexChanged.connect(
+                    lambda _, proxy=table.proxy: proxy.setFilterFixedString(self.gitt_filter.currentData()))
+                controls.addWidget(self.gitt_filter)
+                controls.addStretch(1)
+                layout.addLayout(controls)
+                table.model_.pointEdited.connect(self.gittPointEdited)
+                table.setContextMenuPolicy(Qt.CustomContextMenu)
+                table.customContextMenuRequested.connect(self._gitt_menu)
+            else:
+                layout.addWidget(button, 0, Qt.AlignLeft)
             layout.addWidget(table, 1)
             self.gitt_tables.append(table)
             self.gitt_tabs.append(self.addTab(panel, label))
             if label != "Capacity and energy":
                 inspect = self.gittSqrtPulseRequested if label.startswith("√t") else self.gittPulseRequested
-                table.doubleClicked.connect(lambda index, t=table, inspect=inspect: inspect.emit(
-                    t.model_.rows[t.proxy.mapToSource(index).row()]["step"]))
+                table.doubleClicked.connect(lambda index, t=table, inspect=inspect: self._inspect_gitt(t, index, inspect))
         self.show_gitt_tabs(False)
         self.cycles.rowActivated.connect(lambda row: self.cycleActivated.emit(int(row["cycle"])))
         self.cycles.setAccessibleName("Cycles table")
@@ -455,10 +536,44 @@ class Results(QWidget):
 
     def set_gitt_results(self, analysis):
         pulses = analysis.pulses if analysis is not None else ()
-        results = ([pulse.summary for pulse in pulses], [pulse.kinetic for pulse in pulses],
+        results = ([pulse.kinetic for pulse in pulses],
                    [pulse.relaxation for pulse in pulses], analysis.energy if analysis is not None else ())
-        for table, rows in zip(self.gitt_tables, results):
+        for table, rows in zip(self.gitt_tables[1:4], results):
             table.set_rows(rows)
+
+    def set_gitt_quality_results(self, rows):
+        table = self.gitt_tables[0]
+        index = table.proxy.mapToSource(table.currentIndex())
+        step = table.model_.rows[index.row()]["step"] if index.isValid() else None
+        table.set_rows(rows)
+        if rows:
+            column = table.model_.cols.index("quality")
+            table.horizontalHeader().moveSection(table.horizontalHeader().visualIndex(column), 1)
+            table.setColumnWidth(column, 64)
+        if step is not None:
+            table.select_where("step", step)
+
+    def _inspect_gitt(self, table, index, inspect):
+        source = table.proxy.mapToSource(index)
+        if source.isValid() and not table.model_.flags(source) & Qt.ItemIsEditable:
+            inspect.emit(table.model_.rows[source.row()]["step"])
+
+    def _gitt_menu(self, position):
+        table = self.gitt_tables[0]
+        source = table.proxy.mapToSource(table.indexAt(position))
+        if not source.isValid():
+            return
+        row = table.model_.rows[source.row()]
+        step = row["step"]
+        menu = QMenu(table)
+        menu.addAction("Inspect pulse and relaxation", lambda: self.gittPulseRequested.emit(step))
+        label = "Restore pulse to kinetic analysis" if row["excluded"] else "Exclude pulse from kinetic analysis"
+        menu.addAction(label, lambda: self.gittExclusionToggled.emit(step))
+        reset = menu.addMenu("Reset points to automatic")
+        for name in POINT_NAMES:
+            reset.addAction(name.upper(), lambda _=False, name=name: self.gittPointEdited.emit(step, name, None))
+        reset.addAction("Entire pulse", lambda: self.gittPointEdited.emit(step, None, None))
+        menu.exec(table.viewport().mapToGlobal(position))
 
     def set_gitt_sqrt_results(self, summaries, points):
         self.gitt_tables[-2].set_rows(summaries)

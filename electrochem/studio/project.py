@@ -501,8 +501,18 @@ def signature(rec):
         inputs.append({"cycle_removal": rec.loaded.meta["cycle_removal"]})
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json", exclude={"molar_mass_mode"})})
-    if rec.gitt_parameters != GittParameters():
-        inputs.append({"gitt_parameters": rec.gitt_parameters.model_dump(mode="json")})
+    gitt_params = rec.gitt_parameters
+    # Keep historical figure fingerprints when no scientific point edits or exclusions are present.
+    omit = {"quality"}
+    if not gitt_params.point_overrides:
+        omit.add("point_overrides")
+    if not gitt_params.excluded_pulses:
+        omit.add("excluded_pulses")
+    gitt_fields = gitt_params.model_dump(mode="json", exclude=omit)
+    if gitt_params.excluded_pulses:
+        gitt_fields["excluded_pulses"] = sorted(gitt_params.excluded_pulses)
+    if gitt_fields != GittParameters().model_dump(mode="json", exclude=omit):
+        inputs.append({"gitt_parameters": gitt_fields})
     if rec.differential.method == "qv" and not rec.differential.conservative:
         inputs.append({"qv_calculation": "sorted-xy"})
     if rec.voltage_exclusions:
