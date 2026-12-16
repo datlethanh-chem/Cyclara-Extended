@@ -33,6 +33,7 @@ from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_prese
 
 from .waterfall import Waterfall
 from .gitt_data import Display as GittDisplay
+from .gitt_comparison import GittComparison, PLOT as GITT_COMPARISON, collect_gitt
 from .rate_plot import RateOptions, RatePoint, band_sections, connected_xy, connections, rate_series
 
 PLOTS = {
@@ -50,9 +51,10 @@ PLOTS = {
     "peak_tracking": "Peak tracking",
     "capacity_regions": "Capacity regions",
     "polarisation": "Polarisation",
+    GITT_COMPARISON: "GITT comparison",
 }
 TIME_PLOTS = {"voltage_time", "current_time"}
-REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate", "capacity_regions", "polarisation"}
+REPLICATE_PLOTS = {"capacity", "efficiency", "retention", "rate", "capacity_regions", "polarisation", GITT_COMPARISON}
 BASES = {"absolute": "Absolute", "specific": "Gravimetric", "areal": "Areal"}
 BRANCHES = {"both": ("charge", "discharge"), "charge": ("charge",), "discharge": ("discharge",)}
 CURVES = {"profiles", "differential"}
@@ -70,6 +72,7 @@ class Member:
     group: str = ""
     retention: str = "default"
     stages: list[RateStage] = field(default_factory=list)
+    gitt_pulses: str = "all"
 
 
 @dataclass
@@ -95,11 +98,14 @@ class ComparisonSettings:
     polarisation: PolarisationSettings = field(default_factory=lambda: PolarisationSettings(mode="curve"))
     polarisation_definitions: dict[str, PolarisationSettings] = field(default_factory=dict)
     gitt_display: GittDisplay | None = None
+    gitt_comparison: GittComparison = field(default_factory=GittComparison)
 
     @property
     def appearance_key(self):
         if self.plot == "gitt":
             return (self.gitt_display or GittDisplay()).appearance_key
+        if self.plot == GITT_COMPARISON:
+            return self.gitt_comparison.appearance_key
         if self.plot == "polarisation":
             return f"polarisation:{self.polarisation.mode}:{self.polarisation.axis}"
         return (f"profiles:{self.profile_axes.mode}" if self.plot == "profiles" and self.profile_axes.mode != "capacity"
@@ -117,6 +123,7 @@ class ComparisonSettings:
             key: config.model_dump(mode="json") for key, config in self.polarisation_definitions.items()}
         data["peak_tracking"] = self.peak_tracking.model_dump(mode="json") if self.peak_tracking else None
         data["gitt_display"] = self.gitt_display.model_dump(mode="json") if self.gitt_display else None
+        data["gitt_comparison"] = self.gitt_comparison.model_dump(mode="json")
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
         data["group_styles"] = {key: value.model_dump(mode="json") for key, value in self.group_styles.items()}
@@ -133,6 +140,7 @@ class ComparisonSettings:
             fields["peak_tracking"] = TrackingSettings.model_validate(fields["peak_tracking"])
         if fields.get("gitt_display") is not None:
             fields["gitt_display"] = GittDisplay.model_validate(fields["gitt_display"])
+        fields["gitt_comparison"] = GittComparison.model_validate(fields.get("gitt_comparison", {}))
         fields["region_definitions"] = {key: RegionSettings.model_validate(config) for key, config in fields.get("region_definitions", {}).items()}
         fields["polarisation"] = PolarisationSettings.model_validate(fields.get("polarisation", {"mode": "curve"}))
         fields["polarisation_definitions"] = {
@@ -187,6 +195,11 @@ class Series:
     rate_summary: bool = False
     default_symbol: str = "default"
     track_id: str = ""
+    statistics_domain: str = ""
+    gitt_pulse: int | None = None
+
+    def sd_unit(self, unit):
+        return "log₁₀ decades" if self.statistics_domain == "log10" else unit
 
     @property
     def key(self):
@@ -326,6 +339,8 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
     if options.plot == "gitt":
         from .gitt_data import collect_study
         return collect_study(records, options)
+    if options.plot == GITT_COMPARISON:
+        return collect_gitt(records, options)
     if options.plot == "polarisation":
         from .polarisation import comparison_data
         return comparison_data(records, options)
@@ -685,7 +700,8 @@ def write_csv(path, data: ComparisonData, *, original=False):
     capacity_unit = next((CAPACITY_UNITS[basis] for basis, unit in DQU.items() if unit == (data.x_unit if data.waterfall and data.waterfall.vertical else data.y_unit)), "")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
+        gitt = data.plot == GITT_COMPARISON
+        columns = ("dataset_id", "dataset_label", "source_file", "source_sha256", "cycle", "branch",
                          "x_quantity", "x_unit", "x", "y_quantity", "y_unit", "y", "reference_cycle", "bin_mV", "point_id", "excluded",
                          "group", "sample_sd", "n_cells", "reference_discharge_mAh",
                          "linear_QV", "max_gap_mV", "max_excluded_rows", "interpolated_gap",
@@ -696,7 +712,8 @@ def write_csv(path, data: ComparisonData, *, original=False):
                          "charge_reaction", "composition_reference", "composition_reference_cycle", "composition_anchor_branch",
                          "effective_anchor_cycle", "unshifted_differential", "waterfall_offset", "waterfall_orientation",
                          "rate_mode", "rate_stage", "rate_stage_id", "rate_label", "aligned_position",
-                         "stage_start_cycle", "stage_end_cycle", "stage_metric"))
+                         "stage_start_cycle", "stage_end_cycle", "stage_metric")
+        writer.writerow(columns + (("gitt_pulse", "statistics_domain", "sd_unit") if gitt else ()))
         for trace in data.series:
             if not original and not (visible_curve(data, trace) or visible_uncertainty(data, trace)):
                 continue
@@ -705,9 +722,9 @@ def write_csv(path, data: ComparisonData, *, original=False):
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
                 rate = trace.rate_points[index] if trace.rate_points else None
-                cycle = ("" if data.plot == "gitt" else rate.cycle if rate else trace.cycle if trace.cycle is not None
+                cycle = ("" if data.plot in {"gitt", GITT_COMPARISON} else rate.cycle if rate else trace.cycle if trace.cycle is not None
                          else "" if data.plot in TIME_PLOTS else int(x))
-                writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
+                row = (trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",
                                  data.y_quantity, data.y_unit, y if np.isfinite(y) else "",
                                  trace.reference_cycle, trace.bin_mV, trace.point_id(index), excluded, trace.group,
@@ -735,7 +752,12 @@ def write_csv(path, data: ComparisonData, *, original=False):
                                  data.rate.mode if data.rate else "", rate.stage if rate else "",
                                  rate.stage_id if rate else "", rate.label if rate else "",
                                  rate.aligned_x if rate else "", rate.start if rate else "", rate.end if rate else "",
-                                 data.rate.metric if data.rate and data.rate.mode == "summary" else ""))
+                                 data.rate.metric if data.rate and data.rate.mode == "summary" else "")
+                if gitt:
+                    step = trace.point_numbers[index]
+                    row += (trace.gitt_pulse or (step if step > 0 else ""), trace.statistics_domain,
+                            trace.sd_unit(data.y_unit) if trace.sd is not None else "")
+                writer.writerow(row)
 
 
 def write_tables(out, data, stem):
@@ -853,11 +875,12 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
             stats = appearance.statistics
             shade = stats.color or color
             sd_label = labels.get(trace.key) if not visible else None
+            lo, hi = sd_bounds(trace)
             if stats.sd == "bars":
-                ax.errorbar(trace.x, trace.plotted_y, yerr=trace.sd, fmt="none", ecolor=shade,
+                errors = [trace.plotted_y - lo, hi - trace.plotted_y] if trace.statistics_domain == "log10" else trace.sd
+                ax.errorbar(trace.x, trace.plotted_y, yerr=errors, fmt="none", ecolor=shade,
                             alpha=options.opacity, label=sd_label)
             else:
-                lo, hi = sd_bounds(trace)
                 for section in band_sections(trace, trace.x, lo, hi):
                     xx = trace.x[section]
                     ax.fill_between(xx, lo[section], hi[section], facecolor=shade, alpha=stats.opacity, linewidth=0,

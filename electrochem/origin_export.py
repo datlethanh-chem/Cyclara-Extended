@@ -350,22 +350,33 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                     legend_order = panel.appearance.legend_layout.order.index(legend_key) - len(panel.appearance.legend_layout.order)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
+                log_sd = trace.statistics_domain == "log10"
+                # Origin's symmetric error column uses physical units. Export log SD with its physical band.
+                sd_mode = "band" if log_sd and stats.sd == "bars" else stats.sd
+                mean_name = ("Geometric mean " if log_sd else
+                             "Arithmetic mean " if trace.statistics_domain == "arithmetic" else "")
                 record = {
                     "x": column(x, panel.x_quantity, panel.x_unit, comment, "x"),
-                    "y": column(trace.plotted_y, panel.y_quantity, panel.y_unit, comment, "y"),
+                    "y": column(trace.plotted_y, mean_name + panel.y_quantity, panel.y_unit, comment, "y"),
                     "style": stroke, "layer": layer, "legend_group": legend_group, "legend_order": legend_order,
                     "legend_key": legend_key,
                     "label": _origin_text(label),
                     "id": trace.key, "dataset_id": trace.dataset_id, "cycle": trace.cycle, "branch": trace.branch,
                     "processing": trace.interpolation, "bin_mV": trace.bin_mV, "offset": trace.offset,
-                    "uncertainty": (stats.model_dump() | {"color": stats.color or stroke["color"]}
+                    "uncertainty": (stats.model_dump() | {"color": stats.color or stroke["color"], "sd": sd_mode}
                                     if visible_uncertainty(panel, trace) else None),
                 }
+                if trace.statistics_domain:
+                    record["statistics_domain"] = trace.statistics_domain
+                if trace.gitt_pulse is not None:
+                    record["gitt_pulse"] = trace.gitt_pulse
+                elif panel.plot == "gitt_comparison" and trace.sd is None:
+                    record["gitt_pulse_column"] = column(trace.point_numbers, "GITT pulse number", "", comment)
                 for values, field, long_name, unit, designation in (
                     (trace.raw_differential, "raw", "Unshifted signed derivative",
                      panel.x_unit if panel.waterfall and panel.waterfall.vertical else panel.y_unit, "n"),
-                    (trace.sd, "error", "Sample standard deviation", panel.y_unit,
-                     "e" if panel.appearance.statistics.sd == "bars" else "n"),
+                    (trace.sd, "error", "Sample standard deviation", trace.sd_unit(panel.y_unit),
+                     "e" if sd_mode == "bars" else "n"),
                     (trace.contributors, "n", "Contributing cells", "", "n"),
                     (trace.reconstructed, "reconstructed", "Reconstructed point", "", "n"),
                     (trace.original_profile_capacity, "capacity", "Specific capacity", "mAh/g", "n"),
@@ -380,10 +391,10 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                                                ("stage_id", "stage_id", "Matching stage ID"),
                                                ("label", "rate_label", "C-rate")):
                         record[key] = column([getattr(point, attr) for point in trace.rate_points], heading, "", comment)
-                if trace.sd is not None and panel.appearance.statistics.sd == "band":
+                if trace.sd is not None and sd_mode == "band":
                     lo, hi = sd_bounds(trace)
-                    record["band_low"] = column(lo, "Mean − sample SD", panel.y_unit, comment)
-                    record["band_high"] = column(hi, "Mean + sample SD", panel.y_unit, comment)
+                    record["band_low"] = column(lo, "Geometric mean ÷ 10^SD" if log_sd else "Mean − sample SD", panel.y_unit, comment)
+                    record["band_high"] = column(hi, "Geometric mean × 10^SD" if log_sd else "Mean + sample SD", panel.y_unit, comment)
                     record["band_segments"] = [(int(idx[0]) + 1, int(idx[-1]) + 1)
                                                for idx in band_sections(trace, x, lo, hi)]
                 curves.append(record)

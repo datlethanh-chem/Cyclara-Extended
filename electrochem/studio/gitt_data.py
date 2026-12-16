@@ -23,6 +23,37 @@ PLOTS = {
 AXES = {"step": "GITT step", "capacity": "Specific capacity", "equilibrium": "Equilibrium potential",
         "alkali": "Alkali content"}
 DIFFUSION_METHODS = {"original": "Original GITT method", "sqrt_time": "√t fitting method", "both": "Compare both methods"}
+DIFFUSION_LABELS = {"original": "Original GITT", "sqrt_time": "√t fit"}
+METRICS = {
+    "diffusion": ("Diffusion coefficient", "cm²/s", lambda pulse: pulse.summary.diffusion_cm2_s),
+    "equilibrium": ("Equilibrium potential", "V", lambda pulse: pulse.summary.equilibrium_V),
+    "instantaneous": ("Instantaneous/apparent resistance", "Ω", lambda pulse: pulse.kinetic.instantaneous_ohm),
+    "polarisation": ("Total pulse polarisation resistance", "Ω", lambda pulse: pulse.kinetic.polarisation_ohm),
+    "slope": ("Relaxation slope", "mV/h", lambda pulse: pulse.relaxation.slope_mV_h),
+}
+
+
+def trend_axes(ion, kinetic):
+    return {
+        "step": ("GITT step", "", lambda row: row.step),
+        "capacity": ("Specific capacity", "mAh/g", lambda row: row.accumulated_mAh_g),
+        "equilibrium": ("Equilibrium potential", "V", lambda row: row.equilibrium_V),
+        "alkali": (f"{ion} content " + ("before pulse" if kinetic else "after pulse"), "x",
+                   lambda row: row.alkali_before_pulse if kinetic else row.alkali_after_pulse),
+    }
+
+
+def trend_methods(rec, metric, method, steps, display):
+    """Return labels and getters for cached GITT results, including the requested diffusivity methods."""
+    _, _, original = METRICS[metric]
+    if metric != "diffusion":
+        return (("", original),), {}
+    methods = [("original", original)] if method != "sqrt_time" else []
+    fits = {}
+    if method != "original":
+        fits = {step: fit.summary for step, fit in dataset_sqrt_fits(rec, display, steps).items()}
+        methods.append(("sqrt_time", lambda pulse: fits[pulse.summary.step].sqrt_diffusion_cm2_s))
+    return methods, fits
 
 
 class Display(Options):
@@ -182,41 +213,21 @@ def plot_data(rec, display, appearance=None):
                 add(series, "Relaxation tail fit", "fit", np.asarray(x) - zero, y, [-1, -1], line="--", color="#777777")
         return ComparisonData("gitt", time_title, "s", voltage_title, "V", tuple(series), warnings, appearance, exclusions)
 
-    metrics = {
-        "diffusion": ("Diffusion coefficient", "cm²/s", lambda pulse: pulse.summary.diffusion_cm2_s),
-        "equilibrium": ("Equilibrium potential", "V", lambda pulse: pulse.summary.equilibrium_V),
-        "instantaneous": ("Instantaneous/apparent resistance", "Ω", lambda pulse: pulse.kinetic.instantaneous_ohm),
-        "polarisation": ("Total pulse polarisation resistance", "Ω", lambda pulse: pulse.kinetic.polarisation_ohm),
-        "slope": ("Relaxation slope", "mV/h", lambda pulse: pulse.relaxation.slope_mV_h),
-    }
     kinetic = display.plot in {"instantaneous", "polarisation"}
-    axes = {
-        "step": ("GITT step", "", lambda row: row.step),
-        "capacity": ("Specific capacity", "mAh/g", lambda row: row.accumulated_mAh_g),
-        "equilibrium": ("Equilibrium potential", "V", lambda row: row.equilibrium_V),
-        "alkali": (f"{ions} content " + ("before pulse" if kinetic else "after pulse"), "x",
-                   lambda row: row.alkali_before_pulse if kinetic else row.alkali_after_pulse),
-    }
-    horizontal, x_unit, get_x = axes[display.axis]
-    vertical, y_unit, get_y = metrics[display.plot]
+    horizontal, x_unit, get_x = trend_axes(ions, kinetic)[display.axis]
+    vertical, y_unit, _ = METRICS[display.plot]
     groups = {}
     for pulse in analysis.pulses:
         row = pulse.summary
         if display.direction == "both" or display.direction == row.direction:
             groups.setdefault((row.direction, row.segment), []).append(pulse)
-    methods = [("original", get_y)] if display.plot == "diffusion" else [("", get_y)]
-    fits = {}
-    if display.plot == "diffusion" and display.diffusion_method != "original":
-        steps = (pulse.summary.step for pulses in groups.values() for pulse in pulses)
-        fits = {step: fit.summary for step, fit in dataset_sqrt_fits(rec, display, steps).items()}
-        if display.diffusion_method == "sqrt_time":
-            methods.clear()
-        methods.append(("sqrt_time", lambda pulse: fits[pulse.summary.step].sqrt_diffusion_cm2_s))
+    steps = (pulse.summary.step for pulses in groups.values() for pulse in pulses)
+    methods, fits = trend_methods(rec, display.plot, display.diffusion_method, steps, display)
     for (branch, segment), pulses in groups.items():
         for method, getter in methods:
             title = f"{branch.capitalize()} · segment {segment}"
-            if display.plot == "diffusion":
-                title += " · " + ("Original GITT" if method == "original" else "√t fit")
+            if method:
+                title += " · " + DIFFUSION_LABELS[method]
             add(series, title, f"sqrt:{segment}" if method == "sqrt_time" else str(segment),
                 [get_x(pulse.summary) for pulse in pulses],
                 [None if pulse.summary.excluded else getter(pulse) for pulse in pulses],

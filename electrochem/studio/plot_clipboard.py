@@ -63,13 +63,15 @@ def figure_columns(page, panels):
 def _curve_columns(data, traces, *, prefix="", labels=None):
     columns = []
     labels = labels or {}
-    sd_label = f"Sample SD ({data.y_unit})" if data.y_unit else "Sample SD"
     for trace in traces:
         values = [(data.xlabel, trace.x)]
         if trace.sd is None:
             values.append((data.ylabel, trace.plotted_y))
         else:
-            values.extend(((f"Mean {data.ylabel}", trace.plotted_y), (sd_label, trace.sd),
+            unit = trace.sd_unit(data.y_unit)
+            sd_label = f"Sample SD ({unit})" if unit else "Sample SD"
+            mean = {"log10": "Geometric mean", "arithmetic": "Arithmetic mean"}.get(trace.statistics_domain, "Mean")
+            values.extend(((f"{mean} {data.ylabel}", trace.plotted_y), (sd_label, trace.sd),
                            ("Contributing cells (n)", trace.contributors)))
         if trace.rate_points:
             fields = [("Rate stage ID", "stage_id")]

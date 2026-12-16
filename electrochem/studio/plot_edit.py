@@ -319,7 +319,8 @@ def curve_presentation(data, trace):
         marker = ("none" if profile else "circle" if data.plot in {"capacity", "rate"} or trace.branch == "charge" else "square")
     line = options.line
     if line == "default":
-        line = trace.style if profile or trace.sd is not None or data.plot in {"peak_tracking", "capacity_regions", "gitt"} else "none"
+        line = trace.style if profile or trace.sd is not None or data.plot in {
+            "peak_tracking", "capacity_regions", "gitt", "gitt_comparison"} else "none"
     filled = options.filled if options.filled is not None else (profile or trace.branch != "charge")
     line, marker = drawing(options, line, marker)
     return options, options.color or trace.color, line, SYMBOLS[marker], filled, options.label or trace.legend
@@ -355,6 +356,9 @@ def sd_bounds(trace):
     import numpy as np
 
     values = trace.plotted_y
+    if trace.statistics_domain == "log10":
+        factor = np.power(10., trace.sd)
+        return values / factor, values * factor
     return np.where(np.isfinite(trace.sd), values - trace.sd, np.nan), np.where(
         np.isfinite(trace.sd), values + trace.sd, np.nan)
 

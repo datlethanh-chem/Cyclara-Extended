@@ -22,6 +22,8 @@ from .differential_controls import edit_differential
 from .comparison import (BASES, BRANCHES, CURVES, PLOTS, REPLICATE_PLOTS, TIME_PLOTS,
                          ComparisonSettings, Member, collect, write_csv)
 from .comparison_setup import RateStageDialog, ReplicateDialog
+from .gitt_comparison import AXIS_LABELS, GRID_AXES, METRIC_LABELS, PLOT as GITT_COMPARISON, STATISTICS_LABELS, GittComparison, pulses_for
+from .gitt_data import DIFFUSION_METHODS
 from .quantitative import write_rows
 from .polarisation import MODES
 from .strip import compress
@@ -191,8 +193,14 @@ class ComparisonView(QWidget):
         self.polarisation_setup.clicked.connect(self._edit_polarisation)
         self.rate_setup_button = QPushButton("Configure rate stages…")
         self.rate_setup_button.clicked.connect(self._edit_stages)
+        self.gitt_metric = self._combo(METRIC_LABELS)
+        self.gitt_metric.setAccessibleName("GITT result")
+        self.gitt_axis = self._combo(AXIS_LABELS)
+        self.gitt_axis.setAccessibleName("GITT horizontal axis")
+        self.gitt_setup = QPushButton("GITT options…")
+        self.gitt_setup.clicked.connect(self._edit_gitt)
         for widget in (self.replicate_button, self.rate_setup_button, self.rate_picker, self.rate_metric, self.region_metric,
-                       self.polarisation_mode, self.polarisation_setup):
+                       self.polarisation_mode, self.polarisation_setup, self.gitt_metric, self.gitt_axis, self.gitt_setup):
             setup.addWidget(widget)
         setup.addStretch()
         self.setup_panel = QWidget()
@@ -348,6 +356,9 @@ class ComparisonView(QWidget):
         with QSignalBlocker(self.rate_picker), QSignalBlocker(self.rate_metric):
             self.rate_picker.setCurrentIndex(self.rate_picker.findData(settings.rate.mode))
             self.rate_metric.setCurrentIndex(self.rate_metric.findData(settings.rate.metric))
+        with QSignalBlocker(self.gitt_metric), QSignalBlocker(self.gitt_axis):
+            self.gitt_metric.setCurrentIndex(self.gitt_metric.findData(settings.gitt_comparison.metric))
+            self.gitt_axis.setCurrentIndex(self.gitt_axis.findData(settings.gitt_comparison.axis))
         self._show_rate_controls()
         self._rows = ()
         self._options_changed()
@@ -375,6 +386,9 @@ class ComparisonView(QWidget):
         key = (options, tuple((rec.dataset_id, id(rec.valid_run()), rec.analysis_status,
                                rec.label, rec.display_color, frozenset(rec.plot_masks), rec.composition, rec.peak_tracking, rec.capacity_regions,
                                rec.polarisation) for rec in records))
+        if self.settings.plot == GITT_COMPARISON:
+            key += (tuple((id(rec.loaded.tab) if rec.loaded else None, rec.gitt_parameters, rec.gitt_display,
+                           rec.voltage_exclusions, rec.effective_settings()) for rec in records),)
         if key != self._data_key:
             self._data = collect(records, self.settings)
             self._data_key = key
@@ -387,6 +401,14 @@ class ComparisonView(QWidget):
         self.settings.plot = self.plot_picker.currentData()
         self.settings.normalization = self.basis.currentData()
         self.settings.complete_history = self.history.isChecked()
+        gitt = self.settings.plot == GITT_COMPARISON
+        if gitt and hasattr(self, "gitt_setup"):
+            metric, axis = self.gitt_metric.currentData(), self.gitt_axis.currentData()
+            if metric == axis == "equilibrium":
+                axis = "step"
+                with QSignalBlocker(self.gitt_axis):
+                    self.gitt_axis.setCurrentIndex(self.gitt_axis.findData(axis))
+            self.settings.gitt_comparison = self.settings.gitt_comparison.model_copy(update={"metric": metric, "axis": axis})
         if hasattr(self, "rate_picker"):
             self.settings.region_metric = self.region_metric.currentData()
             if self.settings.plot == "polarisation" and hasattr(self, "polarisation_mode"):
@@ -395,9 +417,16 @@ class ComparisonView(QWidget):
             self.settings.rate = RateOptions(mode=self.rate_picker.currentData(), metric=self.rate_metric.currentData())
             self._show_rate_controls()
         self.table.setColumnHidden(5, self.settings.plot == "polarisation")
+        self.history.setVisible(not gitt)
+        self.basis.setVisible(not gitt)
         self.history.setEnabled(self.settings.plot not in CURVES | TIME_PLOTS)
         self.basis.setEnabled(self.settings.plot not in {"efficiency", "retention", "average_voltage", "hysteresis", "polarisation"} | TIME_PLOTS and
                               not (self.settings.plot == "profiles" and self.settings.profile_axes.mode != "capacity"))
+        self.table.setHorizontalHeaderLabels(("Show", "Dataset label", "Color", "Available pulses" if gitt else "Available cycles",
+                                             "Pulses" if gitt else "Cycles", "Branch"))
+        self.apply_all_button.setText("Apply pulses to all" if gitt else "Apply cycles to all")
+        self.shared_cycles.setAccessibleName(f"{'Pulse' if gitt else 'Cycle'} expression for all datasets")
+        self.shared_cycles.setPlaceholderText("all, or 1, 3, 5:10, -1" if gitt else "1, 3, 5:10, -1")
         self._timer.start(0)
 
     def _show_rate_controls(self):
@@ -412,6 +441,12 @@ class ComparisonView(QWidget):
         self.rate_setup_button.setVisible(rate)
         self.rate_picker.setVisible(rate)
         self.rate_metric.setVisible(rate and self.settings.rate.mode == "summary")
+        gitt = self.settings.plot == GITT_COMPARISON
+        view = self.settings.gitt_comparison
+        self.gitt_metric.setVisible(gitt)
+        self.gitt_axis.setVisible(gitt and view.metric != "sqrt_time")
+        self.gitt_axis.model().item(self.gitt_axis.findData("equilibrium")).setEnabled(view.metric != "equilibrium")
+        self.gitt_setup.setVisible(gitt and (view.metric == "diffusion" or view.horizontal in GRID_AXES))
         if not rate:
             self.rate_hint.hide()
 
@@ -432,6 +467,7 @@ class ComparisonView(QWidget):
         dialog.exec()
 
     def _update_table(self):
+        gitt = self.settings.plot == GITT_COMPARISON
         records = self.records()
         rows = []
         for rec in records:
@@ -439,15 +475,16 @@ class ComparisonView(QWidget):
             member = self.settings.members.get(rec.dataset_id)
             if member is None:
                 continue
-            cycles = rec.available_cycles() if rec.valid_run() is not None else []
+            cycles = pulses_for(rec) if gitt else rec.available_cycles() if rec.valid_run() is not None else []
             available = compress(cycles)
             if len(available) > 26:
                 available = f"{available[:18]}… ({len(cycles)})"
             rows.append((rec.dataset_id, rec.label, rec.display_color, available, member.group, member.retention))
         rows = tuple(rows)
-        if rows == self._rows:
+        if rows == self._rows and getattr(self, "_table_is_gitt", None) == gitt:
             return
         self._rows = rows
+        self._table_is_gitt = gitt
         with QSignalBlocker(self.table):
             self.table.clearContents()
             self.table.setRowCount(len(rows))
@@ -468,7 +505,10 @@ class ComparisonView(QWidget):
                 cycles = QTableWidgetItem(available or "Unavailable")
                 cycles.setFlags(cycles.flags() & ~Qt.ItemIsEditable)
                 self.table.setItem(row, 3, cycles)
-                self.table.setItem(row, 4, QTableWidgetItem(member.cycles))
+                selection = QTableWidgetItem(member.gitt_pulses if gitt else member.cycles)
+                if gitt:
+                    selection.setToolTip("Use all, individual pulse numbers, or ranges such as 1, 3:10, -1.")
+                self.table.setItem(row, 4, selection)
                 branches = QComboBox()
                 for side in BRANCHES:
                     branches.addItem(side.capitalize(), side)
@@ -491,7 +531,10 @@ class ComparisonView(QWidget):
         elif item.column() == 1:
             member.label = item.text().strip()
         elif item.column() == 4:
-            member.cycles = item.text()
+            if self._table_is_gitt:
+                member.gitt_pulses = item.text()
+            else:
+                member.cycles = item.text()
         self._timer.start(0)
 
     def _set_branch(self, dataset_id, box):
@@ -518,7 +561,10 @@ class ComparisonView(QWidget):
         if not text:
             return
         for member in self.settings.members.values():
-            member.cycles = text
+            if self.settings.plot == GITT_COMPARISON:
+                member.gitt_pulses = text
+            else:
+                member.cycles = text
         self._rows = ()
         self._timer.start(0)
 
@@ -771,8 +817,11 @@ class ComparisonView(QWidget):
         self.settings.group_styles = dialog.styles
         self.settings.replicate_statistics = dialog.enabled.isChecked()
         if edits := dialog.display_changes():
-            for key in sorted(REPLICATE_PLOTS):
-                appearance = self.settings.appearance.get(key, PlotAppearance())
+            keys = (REPLICATE_PLOTS - {GITT_COMPARISON}) | {self.settings.gitt_comparison.appearance_key}
+            keys |= {key for key in self.settings.appearance if key.startswith(f"{GITT_COMPARISON}:")}
+            for key in sorted(keys):
+                default = self.settings.gitt_comparison.default_appearance() if key.startswith(f"{GITT_COMPARISON}:") else PlotAppearance()
+                appearance = self.settings.appearance.get(key, default)
                 statistics = appearance.statistics.model_copy(update=edits)
                 if statistics != appearance.statistics:
                     self.settings.appearance[key] = appearance.model_copy(update={"statistics": statistics})
@@ -844,6 +893,23 @@ class ComparisonView(QWidget):
         if config := edit_settings(self, self.settings.polarisation):
             self.settings.polarisation = config
             self._timer.start(0)
+
+    def _edit_gitt(self):
+        current = self.settings.gitt_comparison
+        fields = []
+        if current.metric == "diffusion":
+            fields.extend((("diffusion_method", "Diffusivity method", DIFFUSION_METHODS),
+                           ("diffusivity_statistics", "Replicate diffusivity statistics", STATISTICS_LABELS)))
+        if current.horizontal in GRID_AXES:
+            fields.extend((("grid_points", "Common grid points (blank for exact coordinates)", int),
+                           ("grid_start", "Grid minimum (blank for automatic)", float),
+                           ("grid_end", "Grid maximum (blank for automatic)", float)))
+        values = current.model_dump()
+        edited = edit_fields(self, "GITT comparison options", fields, values,
+                             lambda changes: GittComparison.model_validate(values | changes), changed_only=True)
+        if edited is not None:
+            self.settings.gitt_comparison = edited
+            self.redraw()
 
     def _polarisation_results(self):
         from .polarisation_controls import show_results
@@ -1249,9 +1315,13 @@ class ComparisonView(QWidget):
     def _point_text(self, trace, index):
         data = self.data()
         rate = trace.rate_points[index] if trace.rate_points else None
-        cycle = (rate.cycle if rate else trace.cycle if trace.cycle is not None
-                 else None if data.plot in TIME_PLOTS else int(trace.x[index]))
-        context = f" · cycle {cycle}" if cycle is not None else ""
+        if data.plot == GITT_COMPARISON:
+            pulse = trace.point_numbers[index]
+            context = f" · pulse {pulse}" if pulse > 0 and trace.gitt_pulse is None else ""
+        else:
+            cycle = (rate.cycle if rate else trace.cycle if trace.cycle is not None
+                     else None if data.plot in TIME_PLOTS else int(trace.x[index]))
+            context = f" · cycle {cycle}" if cycle is not None else ""
         text = (f"{trace.label}{context} {trace.branch} · "
                 f"{trace.x[index]:.17g} {data.x_unit} · {trace.y[index]:.17g} {data.y_unit}")
         if rate and rate.label:
@@ -1261,7 +1331,7 @@ class ComparisonView(QWidget):
             elif rate.aligned_x is not None:
                 text += f" · aligned {rate.aligned_x:.5g}"
         if trace.sd is not None:
-            sd = f"{trace.sd[index]:.6g} {data.y_unit}" if np.isfinite(trace.sd[index]) else "unavailable"
+            sd = f"{trace.sd[index]:.6g} {trace.sd_unit(data.y_unit)}" if np.isfinite(trace.sd[index]) else "unavailable"
             text += f" · n = {trace.contributors[index]} · sample SD {sd}"
         return text
 
@@ -1310,6 +1380,8 @@ class ComparisonView(QWidget):
 
     def _selected_indices(self, trace):
         prefix = trace.point_scope
+        if not prefix:
+            return ()
         numbers = [int(key[len(prefix):]) for dataset, key in self.selection
                    if dataset == trace.dataset_id and key.startswith(prefix)]
         return np.flatnonzero(np.isin(trace.point_numbers, numbers)) if numbers else ()

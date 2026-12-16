@@ -2421,8 +2421,10 @@ class MainWindow(QMainWindow):
         if source is not self.gitt and self.gitt.isVisible():
             self.gitt.redraw()
         self._refresh_plot_windows()
-        if self.studio.comparison is not None and self.studio.comparison.plot == "gitt":
+        if self.studio.comparison is not None and self.studio.comparison.plot in {"gitt", "gitt_comparison"}:
             self._refresh_files()
+        elif self.comparison.settings.plot == "gitt_comparison" and self.stack.currentWidget() is self.comparison:
+            self.comparison.refresh(True)
         self.project.changed()
 
     def open_gitt_publication(self, view):

@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, 
 from ..composition import Composition, ProfileAxes
 from ..gitt import Parameters as GittParameters
 from .gitt_data import Display as GittDisplay
+from .gitt_comparison import GittComparison
 from .. import workflow
 from ..plotting import JOURNALS
 from ..readers.profile import ImportProfile
@@ -144,12 +145,14 @@ class MemberSettings(Model):
     retention: Literal["default", "first"] | Annotated[str, Field(pattern=r"^[1-9][0-9]{0,8}$")] = "default"
     stages: list[RateStage] = Field(default_factory=list)
     _stages = field_validator("stages")(validate_stages)
+    gitt_pulses: str = "all"
 
 
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking", "capacity_regions", "polarisation", "gitt"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking",
+                  "capacity_regions", "polarisation", "gitt", "gitt_comparison"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -169,6 +172,7 @@ class Study(Model):
     polarisation: PolarisationSettings = Field(default_factory=lambda: PolarisationSettings(mode="curve"))
     polarisation_definitions: dict[str, PolarisationSettings] = Field(default_factory=dict)
     gitt_display: GittDisplay | None = None
+    gitt_comparison: GittComparison = Field(default_factory=GittComparison)
 
     @field_validator("journal")
     @classmethod
