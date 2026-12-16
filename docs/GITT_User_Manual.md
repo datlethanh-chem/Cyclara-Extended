@@ -16,7 +16,7 @@ All potentials are in volts on the selected measurement scale. The table gives t
 
 The E₁–E₄ anchors and per-pulse overrides remain editable. A missing, interrupted or excluded equilibrium prevents the next pulse from using that reference. Cyclara does not look past intervening pulses.
 
-The duration τ is the measured time in seconds from the first pulse sample to the first adjacent relaxation sample. It is an estimate at the recorded sampling resolution. Cyclara withholds diffusivity if the interval at interruption exceeds the longest observed in-pulse sampling interval or an acquisition break prevents timing the interruption. The programmed duration continues to govern the existing pulse-detection and charge conventions. The fitted interval selects points for regression only.
+The duration τ is measured from the first pulse sample to the current interruption. Normally the first adjacent zero-current sample locates the interruption. If that sample arrives later than the in-pulse logging cadence supports, Cyclara can use a short terminal sample with a distinct current drop and a simultaneous voltage rebound that continues into relaxation. The summary records which timestamp supplied the duration. Cyclara withholds diffusivity if the interruption remains unsupported. A valid relaxed E₄ remains available as the next pulse’s E₀ even when the current pulse’s diffusivity is unavailable. The programmed duration continues to govern the existing pulse-detection and charge conventions. The fitted interval selects points for regression only.
 
 ## Equations and units
 

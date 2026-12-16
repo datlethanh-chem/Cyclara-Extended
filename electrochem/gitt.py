@@ -120,6 +120,7 @@ class Summary:
     diffusion_length_cm: float | None = None
     diffusion_version: str = "corrected"
     diffusion_status: str = ""
+    pulse_duration_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -450,6 +451,35 @@ def _energy(rows):
     return Energy(first.segment, first.direction, len(rows), capacity, energy / capacity, energy, "")
 
 
+def _pulse_timing(table, start, end, stop):
+    """Time the current interruption, allowing independent evidence in the terminal sample."""
+    time = table.t[start:end]
+    if end >= stop or len(time) < 2:
+        return None, ""
+    intervals = np.diff(time)
+    longest = intervals.max()
+    gap = table.t[end] - time[-1]
+    elapsed = float(table.t[end] - time[0])
+    if 0 <= gap and (gap <= longest or np.isclose(gap, longest)) and elapsed > 0:
+        return elapsed, "First zero-current sample"
+
+    # Some cyclers log an extra sample during switching, while averaged current
+    # is still nonzero, and then wait for the relaxation logger. Require a short
+    # terminal step, a current drop beyond plateau variation, and a voltage
+    # rebound that continues into the measured rest. Sparse logging alone is
+    # insufficient evidence, and acquisition breaks never reach this branch.
+    if table.e is None or len(time) < 4 or not 0 < intervals[-1] <= np.median(intervals) / 4:
+        return None, ""
+    plateau = np.abs(table.i[end - 4:end - 1])
+    drop = plateau[-1] - abs(table.i[end - 1])
+    voltage = table.e[end - 2:end + 1]
+    if drop >= max(.02 * np.median(plateau), 3 * np.ptp(plateau)) and np.isfinite(voltage).all():
+        rebound, continuation = np.diff(voltage)
+        if rebound * continuation > 0:
+            return float(time[-1] - time[0]), "Terminal current drop and voltage rebound"
+    return None, ""
+
+
 def analyse(table, params, charge_sign=None):
     if table.i is None or not table.n:
         return Analysis(warnings=("Measured current is required to detect GITT pulses.",))
@@ -540,6 +570,7 @@ def analyse(table, params, charge_sign=None):
         valid = usable and not clipped and not interrupted_tail and None not in voltage and not excluded
         e0 = e0_row = e0_step = duration = diffusion = None
         diffusion_status = ""
+        duration_source = ""
         equilibrium = e4 if usable and not clipped and not interrupted_tail and not excluded else None
         et = e2 - e1 if usable and not excluded and e1 is not None and e2 is not None else None
         if legacy:
@@ -551,22 +582,24 @@ def analyse(table, params, charge_sign=None):
             elif valid and et == 0:
                 reasons.append("Diffusion unavailable because E1 equals E2.")
         else:
-            # Time to the first logged rest sample. A gap longer than the largest
-            # in-pulse sampling interval does not locate the current interruption.
-            if end_pulse < stop and len(time) > 1:
-                interruption = table.t[end_pulse] - time[-1]
-                elapsed = float(table.t[end_pulse] - time[0])
-                longest = np.diff(time).max()
-                if 0 <= interruption and (interruption <= longest or np.isclose(interruption, longest)) and elapsed > 0:
-                    duration = elapsed
-            relaxed = e4 if usable and duration is not None and not interrupted_tail and not excluded else None
+            duration, duration_source = _pulse_timing(table, start, end_pulse, stop)
+            # A measured, uninterrupted E4 remains an equilibrium reference even
+            # when pulse timing, E1/E2 or the diffusivity itself are unavailable.
+            equilibrium = None
+            end_relaxation = points[3]
+            if (not excluded and not interrupted_tail and stop - end_pulse >= 3
+                    and end_relaxation is not None and table.t[end_relaxation] > table.t[end_pulse]
+                    and table.e is not None and isfinite(table.e[end_relaxation])):
+                equilibrium = e4 = float(table.e[end_relaxation])
+                point_ids = (*point_ids[:3], original_row(table, end_relaxation))
+                voltage = (*voltage[:3], e4)
             if continuous and previous[1].equilibrium_V is not None:
                 prior = previous[1]
                 e0, e0_row, e0_step = prior.equilibrium_V, prior.e4_row, prior.step
             elif (step == 1 and start > boundaries[block] and sign[start - 1] == 0
                   and table.e is not None and isfinite(table.e[start - 1])):
                 e0, e0_row = float(table.e[start - 1]), original_row(table, start - 1)
-            es = relaxed - e0 if relaxed is not None and e0 is not None else None
+            es = equilibrium - e0 if equilibrium is not None and e0 is not None else None
             if excluded:
                 diffusion_status = "Pulse excluded from kinetic analysis."
             else:
@@ -590,7 +623,7 @@ def analyse(table, params, charge_sign=None):
                           ion, before, content, valid, " ".join(reasons), excluded,
                           e0_row=e0_row, e0_V=e0, e0_step=e0_step, pulse_duration_s=duration,
                           diffusion_length_cm=length, diffusion_version=params.diffusion_version,
-                          diffusion_status=diffusion_status)
+                          diffusion_status=diffusion_status, pulse_duration_source=duration_source)
         previous = block, summary
         pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation, block))
         segment_rows.append(summary)
