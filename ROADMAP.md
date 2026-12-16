@@ -36,6 +36,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 7.3.5 | Legend interaction and figure clipboard | Drag legend borders without intercepting entry clicks, and copy publication figures as SVG or export-resolution PNG. |
 | 7.4 | Scientific summary tables | Summarize selected electrochemical parameters and replicate statistics. |
 | 7.5 | GITT analysis | Detect pulses and relaxations, review the notebook's characteristic voltages and calculated results, and save GITT settings and publication figures in projects. |
+| 7.6 | GITT square-root-of-time fits | Fit selected pulse intervals and compare equilibrium-step diffusivity with the original GITT method. Persist shared intervals, pulse exceptions and publication figures. |
 | 8.1–8.4 | Research workflow automation | Analysis templates, batch processing, metadata editing, project recovery and report generation. |
 | 9.1–9.3 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, performance optimization, and a standalone installer. |
 

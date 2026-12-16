@@ -25,6 +25,45 @@ def parameters():
     return gitt.Parameters(mass_mg=10., molar_mass=100., molar_volume=20., area_cm2=1., initial_x=1.)
 
 
+def sqrt_measurements():
+    table = measurements()
+    voltage = table.e.copy()
+    for pulse in gitt.analyse(table, parameters(), charge_sign=1).pulses:
+        rows = slice(pulse.start, pulse.end + 1)
+        voltage[rows] = 3.2 + .01 * np.sqrt(table.t[rows] - table.t[pulse.start])
+    return replace(table, e=voltage)
+
+
+def test_sqrt_fit_diffusivity_uses_preceding_equilibrium():
+    table = sqrt_measurements()
+    params = parameters()
+    analysis = gitt.analyse(table, params, charge_sign=1)
+    first, second, third, _ = analysis.pulses
+    bounds = gitt.FitInterval(start_s=150., end_s=450.)
+    fit = gitt.fit_sqrt_time(table, second, bounds, params.diffusion_length_cm, analysis.preceding_equilibria[1])
+    row = fit.summary
+    assert row.points == 3 and row.reference_step == 1
+    assert row.slope_V_sqrt_s == pytest.approx(.01)
+    assert row.intercept_V == pytest.approx(3.2)
+    assert row.r_squared == pytest.approx(1.)
+    assert row.delta_es_V == pytest.approx(.1)
+    assert row.sqrt_diffusion_cm2_s == pytest.approx(4 / np.pi * .002**2 * (.1 / .01)**2)
+    assert row.original_diffusion_cm2_s == second.summary.diffusion_cm2_s
+    np.testing.assert_allclose(fit.predicted, table.e[list(fit.rows)])
+    assert gitt.fit_sqrt_time(table, first, bounds, params.diffusion_length_cm).summary.sqrt_diffusion_cm2_s is None
+    outside = gitt.fit_sqrt_time(table, second, gitt.FitInterval(end_s=500.), params.diffusion_length_cm, first.summary)
+    assert outside.summary.slope_V_sqrt_s is None and "outside" in outside.summary.fit_status
+    excluded = exclude_voltage(table, {second.start + 1})
+    incomplete = gitt.fit_sqrt_time(excluded, second, bounds, params.diffusion_length_cm, first.summary)
+    assert incomplete.summary.points == 2 and incomplete.summary.sqrt_diffusion_cm2_s is None
+    flat = replace(table, e=np.full(table.n, 3.2))
+    constant = gitt.fit_sqrt_time(flat, second, bounds, params.diffusion_length_cm, first.summary)
+    assert constant.summary.slope_V_sqrt_s == 0.
+    assert constant.summary.r_squared is None and constant.summary.sqrt_diffusion_cm2_s is None
+    reanalysed = gitt.analyse(excluded, params, charge_sign=1)
+    assert reanalysed.preceding_equilibria[third.summary.step - 1].step == 1
+
+
 def test_notebook_equations_for_charge_discharge_and_relaxation():
     table = measurements()
     result = gitt.analyse(table, parameters(), charge_sign=1)

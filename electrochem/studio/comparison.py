@@ -19,6 +19,7 @@ from ..composition import (RELATIVE_CAPACITY, ProfileAxes, Transform, capacity_o
 from ..cycling import CAPACITY_UNITS, Settings, capacity_basis, cumulative_charge, cycle_capacity
 from ..table import CELL_NAMES
 from ..workflow import Run, parse_cycles
+from ..gitt import SqrtFitPoint, SqrtFitSummary
 from .views import ref_text
 from .line_styles import mpl_line
 from .plot_cache import differential_curves
@@ -233,6 +234,8 @@ class ComparisonData:
     native_differential: bool = False
     profile_inputs: dict[str, tuple[Run, Settings]] = field(default_factory=dict, repr=False, compare=False)
     auxiliary: ComparisonData | None = None
+    gitt_sqrt_fits: tuple[SqrtFitSummary, ...] = ()
+    gitt_sqrt_points: tuple[SqrtFitPoint, ...] = ()
 
     @cached_property
     def statistics_available(self):
@@ -749,6 +752,8 @@ def write_tables(out, data, stem):
     write_rows(out / f"{stem}_peak_tracking.csv", [asdict(row) for row in data.peak_results])
     write_rows(out / f"{stem}_capacity_regions.csv", [asdict(row) for row in data.region_results])
     write_rows(out / f"{stem}_polarisation.csv", [asdict(row) for row in data.polarisation_results])
+    write_rows(out / f"{stem}_gitt_sqrt_fits.csv", [asdict(row) for row in data.gitt_sqrt_fits])
+    write_rows(out / f"{stem}_gitt_sqrt_points.csv", [asdict(row) for row in data.gitt_sqrt_points])
     if any(trace.excluded.any() for trace in data.series):
         write_csv(out / f"{stem}_original.csv", data, original=True)
     metadata = {"appearance": data.appearance.model_dump(mode="json"),

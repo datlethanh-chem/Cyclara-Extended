@@ -838,6 +838,8 @@ class MainWindow(QMainWindow):
         self.results = Results()
         self.gitt.resultsChanged.connect(self.results.set_gitt_results)
         self.results.gittPulseRequested.connect(self.gitt.inspect)
+        self.gitt.sqrtResultsChanged.connect(self.results.set_gitt_sqrt_results)
+        self.results.gittSqrtPulseRequested.connect(self.gitt.inspect_sqrt)
         self.gitt.originRequested.connect(lambda: self.export_plot_origin(self.gitt))
         self.gitt.compositionRequested.connect(self._edit_composition)
         evolution = next(view for view in self.views if isinstance(view, EvolutionView))

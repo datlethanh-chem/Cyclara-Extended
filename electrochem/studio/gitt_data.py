@@ -13,6 +13,7 @@ from .plot_edit import AxisOptions, Options, PlotAppearance
 PLOTS = {
     "raw": "Potential vs. time",
     "pulse": "Pulse and relaxation",
+    "sqrt_time": "Potential vs. √t",
     "diffusion": "Diffusion coefficient",
     "equilibrium": "Equilibrium potential",
     "instantaneous": "Instantaneous/apparent resistance",
@@ -21,20 +22,27 @@ PLOTS = {
 }
 AXES = {"step": "GITT step", "capacity": "Specific capacity", "equilibrium": "Equilibrium potential",
         "alkali": "Alkali content"}
+DIFFUSION_METHODS = {"original": "Original GITT method", "sqrt_time": "√t fitting method", "both": "Compare both methods"}
 
 
 class Display(Options):
-    plot: Literal["raw", "pulse", "diffusion", "equilibrium", "instantaneous", "polarisation", "slope"] = "raw"
+    plot: Literal["raw", "pulse", "sqrt_time", "diffusion", "equilibrium", "instantaneous", "polarisation", "slope"] = "raw"
     axis: Literal["step", "capacity", "equilibrium", "alkali"] = "step"
     direction: Literal["both", "charge", "discharge"] = "both"
     pulse: int = Field(default=1, ge=1)
     current: bool = False
     fit: bool = True
     relative_time: bool = True
+    diffusion_method: Literal["original", "sqrt_time", "both"] = "original"
+    shared_interval: gitt.FitInterval = Field(default_factory=gitt.FitInterval)
+    pulse_intervals: dict[str, gitt.FitInterval] = Field(default_factory=dict)
 
     @property
     def appearance_key(self):
-        return f"gitt:{self.plot}" if self.plot in {"raw", "pulse"} else f"gitt:{self.plot}:{self.axis}"
+        return f"gitt:{self.plot}" if self.plot in {"raw", "pulse", "sqrt_time"} else f"gitt:{self.plot}:{self.axis}"
+
+    def interval_for(self, pulse):
+        return self.pulse_intervals.get(str(pulse.summary.pulse_start_row), self.shared_interval)
 
 
 def effective_parameters(rec):
@@ -61,8 +69,24 @@ def dataset_analysis(rec):
         if table.e is not None and rec.voltage_exclusions:
             table = exclude_voltage(table, rec.voltage_exclusions)
         sign = {"ox": 1, "red": -1, "positive": 1, "negative": -1}.get(settings.charge)
-        cached = rec._gitt_cache = source, key, table, gitt.analyse(table, params, sign)
+        cached = rec._gitt_cache = source, key, table, gitt.analyse(table, params, sign), {}
     return cached[2], cached[3]
+
+
+def dataset_sqrt_fits(rec, display, steps):
+    table, analysis = dataset_analysis(rec)
+    cache = rec._gitt_cache[4]
+    length = rec._gitt_cache[1][-1].diffusion_length_cm
+    fits = {}
+    for step in steps:
+        pulse = analysis.pulses[step - 1]
+        interval = display.interval_for(pulse)
+        cached = cache.get(step)
+        if cached is None or cached[0] != interval:
+            fit = gitt.fit_sqrt_time(table, pulse, interval, length, analysis.preceding_equilibria[step - 1])
+            cached = cache[step] = interval, fit
+        fits[step] = cached[1]
+    return fits
 
 
 def appearance_for(rec, display):
@@ -111,6 +135,31 @@ def plot_data(rec, display, appearance=None):
         return ComparisonData("gitt", "Time", "s", voltage_title, "V", tuple(series), analysis.warnings,
                               appearance, exclusions, auxiliary=auxiliary)
 
+    if display.plot == "sqrt_time":
+        if display.pulse > len(analysis.pulses):
+            return ComparisonData("gitt", "√t from pulse start", "√s", voltage_title, "V",
+                                  warnings=("Select a detected pulse.",), appearance=appearance)
+        pulse = analysis.pulses[display.pulse - 1]
+        fit = dataset_sqrt_fits(rec, display, (display.pulse,))[display.pulse]
+        summary = fit.summary
+        x = np.sqrt(table.t[pulse.start:pulse.end + 1] - table.t[pulse.start])
+        if table.e is not None:
+            add(series, "Measured potential", "sqrt_measurements", x, table.e[pulse.start:pulse.end + 1],
+                np.arange(pulse.start, pulse.end + 1), marker="circle", line="none")
+        points = gitt.sqrt_fit_points(table, pulse, fit)
+        if points:
+            add(series, "Linear fit", "sqrt_fit", [point.sqrt_time_sqrt_s for point in points], fit.predicted,
+                [-1] * len(points), color="#D55E00")
+        interval = f"{summary.fit_start_s:g}–{summary.fit_end_s:g} s"
+        detail = summary.fit_status
+        if summary.slope_V_sqrt_s is not None:
+            r2 = "unavailable" if summary.r_squared is None else f"{summary.r_squared:.5g}"
+            detail = (f"Slope {summary.slope_V_sqrt_s:.6g} V/√s · intercept {summary.intercept_V:.6g} V "
+                      f"· R² {r2} · {summary.points} points")
+        return ComparisonData("gitt", "√t from pulse start", "√s", voltage_title, "V", tuple(series),
+                              (f"Fit interval {interval}. {detail}", summary.diffusion_status), appearance, exclusions,
+                              gitt_sqrt_fits=(summary,), gitt_sqrt_points=points)
+
     if display.plot == "pulse":
         pulse = analysis.pulses[display.pulse - 1] if display.pulse <= len(analysis.pulses) else None
         time_title = "Time from pulse start" if display.relative_time else "Time"
@@ -153,17 +202,33 @@ def plot_data(rec, display, appearance=None):
         row = pulse.summary
         if display.direction == "both" or display.direction == row.direction:
             groups.setdefault((row.direction, row.segment), []).append(pulse)
+    methods = [("original", get_y)] if display.plot == "diffusion" else [("", get_y)]
+    fits = {}
+    if display.plot == "diffusion" and display.diffusion_method != "original":
+        steps = (pulse.summary.step for pulses in groups.values() for pulse in pulses)
+        fits = {step: fit.summary for step, fit in dataset_sqrt_fits(rec, display, steps).items()}
+        if display.diffusion_method == "sqrt_time":
+            methods.clear()
+        methods.append(("sqrt_time", lambda pulse: fits[pulse.summary.step].sqrt_diffusion_cm2_s))
     for (branch, segment), pulses in groups.items():
-        add(series, f"{branch.capitalize()} · segment {segment}", str(segment),
-            [get_x(pulse.summary) for pulse in pulses], [get_y(pulse) for pulse in pulses],
-            [pulse.summary.step for pulse in pulses], color="#0072B2" if branch in {"charge", "positive"} else "#D55E00",
-            marker="circle", scope="")      # step numbers are the summary's stable point identifiers
+        for method, getter in methods:
+            title = f"{branch.capitalize()} · segment {segment}"
+            if display.plot == "diffusion":
+                title += " · " + ("Original GITT" if method == "original" else "√t fit")
+            add(series, title, f"sqrt:{segment}" if method == "sqrt_time" else str(segment),
+                [get_x(pulse.summary) for pulse in pulses], [getter(pulse) for pulse in pulses],
+                [pulse.summary.step for pulse in pulses], color="#0072B2" if branch in {"charge", "positive"} else "#D55E00",
+                marker="square" if method == "sqrt_time" else "circle", line="--" if method == "sqrt_time" else "-", scope="")
     warnings = analysis.warnings
+    if fits:
+        warnings += ("√t method uses ΔEs = current equilibrium potential minus the preceding valid step's equilibrium potential.",
+                     "See √t fits for unavailable values.")
     if not series:
         warnings += (f"No valid {vertical.lower()} values on the selected horizontal axis.",)
     if appearance.y.logarithmic and any(np.any(trace.y <= 0.) for trace in series):
         warnings += ("Non-positive values are visible on a linear axis.",)
-    return ComparisonData("gitt", horizontal, x_unit, vertical, y_unit, tuple(series), warnings, appearance, exclusions)
+    return ComparisonData("gitt", horizontal, x_unit, vertical, y_unit, tuple(series), warnings, appearance, exclusions,
+                          gitt_sqrt_fits=tuple(sorted(fits.values(), key=lambda fit: fit.step)))
 
 
 def collect_study(records, settings):

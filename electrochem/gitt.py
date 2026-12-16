@@ -1,10 +1,11 @@
 """Notebook GITT conventions applied to Cyclara's SI measurement table."""
 from dataclasses import dataclass
+from functools import cached_property
 from math import isfinite, pi
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 # The notebook's Faraday constant, in mAh per mole of electrons.
 F_MAH_PER_MOL = 96485.33212 / 3.6
@@ -38,6 +39,24 @@ class Parameters(BaseModel):
     initial_x: FiniteFloat | None = None
     electrons: FiniteFloat | None = Field(default=None, gt=0)
     charge_decreases_x: bool | None = None
+
+    @property
+    def diffusion_length_cm(self):
+        if all((self.mass_mg, self.molar_volume, self.molar_mass, self.area_cm2)):
+            return self.mass_mg / 1000 * self.molar_volume / (self.molar_mass * self.area_cm2)
+        return None
+
+
+class FitInterval(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    start_s: FiniteFloat = Field(default=0., ge=0)
+    end_s: FiniteFloat | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def increasing(self):
+        if self.end_s is not None and self.end_s <= self.start_s:
+            raise ValueError("Fit end must be later than fit start.")
+        return self
 
 
 @dataclass(frozen=True)
@@ -124,6 +143,7 @@ class Pulse:
     summary: Summary
     kinetic: Kinetic
     relaxation: Relaxation
+    acquisition: int = 0
 
 
 @dataclass(frozen=True)
@@ -131,6 +151,120 @@ class Analysis:
     pulses: tuple[Pulse, ...] = ()
     energy: tuple[Energy, ...] = ()
     warnings: tuple[str, ...] = ()
+
+    @cached_property
+    def preceding_equilibria(self):
+        previous, acquisition = None, None
+        references = []
+        for pulse in self.pulses:
+            if acquisition != pulse.acquisition:
+                previous = None
+                acquisition = pulse.acquisition
+            references.append(previous)
+            if pulse.summary.valid and pulse.summary.equilibrium_V is not None:
+                previous = pulse.summary
+        return tuple(references)
+
+
+@dataclass(frozen=True)
+class SqrtFitSummary:
+    step: int
+    direction: str
+    fit_start_s: float
+    fit_end_s: float
+    slope_V_sqrt_s: float | None = None
+    intercept_V: float | None = None
+    r_squared: float | None = None
+    points: int = 0
+    reference_step: int | None = None
+    previous_equilibrium_V: float | None = None
+    equilibrium_V: float | None = None
+    delta_es_V: float | None = None
+    length_cm: float | None = None
+    sqrt_diffusion_cm2_s: float | None = None
+    original_diffusion_cm2_s: float | None = None
+    fit_status: str = ""
+    diffusion_status: str = ""
+
+
+@dataclass(frozen=True)
+class SqrtFit:
+    summary: SqrtFitSummary
+    rows: tuple[int, ...] = ()
+    predicted: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class SqrtFitPoint:
+    step: int
+    measurement_id: int
+    relative_time_s: float
+    sqrt_time_sqrt_s: float
+    measured_potential_V: float
+    fitted_potential_V: float
+
+
+def sqrt_fit_points(table, pulse, fit):
+    time_zero = table.t[pulse.start]
+    return tuple(SqrtFitPoint(pulse.summary.step, original_row(table, row), float(table.t[row] - time_zero),
+                              float(np.sqrt(table.t[row] - time_zero)), float(table.e[row]), predicted)
+                 for row, predicted in zip(fit.rows, fit.predicted))
+
+
+def fit_sqrt_time(table, pulse, interval, length_cm, preceding=None):
+    """OLS on the measured pulse. ΔEs is Eeq(current) − Eeq(preceding valid step)."""
+    row = pulse.summary
+    time = table.t[pulse.start:pulse.end + 1] - table.t[pulse.start]
+    start, end = interval.start_s, float(time[-1]) if interval.end_s is None else interval.end_s
+    equilibrium = row.equilibrium_V
+    previous = preceding.equilibrium_V if preceding is not None else None
+    delta_es = equilibrium - previous if equilibrium is not None and previous is not None else None
+    summary = dict(step=row.step, direction=row.direction, fit_start_s=start, fit_end_s=end,
+                   reference_step=preceding.step if preceding is not None else None, previous_equilibrium_V=previous,
+                   equilibrium_V=equilibrium, delta_es_V=delta_es, length_cm=length_cm,
+                   original_diffusion_cm2_s=row.diffusion_cm2_s)
+
+    if table.e is None:
+        return SqrtFit(SqrtFitSummary(**summary, fit_status="Measured potential is unavailable.",
+                                      diffusion_status="A valid √t fit is required."))
+    if end <= start or (end > time[-1] and not np.isclose(end, time[-1], rtol=1e-12, atol=1e-12)):
+        return SqrtFit(SqrtFitSummary(**summary, fit_status="The interval lies outside the measured pulse.",
+                                      diffusion_status="A valid √t fit is required."))
+    voltage = table.e[pulse.start:pulse.end + 1]
+    selected = ((time >= start) | np.isclose(time, start, rtol=1e-12, atol=1e-12))
+    selected &= ((time <= end) | np.isclose(time, end, rtol=1e-12, atol=1e-12)) & np.isfinite(voltage)
+    relative, y = time[selected], voltage[selected]
+    if np.count_nonzero(np.diff(relative)) < 2:
+        return SqrtFit(SqrtFitSummary(**summary, points=len(y), fit_status="At least three distinct measured times are required.",
+                                      diffusion_status="A valid √t fit is required."))
+    x = np.sqrt(relative)
+    centered_x, centered_y = x - x.mean(), y - y[0]
+    centered_y -= centered_y.mean()
+    spread = float(np.dot(centered_y, centered_y))
+    slope = float(np.dot(centered_x, centered_y) / np.dot(centered_x, centered_x)) if spread else 0.
+    intercept = float(y.mean() - slope * x.mean())
+    fitted = intercept + slope * x
+    residual = centered_y - slope * centered_x
+    r_squared = float(1 - np.dot(residual, residual) / spread) if spread else None
+    diffusion, reason = None, ""
+    if not slope or not isfinite(slope):
+        reason = "The fitted slope must be finite and nonzero."
+    elif delta_es is None:
+        reason = "Requires the current and preceding valid step's equilibrium potentials in this acquisition."
+    elif not delta_es:
+        reason = "The equilibrium potential change is zero."
+    elif length_cm is None:
+        reason = "Diffusion requires mass, molar mass, molar volume and electrode area."
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            value = float((4 / pi) * np.square(length_cm * np.float64(delta_es) / slope))
+        if isfinite(value) and value > 0:
+            diffusion = value
+        else:
+            reason = "The diffusivity is numerically unresolved."
+    return SqrtFit(SqrtFitSummary(**summary, slope_V_sqrt_s=slope, intercept_V=intercept, r_squared=r_squared,
+                                  points=len(y), sqrt_diffusion_cm2_s=diffusion, diffusion_status=reason),
+                   tuple(pulse.start + int(index) for index in np.flatnonzero(selected)), tuple(map(float, fitted)))
 
 
 def original_row(table, row):
@@ -205,8 +339,7 @@ def analyse(table, params, charge_sign=None):
     if not len(starts):
         return Analysis(warnings=("No GITT pulses exceed the current threshold.",))
     mass = params.mass_mg / 1000 if params.mass_mg else None
-    length = (mass * params.molar_volume / (params.molar_mass * params.area_cm2)
-              if all((mass, params.molar_volume, params.molar_mass, params.area_cm2)) else None)
+    length = params.diffusion_length_cm
     reference_mass = params.reference_molar_mass or params.molar_mass
     ion = params.ion or "Na"
     content = (params.initial_x if all((mass, reference_mass, charge_sign))
@@ -297,7 +430,7 @@ def analyse(table, params, charge_sign=None):
                           *point_ids, *voltage, equilibrium, et, es, diffusion, increment, accumulated,
                           ion, before, content, valid, " ".join(reasons))
         previous = block, summary
-        pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation))
+        pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation, block))
         segment_rows.append(summary)
     energies.append(_energy(segment_rows))
     warnings = []

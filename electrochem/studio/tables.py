@@ -22,7 +22,7 @@ from . import theme
 from .model import reason_for
 from .platform_support import shortcut_text
 
-UNITS = [("_cm2_s", "cm²/s"), ("_mV_h", "mV/h"), ("_V_s", "V/s"), ("_ohm", "Ω"),
+UNITS = [("_V_sqrt_s", "V/√s"), ("_sqrt_s", "√s"), ("_cm2_s", "cm²/s"), ("_mV_h", "mV/h"), ("_V_s", "V/s"), ("_ohm", "Ω"),
          ("_mAh_g", "mAh g⁻¹"), ("_mAh_cm2", "mAh cm⁻²"), ("_mA_g", "mA g⁻¹"),
          ("_mA_cm2", "mA cm⁻²"), ("_Wh_kg", "Wh kg⁻¹"), ("_mWh", "mWh"), ("_mAh", "mAh"),
          ("_mA", "mA"), ("_pct", "%"), ("_mV", "mV"), ("_V", "V"), ("_s", "s"), ("_h", "h"), ("_C", "°C")]
@@ -342,6 +342,7 @@ class Results(QWidget):
     collapsedChanged = Signal(bool)
     peakCorrection = Signal(dict, str)
     gittPulseRequested = Signal(int)
+    gittSqrtPulseRequested = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -413,7 +414,8 @@ class Results(QWidget):
         self.polarisation_tab = self.addTab(polarisation_panel, "Polarisation")
         self.gitt_tables = []
         self.gitt_tabs = []
-        for label in ("GITT summary", "Kinetic resistance", "Relaxation diagnostics", "Capacity and energy"):
+        for label in ("GITT summary", "Kinetic resistance", "Relaxation diagnostics", "Capacity and energy",
+                      "√t fits", "√t fitted points"):
             table = Table()
             table.setAccessibleName(label)
             table.set_placeholder("Open the GITT workspace to see these results.")
@@ -422,13 +424,14 @@ class Results(QWidget):
             layout.setContentsMargins(0, 0, 0, 0)
             button = QPushButton("Export CSV or Excel…")
             button.clicked.connect(lambda _=False, t=table, title=label: self._export_rows(
-                t, title.lower().replace(" ", "_") + ".csv", title, excel=True))
+                t, title.lower().replace("√t", "sqrt_time").replace(" ", "_") + ".csv", title, excel=True))
             layout.addWidget(button, 0, Qt.AlignLeft)
             layout.addWidget(table, 1)
             self.gitt_tables.append(table)
             self.gitt_tabs.append(self.addTab(panel, label))
             if label != "Capacity and energy":
-                table.doubleClicked.connect(lambda index, t=table: self.gittPulseRequested.emit(
+                inspect = self.gittSqrtPulseRequested if label.startswith("√t") else self.gittPulseRequested
+                table.doubleClicked.connect(lambda index, t=table, inspect=inspect: inspect.emit(
                     t.model_.rows[t.proxy.mapToSource(index).row()]["step"]))
         self.show_gitt_tabs(False)
         self.cycles.rowActivated.connect(lambda row: self.cycleActivated.emit(int(row["cycle"])))
@@ -456,6 +459,10 @@ class Results(QWidget):
                    [pulse.relaxation for pulse in pulses], analysis.energy if analysis is not None else ())
         for table, rows in zip(self.gitt_tables, results):
             table.set_rows(rows)
+
+    def set_gitt_sqrt_results(self, summaries, points):
+        self.gitt_tables[-2].set_rows(summaries)
+        self.gitt_tables[-1].set_rows(points)
 
     def _export_rows(self, table, filename, title, *, excel=False):
         rows = table.model_.rows

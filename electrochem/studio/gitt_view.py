@@ -3,12 +3,14 @@ from dataclasses import replace
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSpinBox,
+                               QVBoxLayout, QWidget)
 
-from ..gitt import Parameters
+from ..gitt import FitInterval, Parameters, sqrt_fit_points
 from . import theme
-from .gitt_data import AXES, PLOTS, appearance_for, dataset_analysis, effective_parameters, plot_data
+from .gitt_data import (AXES, DIFFUSION_METHODS, PLOTS, appearance_for, dataset_analysis, dataset_sqrt_fits,
+                        effective_parameters, plot_data)
 from .line_styles import qt_pen
 from .plot_controls import ReadableCombo, edit_fields
 from .plot_edit import curve_presentation
@@ -61,6 +63,7 @@ class GittView(View):
     title = "GITT"
     configurationChanged = Signal()
     resultsChanged = Signal(object)
+    sqrtResultsChanged = Signal(object, object)
     originRequested = Signal()
     compositionRequested = Signal(object)
 
@@ -70,6 +73,8 @@ class GittView(View):
         self.local_display = None
         self.data = None
         self.result = None
+        self.sqrt_rows = (), ()
+        self.fit_region = None
         top = QHBoxLayout()
         second = QHBoxLayout()
         body = QVBoxLayout(self.body)
@@ -79,10 +84,12 @@ class GittView(View):
         self.picker = ReadableCombo()
         self.axis = ReadableCombo()
         self.branch = ReadableCombo()
+        self.diffusion_method = ReadableCombo()
         for widget, values, field, name in (
             (self.picker, PLOTS, "plot", "GITT plot"),
             (self.axis, AXES, "axis", "Horizontal axis"),
             (self.branch, {"both": "Both directions", "charge": "Charge", "discharge": "Discharge"}, "direction", "Direction"),
+            (self.diffusion_method, DIFFUSION_METHODS, "diffusion_method", "Diffusivity method"),
         ):
             for key, label in values.items():
                 widget.addItem(label, key)
@@ -123,6 +130,28 @@ class GittView(View):
         origin = QPushButton("Export to Origin…")
         origin.clicked.connect(self.originRequested)
         second.addWidget(origin)
+        self.interval_controls = QWidget()
+        controls = QHBoxLayout(self.interval_controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.fit_start = QDoubleSpinBox()
+        self.fit_end = QDoubleSpinBox()
+        for box, label in ((self.fit_start, "Fit start"), (self.fit_end, "Fit end")):
+            box.setAccessibleName(f"{label} (relative s)")
+            box.setRange(0., 1e15)
+            box.setDecimals(8)
+            box.setSuffix(" s")
+            box.setKeyboardTracking(False)
+            box.editingFinished.connect(self.edit_interval)
+            controls.addWidget(QLabel(label))
+            controls.addWidget(box)
+        apply_all = QPushButton("Apply to compatible pulses")
+        apply_all.clicked.connect(lambda: self.edit_interval(shared=True))
+        controls.addWidget(apply_all)
+        self.use_shared = QPushButton("Use shared interval")
+        self.use_shared.clicked.connect(self.reset_interval)
+        controls.addWidget(self.use_shared)
+        controls.addStretch(1)
+        body.addWidget(self.interval_controls)
         self.plot = self.new_plot(source="gitt")
         body.addWidget(self.plot, 1)
         pi = self.plot.getPlotItem()
@@ -164,6 +193,58 @@ class GittView(View):
     def inspect(self, step):
         self.change(plot="pulse", pulse=int(step))
 
+    def inspect_sqrt(self, step):
+        self.change(plot="sqrt_time", pulse=int(step))
+
+    def edit_interval(self, *, shared=False, bounds=None):
+        if self.rec is None or self.result is None or not self.result.pulses or self.display.plot != "sqrt_time":
+            return
+        start, end = bounds if bounds is not None else (self.fit_start.value(), self.fit_end.value())
+        # Opening the controls and tabbing through them keeps the automatic endpoint.
+        summary = self.data.gitt_sqrt_fits[0]
+        if not shared and bounds is None and (start, end) == (
+                round(summary.fit_start_s, self.fit_start.decimals()), round(summary.fit_end_s, self.fit_end.decimals())):
+            return
+        try:
+            interval = FitInterval(start_s=start, end_s=end)
+        except ValueError:
+            self.set_note(["Fit end must be later than fit start."])
+            return
+        pulse_key = str(self.result.pulses[self.display.pulse - 1].summary.pulse_start_row)
+        overrides = dict(self.display.pulse_intervals)
+        if shared:
+            overrides.pop(pulse_key, None)
+            self.change(shared_interval=interval, pulse_intervals=overrides)
+        else:
+            self.change(pulse_intervals=overrides | {pulse_key: interval})
+
+    def reset_interval(self):
+        if self.result is not None and self.result.pulses:
+            pulse_key = str(self.result.pulses[self.display.pulse - 1].summary.pulse_start_row)
+            overrides = dict(self.display.pulse_intervals)
+            overrides.pop(pulse_key, None)
+            self.change(pulse_intervals=overrides)
+
+    def _show_interval(self, table, pulse, summary):
+        for box, value in ((self.fit_start, summary.fit_start_s), (self.fit_end, summary.fit_end_s)):
+            with QSignalBlocker(box):
+                box.setValue(value)
+        self.use_shared.setEnabled(str(pulse.summary.pulse_start_row) in self.display.pulse_intervals)
+        span = float(table.t[pulse.end] - table.t[pulse.start])
+        if (span <= 0 or self.data.appearance.x.logarithmic
+                or not 0 <= summary.fit_start_s < summary.fit_end_s <= span):
+            return
+        region = self.fit_region = pg.LinearRegionItem(
+            np.sqrt([summary.fit_start_s, summary.fit_end_s]), bounds=(0., np.sqrt(span)), brush=(0, 114, 178, 28))
+        region.setZValue(3)
+
+        def finish():
+            if self.fit_region is region:
+                self.edit_interval(bounds=tuple(float(value**2) for value in region.getRegion()))
+
+        region.sigRegionChangeFinished.connect(lambda _: QTimer.singleShot(0, finish))
+        self.plot.addItem(region, ignoreBounds=True)
+
     def edit_parameters(self):
         if self.rec is not None and (params := edit_parameters(self, self.rec)) is not None:
             if params != self.rec.gitt_parameters:
@@ -191,6 +272,7 @@ class GittView(View):
         pass                            # GITT steps are independent of cycling-cycle selection
 
     def redraw(self):
+        self.fit_region = None
         self.plot.clear()
         self.right.clear()
         self.plot_tools.traces.clear()
@@ -200,8 +282,9 @@ class GittView(View):
             self.data, self.result = None, None
             self.set_empty("Open a measurement file to analyse GITT.")
             self.resultsChanged.emit(None)
+            self._update_sqrt_tables((), ())
             return
-        _, result = dataset_analysis(self.rec)
+        table, result = dataset_analysis(self.rec)
         display = self.display
         if result.pulses and display.pulse > len(result.pulses):
             display = display.model_copy(update={"pulse": len(result.pulses)})
@@ -209,7 +292,8 @@ class GittView(View):
                 self.local_display = display
             else:
                 self.rec.gitt_display = display
-        for widget, value in ((self.picker, display.plot), (self.axis, display.axis), (self.branch, display.direction)):
+        for widget, value in ((self.picker, display.plot), (self.axis, display.axis), (self.branch, display.direction),
+                              (self.diffusion_method, display.diffusion_method)):
             with QSignalBlocker(widget):
                 widget.setCurrentIndex(widget.findData(value))
         with QSignalBlocker(self.pulse):
@@ -218,9 +302,14 @@ class GittView(View):
         for widget, value in ((self.current, display.current), (self.fit_tail, display.fit), (self.relative, display.relative_time)):
             with QSignalBlocker(widget):
                 widget.setChecked(value)
-        raw, profile = display.plot == "raw", display.plot == "pulse"
-        for widget in (self.pulse_label, self.previous, self.pulse, self.next, self.fit_tail, self.relative):
+        raw, sqrt_mode = display.plot == "raw", display.plot == "sqrt_time"
+        profile = display.plot in {"pulse", "sqrt_time"}
+        for widget in (self.pulse_label, self.previous, self.pulse, self.next):
             widget.setVisible(profile)
+        for widget in (self.fit_tail, self.relative):
+            widget.setVisible(display.plot == "pulse")
+        self.interval_controls.setVisible(sqrt_mode and bool(result.pulses))
+        self.diffusion_method.setVisible(display.plot == "diffusion")
         self.current.setVisible(raw)
         self.axis.setVisible(not (raw or profile))
         self.branch.setVisible(not (raw or profile))
@@ -257,8 +346,9 @@ class GittView(View):
                     self._points.append((self.plot, trace.x, trace.plotted_y,
                                          lambda index, t=trace: f"{t.label} · {t.x[index]:.5g}, {t.y[index]:.5g}"))
                 if not (raw or profile):
-                    item.sigPointsClicked.connect(lambda _, points, __, trace=trace: self.inspect(
-                        trace.point_numbers[points[0].index()]) if points else None)
+                    callback = self.inspect_sqrt if trace.track_id.startswith("sqrt:") else self.inspect
+                    item.sigPointsClicked.connect(lambda _, points, __, trace=trace, callback=callback:
+                                                  callback(trace.point_numbers[points[0].index()]) if points else None)
         self.plot.setLogMode(x=data.appearance.x.logarithmic, y=left_data.appearance.y.logarithmic)
         self.plot.enableAutoRange()
         self.right.enableAutoRange(axis=pg.ViewBox.YAxis)
@@ -266,6 +356,19 @@ class GittView(View):
         if self.result is not result:
             self.result = result
             self.resultsChanged.emit(result)
+        if not self.detached:
+            fits = dataset_sqrt_fits(self.rec, display, range(1, len(result.pulses) + 1))
+            chosen = fits.get(display.pulse)
+            points = sqrt_fit_points(table, result.pulses[display.pulse - 1], chosen) if chosen else ()
+            self._update_sqrt_tables(tuple(fit.summary for fit in fits.values()), points)
+        if sqrt_mode and result.pulses:
+            self._show_interval(table, result.pulses[display.pulse - 1], data.gitt_sqrt_fits[0])
+
+    def _update_sqrt_tables(self, summaries, points):
+        updated = summaries, points
+        if self.sqrt_rows != updated:
+            self.sqrt_rows = updated
+            self.sqrtResultsChanged.emit(summaries, points)
 
     def copy_xy(self, traces):
         from PySide6.QtWidgets import QApplication
