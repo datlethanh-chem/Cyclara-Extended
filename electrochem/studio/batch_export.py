@@ -22,14 +22,16 @@ class Entry:
 
 def from_study(name, study, records):
     data = collect(records, study.settings())
-    return Entry(name, Page((data,)), study.journal) if data.series else None
+    from .publication import comparison_page
+    return Entry(name, comparison_page(data), study.journal) if data.series or data.auxiliary is not None else None
 
 
 def from_figure(name, figure, records):
     app = figure.appearance
     native = None
     if figure.comparison is not None:
-        page = Page((collect(records, figure.comparison.settings()),))
+        from .publication import comparison_page
+        page = comparison_page(collect(records, figure.comparison.settings()))
         page = page.styled(app.publication_styles, app.publication_axes, "comparison")
     elif figure.layout is not None:
         data = []

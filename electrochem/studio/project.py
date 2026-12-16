@@ -15,6 +15,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from ..composition import Composition, ProfileAxes
+from ..gitt import Parameters as GittParameters
+from .gitt_data import Display as GittDisplay
 from .. import workflow
 from ..plotting import JOURNALS
 from ..readers.profile import ImportProfile
@@ -112,6 +114,8 @@ class Dataset(Model):
     peak_tracking: TrackingSettings = Field(default_factory=TrackingSettings)
     capacity_regions: RegionSettings = Field(default_factory=RegionSettings)
     polarisation: PolarisationSettings = Field(default_factory=PolarisationSettings)
+    gitt_parameters: GittParameters = Field(default_factory=GittParameters)
+    gitt_display: GittDisplay = Field(default_factory=GittDisplay)
     evolution_mode: Literal["map", "waterfall"] = "map"
     evolution_branch: Literal["charge", "discharge"] = "charge"
     ica_voltage_review: list[IcaVoltageDecision] = Field(default_factory=list)
@@ -145,7 +149,7 @@ class MemberSettings(Model):
 class Study(Model):
     members: dict[str, MemberSettings] = Field(default_factory=dict)
     plot: Literal["profiles", "capacity", "efficiency", "retention", "differential",
-                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking", "capacity_regions", "polarisation"] = "profiles"
+                  "average_voltage", "hysteresis", "voltage_time", "current_time", "waterfall", "rate", "peak_tracking", "capacity_regions", "polarisation", "gitt"] = "profiles"
     normalization: Literal["absolute", "specific", "areal"] = "absolute"
     complete_history: bool = True
     journal: str = "nature"
@@ -164,6 +168,7 @@ class Study(Model):
     region_definitions: dict[str, RegionSettings] = Field(default_factory=dict)
     polarisation: PolarisationSettings = Field(default_factory=lambda: PolarisationSettings(mode="curve"))
     polarisation_definitions: dict[str, PolarisationSettings] = Field(default_factory=dict)
+    gitt_display: GittDisplay | None = None
 
     @field_validator("journal")
     @classmethod
@@ -273,7 +278,7 @@ class Manifest(Model):
     figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
     active_dataset: UUID | None = None
     active_workspace: Literal["Overview", "Profiles", "Capacity", "dQ/dE", "Evolution", "Voltage", "dQ/dV Evolution", "Polarisation", "Timeline",
-                              "Data", "Figures", "Comparison", "Data Cleaning"] = "Overview"
+                              "Data", "Figures", "Comparison", "Data Cleaning", "GITT"] = "Overview"
     active_comparison: str | None = None
     active_figure: str | None = None
     comparison_publication: bool = False
@@ -446,6 +451,7 @@ def load_archive(path: Path):
                     rec.peak_tracking = dataset.peak_tracking
                     rec.capacity_regions = dataset.capacity_regions
                     rec.polarisation = dataset.polarisation
+                    rec.gitt_parameters, rec.gitt_display = dataset.gitt_parameters, dataset.gitt_display
                     rec.evolution_mode, rec.evolution_branch = dataset.evolution_mode, dataset.evolution_branch
                     rec.voltage_exclusions = frozenset(dataset.voltage_exclusions)
                     draft = dataset.draft_voltage_exclusions
@@ -495,6 +501,8 @@ def signature(rec):
         inputs.append({"cycle_removal": rec.loaded.meta["cycle_removal"]})
     if rec.composition is not None:
         inputs.append({"composition": rec.composition.model_dump(mode="json", exclude={"molar_mass_mode"})})
+    if rec.gitt_parameters != GittParameters():
+        inputs.append({"gitt_parameters": rec.gitt_parameters.model_dump(mode="json")})
     if rec.differential.method == "qv" and not rec.differential.conservative:
         inputs.append({"qv_calculation": "sorted-xy"})
     if rec.voltage_exclusions:

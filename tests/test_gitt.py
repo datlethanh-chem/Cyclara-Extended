@@ -1,0 +1,68 @@
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from electrochem import gitt
+from electrochem.cleaning import exclude_voltage
+from electrochem.table import Table
+
+
+def measurements():
+    time, current, voltage, mode, steps = [0.], [0.], [3.], [3], [0]
+    for step, sign in enumerate((1, 1, -1, -1)):
+        base = 3. + step * .1
+        current.extend([sign * .001] * 4 + [0.] * 6)
+        voltage.extend(base + np.array([.32, .36, .39, .41, .22, .21, .20, .19, .18, .17]))
+        mode.extend([1] * 4 + [3] * 6)
+        steps.extend([step * 2 + 1] * 4 + [step * 2 + 2] * 6)
+        time.extend(range((step * 10 + 1) * 150, (step * 10 + 11) * 150, 150))
+    return Table("synthetic.mpt", "0" * 64, "text", (), np.asarray(time), np.asarray(current), np.asarray(voltage),
+                 np.asarray(steps), np.asarray(mode), None, None, None, None, None, None)
+
+
+def parameters():
+    return gitt.Parameters(mass_mg=10., molar_mass=100., molar_volume=20., area_cm2=1., initial_x=1.)
+
+
+def test_notebook_equations_for_charge_discharge_and_relaxation():
+    table = measurements()
+    result = gitt.analyse(table, parameters(), charge_sign=1)
+    first, second, third, fourth = result.pulses
+    assert [pulse.summary.direction for pulse in result.pulses] == ["charge", "charge", "discharge", "discharge"]
+    row = first.summary
+    assert row.valid and row.detected_s == 600.
+    assert (row.e1_row, row.e2_row, row.e3_row, row.e4_row) == (3, 4, 6, 9)
+    assert (row.e1_V, row.e2_V, row.e3_V, row.equilibrium_V) == pytest.approx((3.36, 3.39, 3.22, 3.19))
+    assert row.diffusion_cm2_s == pytest.approx(4 * .002**2 / (np.pi * 600))
+    assert second.kinetic.instantaneous_ohm == pytest.approx(270.)
+    assert second.kinetic.polarisation_ohm == pytest.approx(300.)
+    assert first.kinetic.instantaneous_ohm is None
+    capacity = 1. * 600. / 3600. / .01
+    assert row.increment_mAh_g == pytest.approx(capacity)
+    assert third.summary.accumulated_mAh_g == pytest.approx(capacity)
+    assert row.alkali_after_pulse == pytest.approx(1. - capacity * 100. / gitt.F_MAH_PER_MOL)
+    assert fourth.summary.alkali_after_pulse == pytest.approx(1.)
+    assert first.relaxation.slope_mV_h == pytest.approx(-240.)
+    assert first.relaxation.r_squared == pytest.approx(1.)
+    assert result.energy[0].average_equilibrium_V == pytest.approx((3.19 * 3 + 3.29) / 4)
+    assert result.energy[0].specific_energy_Wh_kg == pytest.approx(2 * capacity * result.energy[0].average_equilibrium_V)
+
+
+def test_missing_points_and_interruptions_keep_supported_measurements():
+    source = measurements()
+    table = exclude_voltage(source, {2})
+    result = gitt.analyse(table, parameters(), charge_sign=1)
+    first, second = result.pulses[:2]
+    assert not first.summary.valid and first.summary.e1_V is None
+    assert first.summary.increment_mAh_g == pytest.approx(100 / 6)
+    assert first.summary.equilibrium_V == pytest.approx(3.19)
+    assert second.kinetic.instantaneous_ohm is None
+    assert source.e[2] == pytest.approx(3.36)
+    result = gitt.analyse(replace(source, paused=np.array([7])), parameters(), charge_sign=1)
+    assert not result.pulses[0].summary.valid
+    assert result.pulses[1].kinetic.polarisation_ohm is None
+    assert result.pulses[1].summary.alkali_after_pulse is None
+    result = gitt.analyse(source, gitt.Parameters(e2=gitt.Point(anchor="start", offset=1)), charge_sign=1)
+    assert "overlapping" in result.pulses[0].summary.reason
+    assert result.pulses[0].summary.diffusion_cm2_s is None

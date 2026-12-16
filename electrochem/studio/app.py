@@ -39,6 +39,7 @@ from ..readers import is_eclab, looks_tabular
 from ..workflow import DEFAULT_CYCLES, EC_LAB_DEFAULT_MASS_MG, parse_cycles
 from . import brand, platform_support, theme, worker
 from .cleaning_view import CleaningView
+from .gitt_view import GittView, GittWindow
 from .comparison_view import ComparisonView
 from .figures import FigureStudio
 from .help_dialogs import CiteDialog, MethodsDialog
@@ -265,7 +266,7 @@ class Toast(QFrame):
 VIEWS = [("Overview", OverviewView), ("Profiles", ProfilesView), ("Capacity", CapacityView),
          ("dQ/dE", DifferentialView), ("dQ/dV Evolution", EvolutionView), ("Polarisation", VoltageView),
          ("Data", DataView)]
-VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison", "Data Cleaning"]
+VIEW_NAMES = [name for name, _ in VIEWS] + ["Figures", "Comparison", "Data Cleaning", "GITT"]
 ISSUES = f"{__url__}/issues"
 # what the window opens: EC-Lab files, and the text or workbook exports of any other cycler
 DATA_SUFFIXES = (".mpr", ".mpt", ".cex", ".txt", ".csv", ".tsv", ".dat", ".xlsx", ".xlsm", ".xls", ".nda", ".ndax", ".res")
@@ -702,7 +703,7 @@ class MainWindow(QMainWindow):
         self.view_buttons = QButtonGroup(self)
         for k, n in enumerate(VIEW_NAMES):
             tb = QToolButton(); tb.setText(n); tb.setCheckable(True); tb.setChecked(k == 0)
-            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+G" if n == "GITT" else "Ctrl+Alt+C")
             tb.setToolTip(f"{n} ({sc(shortcut)})")
             tb.setMinimumWidth(tb.fontMetrics().horizontalAdvance(n) + 16)
             if n == "Figures":
@@ -789,6 +790,14 @@ class MainWindow(QMainWindow):
         self.cleaning.changed.connect(self._cleaning_changed)
         self.cleaning.status.connect(self._status)
         self.stack.addWidget(self.cleaning)
+        self.gitt = GittView()
+        self.gitt.publicationRequested.connect(lambda _: self.open_gitt_publication(self.gitt))
+        self.gitt.detachRequested.connect(lambda _: self.open_plot_window("gitt"))
+        self.gitt.plotAppearanceChanged.connect(self.update_plot_appearance)
+        self.gitt.configurationChanged.connect(lambda: self.gitt_configuration_changed(self.gitt))
+        self.gitt.interaction.changed.connect(self._sync_modes)
+        self.views.append(self.gitt)
+        self.stack.addWidget(self.gitt)
         ul.addWidget(self.stack, 1)
         # cycle strip row
         self.strip_row = QWidget()
@@ -827,6 +836,10 @@ class MainWindow(QMainWindow):
         self.lower = lower
         lo = QVBoxLayout(lower); lo.setContentsMargins(8, 4, 8, 8)
         self.results = Results()
+        self.gitt.resultsChanged.connect(self.results.set_gitt_results)
+        self.results.gittPulseRequested.connect(self.gitt.inspect)
+        self.gitt.originRequested.connect(lambda: self.export_plot_origin(self.gitt))
+        self.gitt.compositionRequested.connect(self._edit_composition)
         evolution = next(view for view in self.views if isinstance(view, EvolutionView))
         evolution.peakResultsChanged.connect(self.results.set_peak_rows)
         evolution.peakSelected.connect(self.results.show_peak)
@@ -984,7 +997,7 @@ class MainWindow(QMainWindow):
         act("again", "Analyse again", ["F5", "Ctrl+R"], lambda: self.request_analysis(self.rec) if self.rec else None)
         act("search", "Search actions…", "Ctrl+K", lambda: self.show_palette())
         for k, n in enumerate(VIEW_NAMES):
-            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+C")
+            shortcut = f"Ctrl+{k + 1}" if k < 9 else ("Ctrl+0" if k == 9 else "Ctrl+Alt+G" if n == "GITT" else "Ctrl+Alt+C")
             act(f"view{k}", f"Show {n}", shortcut, lambda _=False, k=k: self.show_view(k))
         act("detach", "Open in Separate Window", "", lambda: self.open_plot_window())
         act("focus_plot", "Focus Plot", "Ctrl+Shift+J", self._focus_plot, checkable=True)
@@ -1877,20 +1890,22 @@ class MainWindow(QMainWindow):
         if source is None:
             current = self.stack.currentWidget()
             source = ("comparison" if current is self.comparison or self.studio.comparison is not None else
-                      "profiles" if isinstance(current, ProfilesView) else
+                      "gitt" if isinstance(current, GittView) else "profiles" if isinstance(current, ProfilesView) else
                       "waterfall" if isinstance(current, EvolutionView) and current.mode.currentData() == "waterfall" else
                       "differential" if isinstance(current, (DifferentialView, EvolutionView)) else
                       "capacity" if isinstance(current, CapacityView) else
                       ("polarisation" if current.polarisation.settings() else "average_voltage")
                       if isinstance(current, VoltageView) else
                       None)
-        if source not in PLOTS and source not in {"comparison"}:
-            choices = {**PLOTS, "comparison": "Current comparison"}
+        if source not in PLOTS and source not in {"comparison", "gitt"}:
+            choices = {**PLOTS, "comparison": "Current comparison", "gitt": "GITT"}
             text, ok = QInputDialog.getItem(self, "Open in Separate Window", "Plot", list(choices.values()), editable=False)
             if not ok:
                 return None
             source = next(key for key, value in choices.items() if value == text)
-        window = PlotWindow(self, source)
+        if source == "gitt" and self.rec is None:
+            return None
+        window = GittWindow(self, self.rec) if source == "gitt" else PlotWindow(self, source)
         self.plot_windows.append(window)
         window.show()
         return window
@@ -1958,7 +1973,8 @@ class MainWindow(QMainWindow):
         self.numerical_panel.set_open(self._panel_shown("results", True) and not self.results.collapsed)
         self.numerical_panel.setVisible(results_here)
         self.cycles_panel.set_open(self._panel_shown("cycles", True))
-        self.cycles_panel.setVisible(not comparing and not cleaning and not self.plot_focus)
+        self.cycles_panel.setVisible(not comparing and not cleaning and self.stack.currentWidget() is not self.gitt
+                                     and not self.plot_focus)
         # on the Figures page the questions stay beside the preview only where there is room for both;
         # on a narrow window the pill ("1 answer needed") brings them back
         default_info = self.width() >= 1100 and not comparing and not cleaning and (not on_figures or (
@@ -2251,6 +2267,7 @@ class MainWindow(QMainWindow):
         row_masks = reindex(int(key.split(":")[1]) for key in rec.plot_masks if key.startswith("row:"))
         rec.plot_masks = {f"row:{row}" for row in row_masks}
         rec.loaded, rec.run, rec.run_settings = loaded, None, None
+        rec._gitt_cache = None
         rec.cycles_spec = compress(selected)
         rec._cycles_explicit = bool(selected)
         if rec.focus_cycle in cycles:
@@ -2342,6 +2359,10 @@ class MainWindow(QMainWindow):
         if self.studio.comparison is not None and not comparison_figure:
             self.studio.show_record(self.rec)
         self.stack.fade_to(k)
+        on_gitt = self.stack.currentWidget() is self.gitt
+        self.results.show_gitt_tabs(on_gitt)
+        if on_gitt and previous is not self.gitt:
+            self.results.setCurrentIndex(self.results.gitt_tabs[0])
         button = self.view_buttons.button(k)
         button.setChecked(True)
         if QApplication.focusWidget() in self.view_buttons.buttons():
@@ -2359,6 +2380,21 @@ class MainWindow(QMainWindow):
         self._update_chrome()
         self._sync_modes()
         self.project.changed()
+
+    def gitt_configuration_changed(self, source=None):
+        if source is not self.gitt and self.gitt.isVisible():
+            self.gitt.redraw()
+        self._refresh_plot_windows()
+        if self.studio.comparison is not None and self.studio.comparison.plot == "gitt":
+            self._refresh_files()
+        self.project.changed()
+
+    def open_gitt_publication(self, view):
+        from .comparison import collect
+
+        if view.rec is not None:
+            settings = view.settings()
+            self._open_publication_snapshot(collect([view.rec], settings), settings)
 
     def _edit_composition(self, record=None):
         rec = self.rec if record is None else record
@@ -2451,7 +2487,7 @@ class MainWindow(QMainWindow):
             definitions = {rec.dataset_id: settings.polarisation_definitions.get(rec.dataset_id, rec.polarisation)
                            for rec in self.records if rec.dataset_id in settings.members}
             settings = replace(settings, polarisation_definitions=definitions)
-        if data.series:
+        if data.series or data.auxiliary is not None:
             self.project.leave_figure()
             self.studio.publication_styles.pop("comparison:0", None)
             self.studio.publication_axes.pop("comparison:0", None)
@@ -2520,15 +2556,18 @@ class MainWindow(QMainWindow):
         from .comparison import collect
         from .native_publication import single_panels
         from .origin_options import choose_origin
-        from .publication import Page, PageOptions, export_page
+        from .publication import Page, PageOptions, comparison_page, export_page
 
         view = origin_view if origin_view is not None else self.stack.currentWidget()
         native = None
         if isinstance(view, VoltageView) and view.polarisation.settings():
             view.polarisation.update_results()
             view = view.polarisation.view
-        if isinstance(view, ComparisonView):
-            page = Page((view.data(),))
+        if isinstance(view, GittView):
+            page = comparison_page(view.data) if view.data is not None else None
+            journal = "nature"
+        elif isinstance(view, ComparisonView):
+            page = comparison_page(view.data())
             journal = view.settings.journal
         elif view is self.studio:
             page = view.editable_page()

@@ -11,6 +11,9 @@ depend on it withheld, and the reason is shown wherever the value would be.
 """
 from __future__ import annotations
 
+from ..gitt import Parameters as GittParameters
+from .gitt_data import Display as GittDisplay
+
 import math
 import re
 from copy import deepcopy
@@ -269,6 +272,9 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     _analysis_revision: int = field(default=0, init=False)
     _analysis_job: int | None = field(default=None, init=False)
     _cycles_explicit: bool = field(default=False, init=False)
+    gitt_parameters: GittParameters = field(default_factory=GittParameters, kw_only=True)
+    gitt_display: GittDisplay = field(default_factory=GittDisplay, kw_only=True)
+    _gitt_cache: tuple | None = field(default=None, init=False, repr=False)
 
     @property
     def source_name(self) -> str:

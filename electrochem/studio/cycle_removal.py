@@ -47,7 +47,11 @@ def remove_cycles(run, cycles, first_reference):
     if source.mode is not None:
         convention["rest_rows_excluded"] = int(np.count_nonzero(source.mode[keep] == 3))
     trimmed = Segmentation(Edge(supported, reasons, included), list(branches.values()), pairs, convention)
-    columns = {name: getattr(source, name)[keep] for name in COLUMNS if getattr(source, name) is not None}
+    columns = {name: getattr(source, name)[keep] for name in COLUMNS
+               if name != "paused" and getattr(source, name) is not None}
+    if source.paused is not None:
+        paused = np.asarray(source.paused, dtype=int)
+        columns["paused"] = position[paused[keep[paused]]]
     columns.setdefault("source_rows", rows)
     potentials = {name: columns["e"] if values is source.e else values[keep]
                   for name, values in source.potentials.items()}
@@ -61,10 +65,11 @@ def remove_cycles(run, cycles, first_reference):
 def write_measurements(path, loaded):
     """Write a bounded JSON header followed by contiguous little-endian numeric columns."""
     tab, seg = loaded.tab, loaded.compact_seg
-    columns = [name for name in COLUMNS if getattr(tab, name) is not None]
+    columns = [name for name in COLUMNS if name != "paused" and getattr(tab, name) is not None]
     separate = {name: values for name, values in tab.potentials.items() if values is not tab.e}
     aliases = [name for name in tab.potentials if name not in separate]
     header = dict(version=1, rows=tab.n, fields=columns, potentials=list(separate), aliases=aliases,
+                  paused=tab.paused.tolist() if tab.paused is not None else None,
                   table={key: getattr(tab, key) for key in ("source_name", "source_sha256", "format", "columns", "labels", "header")},
                   meta=loaded.meta, mps_mass=loaded.mps_mass, convention=seg.convention,
                   reasons=seg.edges.reason, included=seg.edges.boundary_included,
@@ -101,8 +106,13 @@ def read_measurements(path, source_name):
             values = {key: np.fromfile(file, dtype="<f8", count=n) for key in potentials}
             values.update({key: columns["e"] for key in header["aliases"]})
             supported = np.fromfile(file, dtype=np.uint8, count=n - 1).astype(bool)
-        if "paused" in columns:
-            columns["paused"] = columns["paused"].astype(bool)
+        paused = header.get("paused")
+        if paused is not None:
+            if any(type(row) is not int or not 0 <= row < n for row in paused):
+                raise ValueError("An acquisition pause is outside the measurement table")
+            columns["paused"] = np.asarray(paused, dtype=int)
+        elif "paused" in columns:
+            columns["paused"] = np.flatnonzero(columns["paused"])
         original_rows = columns["source_rows"]
         row_numbers = original_rows.astype(np.int64)
         if not np.array_equal(row_numbers, original_rows) or row_numbers[0] < 0 or np.any(np.diff(row_numbers) <= 0):

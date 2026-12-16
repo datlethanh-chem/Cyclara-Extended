@@ -1,0 +1,311 @@
+"""The GITT workspace uses Studio's plots, tables, and publication series."""
+from dataclasses import replace
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout
+
+from ..gitt import Parameters
+from . import theme
+from .gitt_data import AXES, PLOTS, appearance_for, dataset_analysis, effective_parameters, plot_data
+from .line_styles import qt_pen
+from .plot_controls import ReadableCombo, edit_fields
+from .plot_edit import curve_presentation
+from .publication import comparison_page
+from .views import View
+
+
+def edit_parameters(parent, rec):
+    general = (("threshold_mA", "Pulse current threshold (mA)", float),
+               ("duration_s", "Programmed pulse duration (s)", float),
+               ("tail_points", "Points for the relaxation fit", int),
+               ("ignore_last", "Final relaxation points to ignore", int))
+    characteristics = tuple(field for key in ("e1", "e2", "e3", "e4") for field in (
+        (f"{key}_anchor", f"{key.upper()} anchor", {"start": "Region start", "end": "Region end"}),
+        (f"{key}_offset", f"{key.upper()} rows inward from anchor", int)))
+    material = (
+        ("mass_mg", "Active material mass (mg)", float), ("molar_mass", "Molar mass (g/mol)", float),
+        ("molar_volume", "Molar volume (cm³/mol)", float), ("area_cm2", "Electrode area (cm²)", float),
+        ("ion", "Alkali ion (Li, Na, K, …)", str), ("initial_x", "Initial alkali content", float),
+        ("reference_molar_mass", "Alkali reference molar mass (g/mol)", float),
+        ("electrons", "Electrons per ion", float),
+        ("charge_decreases_x", "Charging changes alkali content",
+         {None: "Use composition or notebook default", True: "Decreases", False: "Increases"}))
+    saved = rec.gitt_parameters.model_dump()
+    initial = {key: value for key, value in saved.items() if key not in {"e1", "e2", "e3", "e4"}}
+    for key in ("e1", "e2", "e3", "e4"):
+        initial.update({f"{key}_{name}": value for name, value in saved[key].items()})
+    inherited = effective_parameters(rec).model_dump()
+    effective = {key: inherited[key] for key, *_ in material}
+    effective.pop("charge_decreases_x")
+
+    def validate(changes):
+        merged = saved | {key: value for key, value in changes.items() if key in saved}
+        for key in ("e1", "e2", "e3", "e4"):
+            merged[key] = {name: changes.get(f"{key}_{name}", value) for name, value in saved[key].items()}
+        if not merged.get("ion"):
+            merged["ion"] = None
+        return Parameters.model_validate(merged)
+
+    tabs = {
+        "Pulse and fit": [field[0] for field in general],
+        "Characteristic points": [field[0] for field in characteristics],
+        "Material and composition": [field[0] for field in material],
+    }
+    return edit_fields(parent, "GITT parameters", (*general, *characteristics, *material), initial, validate,
+                       effective=effective, tabs=tabs, changed_only=True)
+
+
+class GittView(View):
+    title = "GITT"
+    configurationChanged = Signal()
+    resultsChanged = Signal(object)
+    originRequested = Signal()
+    compositionRequested = Signal(object)
+
+    def __init__(self, parent=None, *, detached=False):
+        super().__init__(parent)
+        self.detached = detached
+        self.local_display = None
+        self.data = None
+        self.result = None
+        top = QHBoxLayout()
+        second = QHBoxLayout()
+        body = QVBoxLayout(self.body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.addLayout(top)
+        body.addLayout(second)
+        self.picker = ReadableCombo()
+        self.axis = ReadableCombo()
+        self.branch = ReadableCombo()
+        for widget, values, field, name in (
+            (self.picker, PLOTS, "plot", "GITT plot"),
+            (self.axis, AXES, "axis", "Horizontal axis"),
+            (self.branch, {"both": "Both directions", "charge": "Charge", "discharge": "Discharge"}, "direction", "Direction"),
+        ):
+            for key, label in values.items():
+                widget.addItem(label, key)
+            widget.setAccessibleName(name)
+            widget.currentIndexChanged.connect(lambda _, box=widget, field=field: self.change(**{field: box.currentData()}))
+            top.addWidget(widget)
+        top.addStretch(1)
+        button = QPushButton("GITT parameters…")
+        button.clicked.connect(self.edit_parameters)
+        top.addWidget(button)
+        figures = QPushButton("Open in Figures")
+        figures.clicked.connect(lambda: self.publicationRequested.emit("gitt"))
+        top.addWidget(figures)
+
+        self.previous = QPushButton("‹")
+        self.previous.setAccessibleName("Previous GITT pulse")
+        self.next = QPushButton("›")
+        self.next.setAccessibleName("Next GITT pulse")
+        self.pulse_label = QLabel("Pulse")
+        self.pulse = QSpinBox()
+        self.pulse.setAccessibleName("GITT pulse number")
+        self.pulse.setMinimum(1)
+        self.pulse.valueChanged.connect(lambda pulse: self.change(pulse=pulse))
+        self.previous.clicked.connect(lambda: self.pulse.stepBy(-1))
+        self.next.clicked.connect(lambda: self.pulse.stepBy(1))
+        for widget in (self.pulse_label, self.previous, self.pulse, self.next):
+            second.addWidget(widget)
+        self.current = QCheckBox("Show current")
+        self.fit_tail = QCheckBox("Show tail fit")
+        self.relative = QCheckBox("Relative time")
+        for widget, field in ((self.current, "current"), (self.fit_tail, "fit"), (self.relative, "relative_time")):
+            widget.toggled.connect(lambda checked, field=field: self.change(**{field: checked}))
+            second.addWidget(widget)
+        second.addStretch(1)
+        composition = QPushButton("Composition parameters…")
+        composition.clicked.connect(lambda: self.compositionRequested.emit(self.rec) if self.rec is not None else None)
+        second.addWidget(composition)
+        origin = QPushButton("Export to Origin…")
+        origin.clicked.connect(self.originRequested)
+        second.addWidget(origin)
+        self.plot = self.new_plot(source="gitt")
+        body.addWidget(self.plot, 1)
+        pi = self.plot.getPlotItem()
+        self.right = pg.ViewBox(enableMenu=False)
+        pi.scene().addItem(self.right)
+        self.right.setXLink(pi.vb)
+        pi.getAxis("right").linkToView(self.right)
+        pi._trend_right_view = self.right
+        self.plot._trend_right_view = self.right
+        self.plot._trend_primary_kind = "gitt"
+        pi.vb.sigResized.connect(lambda: self.right.setGeometry(pi.vb.sceneBoundingRect()))
+
+    @property
+    def display(self):
+        return self.local_display if self.detached and self.local_display is not None else self.rec.gitt_display
+
+    def appearance(self):
+        return appearance_for(self.rec, self.display)
+
+    def settings(self):
+        from .comparison import ComparisonSettings, Member
+
+        return ComparisonSettings({self.rec.dataset_id: Member()}, plot="gitt", gitt_display=self.display,
+                                  appearance={self.display.appearance_key: self.appearance()})
+
+    def change(self, **fields):
+        if self.rec is None:
+            return
+        updated = self.display.model_copy(update=fields)
+        if updated == self.display:
+            return
+        if self.detached:
+            self.local_display = updated
+        else:
+            self.rec.gitt_display = updated
+        self.redraw()
+        self.configurationChanged.emit()
+
+    def inspect(self, step):
+        self.change(plot="pulse", pulse=int(step))
+
+    def edit_parameters(self):
+        if self.rec is not None and (params := edit_parameters(self, self.rec)) is not None:
+            if params != self.rec.gitt_parameters:
+                self.rec.gitt_parameters = params
+                self.redraw()
+                self.configurationChanged.emit()
+
+    def show_record(self, rec, selected, focus):
+        if self.rec is not rec:
+            self.local_display = None
+            self.result = None
+            self.data = None
+            self.plot_tools.traces.clear()
+            self.plot.clear()
+            self.right.clear()
+        self.rec = rec
+        if self.isVisible():
+            self.redraw()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.redraw()
+
+    def set_selection(self, selected, focus):
+        pass                            # GITT steps are independent of cycling-cycle selection
+
+    def redraw(self):
+        self.plot.clear()
+        self.right.clear()
+        self.plot_tools.traces.clear()
+        self._points.clear()
+        self._drawn.clear()
+        if self.rec is None or self.rec.loaded is None or self.rec.loaded.tab is None:
+            self.data, self.result = None, None
+            self.set_empty("Open a measurement file to analyse GITT.")
+            self.resultsChanged.emit(None)
+            return
+        _, result = dataset_analysis(self.rec)
+        display = self.display
+        if result.pulses and display.pulse > len(result.pulses):
+            display = display.model_copy(update={"pulse": len(result.pulses)})
+            if self.detached:
+                self.local_display = display
+            else:
+                self.rec.gitt_display = display
+        for widget, value in ((self.picker, display.plot), (self.axis, display.axis), (self.branch, display.direction)):
+            with QSignalBlocker(widget):
+                widget.setCurrentIndex(widget.findData(value))
+        with QSignalBlocker(self.pulse):
+            self.pulse.setMaximum(max(1, len(result.pulses)))
+            self.pulse.setValue(display.pulse)
+        for widget, value in ((self.current, display.current), (self.fit_tail, display.fit), (self.relative, display.relative_time)):
+            with QSignalBlocker(widget):
+                widget.setChecked(value)
+        raw, profile = display.plot == "raw", display.plot == "pulse"
+        for widget in (self.pulse_label, self.previous, self.pulse, self.next, self.fit_tail, self.relative):
+            widget.setVisible(profile)
+        self.current.setVisible(raw)
+        self.axis.setVisible(not (raw or profile))
+        self.branch.setVisible(not (raw or profile))
+        self.previous.setEnabled(display.pulse > 1)
+        self.next.setEnabled(display.pulse < len(result.pulses))
+        data = self.data = plot_data(self.rec, display)
+        right_data = data.auxiliary if data.series else None
+        left_data = data if data.series or data.auxiliary is None else data.auxiliary
+        self.set_empty(None)
+        self.set_note(list(data.warnings))
+        theme.style_plot(self.plot, xlabel=left_data.xlabel, ylabel=left_data.ylabel)
+        self.plot._trend_dual = right_data is not None
+        self.plot.showAxis("right", self.plot._trend_dual)
+        if right_data is not None:
+            self.plot.getAxis("right").setLabel(right_data.ylabel)
+            self.plot.getAxis("right").setStyle(showValues=True)
+        for series, target in ((left_data, self.plot), (right_data, self.right)):
+            if series is None:
+                continue
+            for trace in series.series:
+                _, color, line, (symbol, _), filled, label = curve_presentation(series, trace)
+                item = pg.PlotDataItem(trace.x, trace.plotted_y, connect="finite", symbol=symbol,
+                                       pen=None if line == "none" else qt_pen(color, 1.4, line),
+                                       symbolPen=color, symbolBrush=color if filled else None, symbolSize=6)
+                target.addItem(item)
+                self.plot_tools.register(self.plot, item, trace.x, trace.plotted_y, "gitt", None,
+                                         trace.branch, color, label, key=trace.key)
+                if raw and len(trace.x) > 5000 and np.isfinite(trace.x).all() and np.isfinite(trace.y).all():
+                    item.setDownsampling(auto=True, method="peak")
+                    item.setClipToView(True)
+                if target is self.right:
+                    item.setLogMode(data.appearance.x.logarithmic, data.appearance.right.logarithmic)
+                else:
+                    self._points.append((self.plot, trace.x, trace.plotted_y,
+                                         lambda index, t=trace: f"{t.label} · {t.x[index]:.5g}, {t.y[index]:.5g}"))
+                if not (raw or profile):
+                    item.sigPointsClicked.connect(lambda _, points, __, trace=trace: self.inspect(
+                        trace.point_numbers[points[0].index()]) if points else None)
+        self.plot.setLogMode(x=data.appearance.x.logarithmic, y=left_data.appearance.y.logarithmic)
+        self.plot.enableAutoRange()
+        self.right.enableAutoRange(axis=pg.ViewBox.YAxis)
+        self.plot_tools.refresh()
+        if self.result is not result:
+            self.result = result
+            self.resultsChanged.emit(result)
+
+    def copy_xy(self, traces):
+        from PySide6.QtWidgets import QApplication
+        from .plot_clipboard import figure_columns
+
+        if self.data is not None:
+            keys = {trace.key for trace in traces}
+            page = comparison_page(self.data)
+            page = replace(page, panels=tuple(replace(panel, series=tuple(t for t in panel.series if t.key in keys))
+                                              for panel in page.panels))
+            QApplication.clipboard().setText(figure_columns(page, tuple(range(len(page.panels)))))
+
+
+class GittWindow(QDialog):
+    """A detached view of the same dataset and GITT analysis cache."""
+
+    def __init__(self, main, record):
+        super().__init__(main, Qt.Window)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.main, self.record = main, record
+        self.setWindowTitle(f"GITT · {record.label}")
+        self.view = GittView(self, detached=True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.view)
+        self.view.show_record(record, [], None)
+        self.view.publicationRequested.connect(lambda _: main.open_gitt_publication(self.view))
+        self.view.originRequested.connect(lambda: main.export_plot_origin(self.view))
+        self.view.compositionRequested.connect(main._edit_composition)
+        self.view.detachRequested.connect(lambda _: main.open_plot_window("gitt"))
+        self.view.configurationChanged.connect(main.gitt_configuration_changed)
+        self.view.plotAppearanceChanged.connect(main.update_plot_appearance)
+        self.resize(900, 600)
+
+    def schedule_refresh(self):
+        if self.record in self.main.records:
+            self.view.redraw()
+        else:
+            self.close()
+
+    def closeEvent(self, event):
+        if self in self.main.plot_windows:
+            self.main.plot_windows.remove(self)
+        super().closeEvent(event)

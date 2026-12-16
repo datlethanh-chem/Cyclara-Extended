@@ -52,7 +52,8 @@ def retained_voltage_points(table, seg, x, branch=None):
 
     breaks = ~seg.edges.supported[start:end - 1]
     if table.paused is not None:
-        breaks |= table.paused[start + 1:end]
+        paused = np.asarray(table.paused, dtype=int)
+        breaks[paused[(paused > start) & (paused < end)] - start - 1] = True
     if breaks.any():
         prefix = np.r_[0, np.cumsum(breaks)]
         separated = np.diff(prefix[rows - start]) > 0

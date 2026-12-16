@@ -42,11 +42,11 @@ class NativePlotTools:
     def install(self, plot):
         plot.scene().sigMouseClicked.connect(lambda event: self._click(plot, event))
 
-    def register(self, plot, item, x, y, kind, cycle, branch, color, label):
+    def register(self, plot, item, x, y, kind, cycle, branch, color, label, *, key=None):
         rec = self.owner.rec
         if rec is None:
             return item
-        key = self.key(rec, kind, cycle, branch)
+        key = key or self.key(rec, kind, cycle, branch)
         defaults = {name: item.opts.get(name) for name in
                     ("pen", "symbol", "symbolPen", "symbolBrush", "symbolSize")}
         trace = Trace(item, x, y, kind, cycle, branch, QColor(color).name(), label, key, defaults)
@@ -59,10 +59,14 @@ class NativePlotTools:
         return f"{rec.dataset_id}/{kind}/{cycle or 0}/{branch}"
 
     def appearance_key(self, kind):
+        if kind == "gitt":
+            return self.owner.display.appearance_key
         axes = self.owner.rec.profile_axes
         return f"profiles:{axes.mode}" if kind == "profiles" and axes.mode != "capacity" else kind
 
     def appearance(self, kind):
+        if kind == "gitt":
+            return self.owner.appearance()
         return self.owner.rec.plot_appearance.get(self.appearance_key(kind), PlotAppearance())
 
     def options(self, trace):
@@ -260,6 +264,9 @@ class NativePlotTools:
 
     def copy(self, plot, traces):
         if traces:
+            if traces[0].kind == "gitt":
+                self.owner.copy_xy(traces)
+                return
             text = xy_columns([(t.label, t.x, t.y) for t in traces],
                               plot.getAxis("bottom").labelText or "X",
                               plot.getAxis("left").labelText or "Y")
@@ -404,7 +411,7 @@ class NativePlotTools:
                 action.setCheckable(True)
                 action.setChecked(value == current.potential_axis)
         if source in {"profiles", "differential", "waterfall", "peak_tracking", "capacity", "efficiency", "average_voltage",
-                      "hysteresis", "voltage_time", "current_time"}:
+                      "hysteresis", "voltage_time", "current_time", "gitt"}:
             menu.addAction("Open in Figures", lambda: self.owner.publicationRequested.emit(source))
         menu.addAction("Open in Separate Window", lambda: self.owner.detachRequested.emit(source or ""))
         menu.exec(screen.toPoint() if hasattr(screen, "toPoint") else screen)

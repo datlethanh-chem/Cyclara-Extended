@@ -1,0 +1,316 @@
+"""Notebook GITT conventions applied to Cyclara's SI measurement table."""
+from dataclasses import dataclass
+from math import isfinite, pi
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+
+# The notebook's Faraday constant, in mAh per mole of electrons.
+F_MAH_PER_MOL = 96485.33212 / 3.6
+
+
+class Point(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    anchor: Literal["start", "end"]
+    offset: int = Field(ge=0)
+
+    def row(self, start, end):
+        return start + self.offset if self.anchor == "start" else end - self.offset
+
+
+class Parameters(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    threshold_mA: FiniteFloat = Field(default=.001, ge=0)
+    duration_s: FiniteFloat = Field(default=600., gt=0)
+    e1: Point = Field(default_factory=lambda: Point(anchor="start", offset=1))
+    e2: Point = Field(default_factory=lambda: Point(anchor="end", offset=1))
+    e3: Point = Field(default_factory=lambda: Point(anchor="start", offset=0))
+    e4: Point = Field(default_factory=lambda: Point(anchor="end", offset=2))
+    tail_points: int = Field(default=5, ge=2)
+    ignore_last: int = Field(default=1, ge=0)
+    mass_mg: FiniteFloat | None = Field(default=None, gt=0)
+    molar_mass: FiniteFloat | None = Field(default=None, gt=0)
+    reference_molar_mass: FiniteFloat | None = Field(default=None, gt=0)
+    molar_volume: FiniteFloat | None = Field(default=None, gt=0)
+    area_cm2: FiniteFloat | None = Field(default=None, gt=0)
+    ion: str | None = Field(default=None, min_length=1, max_length=24)
+    initial_x: FiniteFloat | None = None
+    electrons: FiniteFloat | None = Field(default=None, gt=0)
+    charge_decreases_x: bool | None = None
+
+
+@dataclass(frozen=True)
+class Summary:
+    step: int
+    segment: int
+    direction: str
+    pulse_start_row: int
+    pulse_end_row: int
+    relaxation_start_row: int | None
+    relaxation_end_row: int | None
+    current_mA: float
+    programmed_s: float
+    detected_s: float | None
+    duration_difference_s: float | None
+    e1_row: int | None
+    e2_row: int | None
+    e3_row: int | None
+    e4_row: int | None
+    e1_V: float | None
+    e2_V: float | None
+    e3_V: float | None
+    e4_V: float | None
+    equilibrium_V: float | None
+    et_V: float | None
+    es_V: float | None
+    diffusion_cm2_s: float | None
+    increment_mAh_g: float | None
+    accumulated_mAh_g: float | None
+    alkali_ion: str
+    alkali_before_pulse: float | None
+    alkali_after_pulse: float | None
+    valid: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class Kinetic:
+    step: int
+    direction: str
+    alkali_before_pulse: float | None
+    previous_equilibrium_V: float | None
+    instantaneous_jump_V: float | None
+    polarisation_jump_V: float | None
+    instantaneous_ohm: float | None
+    polarisation_ohm: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class Relaxation:
+    step: int
+    direction: str
+    slope_V_s: float | None = None
+    slope_mV_h: float | None = None
+    absolute_slope_mV_h: float | None = None
+    r_squared: float | None = None
+    points: int = 0
+    first_row: int | None = None
+    last_row: int | None = None
+    fit_start_s: float | None = None
+    fit_end_s: float | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Energy:
+    segment: int
+    direction: str
+    steps: int
+    specific_capacity_mAh_g: float | None
+    average_equilibrium_V: float | None
+    specific_energy_Wh_kg: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class Pulse:
+    start: int
+    end: int
+    stop: int                         # exclusive, including relaxation
+    points: tuple[int, ...]
+    fitted: tuple[tuple[float, float], tuple[float, float]] | None
+    summary: Summary
+    kinetic: Kinetic
+    relaxation: Relaxation
+
+
+@dataclass(frozen=True)
+class Analysis:
+    pulses: tuple[Pulse, ...] = ()
+    energy: tuple[Energy, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+def original_row(table, row):
+    return int(table.source_rows[row]) + 1 if table.source_rows is not None else row + 1
+
+
+def measurement_breaks(table):
+    """Split at known acquisition interruptions, without treating sparse logging as a pause."""
+    dt = np.diff(table.t)
+    cuts = ~np.isfinite(dt) | (dt < 0)
+    if table.i is not None:
+        finite = np.isfinite(table.i)
+        cuts |= ~(finite[:-1] & finite[1:])
+    if table.error is not None:
+        flagged = table.error != 0
+        cuts |= flagged[:-1] | flagged[1:]
+    if table.source_rows is not None:
+        cuts |= np.diff(table.source_rows) != 1
+    if table.paused is not None:
+        paused = np.asarray(table.paused, dtype=int)
+        cuts[paused[(paused > 0) & (paused < table.n)] - 1] = True
+    return cuts
+
+
+def _tail(table, start, stop, params, step, direction, interrupted):
+    if table.e is None or interrupted:
+        return Relaxation(step, direction, reason="Relaxation tail unavailable."), None
+    rows = np.arange(start, max(start, stop - params.ignore_last))
+    rows = rows[np.isfinite(table.e[rows])][-params.tail_points:]
+    if len(rows) < params.tail_points or table.t[rows[0]] == table.t[rows[-1]]:
+        return Relaxation(step, direction, reason="Insufficient timed relaxation points for the fit."), None
+    time, voltage = table.t[rows], table.e[rows]
+    relative = time - time[0]
+    slope, intercept = np.polyfit(relative, voltage, 1)
+    predicted = slope * relative + intercept
+    total = float(np.sum((voltage - voltage.mean()) ** 2))
+    residual = float(np.sum((voltage - predicted) ** 2))
+    r_squared = 1 - residual / total if total else 1. if residual == 0 else None
+    mv_h = float(slope) * 3_600_000.
+    return (Relaxation(step, direction, float(slope), mv_h, abs(mv_h), r_squared, len(rows),
+                       original_row(table, rows[0]), original_row(table, rows[-1]), float(time[0]), float(time[-1])),
+            ((float(time[0]), float(time[-1])), (float(predicted[0]), float(predicted[-1]))))
+
+
+def _energy(rows):
+    first = rows[0]
+    capacity = rows[-1].accumulated_mAh_g
+    if capacity is None or capacity <= 0 or any(row.equilibrium_V is None for row in rows):
+        return Energy(first.segment, first.direction, len(rows), capacity, None, None,
+                      "Complete equilibrium points and specific capacity are required.")
+    q = np.r_[0., [row.accumulated_mAh_g for row in rows]]
+    voltage = np.r_[first.equilibrium_V, [row.equilibrium_V for row in rows]]
+    energy = float(np.sum(np.diff(q) * (voltage[:-1] + voltage[1:]) / 2))
+    return Energy(first.segment, first.direction, len(rows), capacity, energy / capacity, energy, "")
+
+
+def analyse(table, params, charge_sign=None):
+    if table.i is None or not table.n:
+        return Analysis(warnings=("Measured current is required to detect GITT pulses.",))
+    sign = np.where(np.abs(table.i) > params.threshold_mA / 1000, np.sign(table.i), 0).astype(np.int8)
+    invalid = ~np.isfinite(table.t) | ~np.isfinite(table.i)
+    if table.error is not None:
+        invalid |= table.error != 0
+    sign[invalid] = 0
+    breaks = measurement_breaks(table)
+    # A single interval longer than the programmed pulse cannot establish its duration.
+    breaks |= (sign[:-1] != 0) & (sign[:-1] == sign[1:]) & (np.diff(table.t) > params.duration_s)
+    boundaries = np.r_[0, np.flatnonzero(breaks) + 1, table.n]
+    edges = np.r_[0, np.flatnonzero((sign[:-1] != sign[1:]) | breaks) + 1, table.n]
+    candidates = sign[edges[:-1]] != 0
+    starts, stops = edges[:-1][candidates], edges[1:][candidates]
+    if not len(starts):
+        return Analysis(warnings=("No GITT pulses exceed the current threshold.",))
+    mass = params.mass_mg / 1000 if params.mass_mg else None
+    length = (mass * params.molar_volume / (params.molar_mass * params.area_cm2)
+              if all((mass, params.molar_volume, params.molar_mass, params.area_cm2)) else None)
+    reference_mass = params.reference_molar_mass or params.molar_mass
+    ion = params.ion or "Na"
+    content = (params.initial_x if all((mass, reference_mass, charge_sign))
+               and (table.source_rows is None or table.source_rows[0] == 0) else None)
+    pulses, energies, segment_rows = [], [], []
+    segment, accumulated = 0, 0.
+    previous = None
+    for step, (start, end_pulse, next_start) in enumerate(zip(starts, stops, np.r_[starts[1:], table.n]), 1):
+        start, end_pulse = int(start), int(end_pulse)
+        block = int(np.searchsorted(boundaries, start, side="right") - 1)
+        stop = int(min(next_start, boundaries[block + 1]))
+        polarity = int(sign[start])
+        direction = ("charge" if polarity == charge_sign else "discharge") if charge_sign else (
+            "positive" if polarity > 0 else "negative")
+        continuous = previous is not None and block == previous[0]
+        if not continuous or previous[1].direction != direction:
+            if segment_rows:
+                energies.append(_energy(segment_rows))
+            segment_rows = []
+            segment += 1
+            accumulated = 0.
+            if (previous is not None and not continuous) or (previous is None and block > 0):
+                content = None
+        time = table.t[start:end_pulse]
+        cadence = float(np.median(np.diff(time))) if len(time) > 1 else 0.
+        detected = float(time[-1] - time[0] + cadence) if len(time) > 1 else None
+        current = float(np.median(table.i[start:end_pulse])) * 1000.
+        reasons = []
+        if detected is not None and abs(detected - params.duration_s) > max(cadence, .05 * params.duration_s):
+            reasons.append("Detected duration differs from programmed duration.")
+        too_short = detected is not None and detected < params.duration_s - max(cadence, .05 * params.duration_s)
+        clipped = detected is None or end_pulse == boundaries[block + 1] or too_short
+        if clipped:
+            reasons.append("Pulse timing incomplete or interrupted.")
+        if clipped:
+            increment = accumulated = None
+        else:
+            increment = abs(current) * params.duration_s / 3600 / mass if mass else None
+            accumulated = accumulated + increment if accumulated is not None and increment is not None else None
+
+        before = content
+        if content is not None and increment is not None:
+            factor = -1 if (direction == "charge") == (params.charge_decreases_x is not False) else 1
+            content += factor * increment * reference_mass / (F_MAH_PER_MOL * (params.electrons or 1.))
+        else:
+            content = None
+
+        points = (params.e1.row(start, end_pulse - 1), params.e2.row(start, end_pulse - 1),
+                  params.e3.row(end_pulse, stop - 1), params.e4.row(end_pulse, stop - 1))
+        usable = (start <= points[0] < points[1] < end_pulse <= points[2] < points[3] < stop
+                  and end_pulse - start >= 3 and stop - end_pulse >= 3)
+        interrupted_tail = stop == boundaries[block + 1] and stop < table.n
+        if not usable:
+            reasons.append("Missing relaxation or invalid/overlapping characteristic points.")
+            points = ()
+        elif interrupted_tail:
+            reasons.append("Relaxation truncated by an acquisition interruption.")
+        voltage = tuple(float(table.e[row]) if table.e is not None and isfinite(table.e[row]) else None
+                        for row in points) or (None,) * 4
+        point_ids = tuple(original_row(table, row) for row in points) or (None,) * 4
+        e1, e2, e3, e4 = voltage
+        if usable and None in voltage:
+            reasons.append("A characteristic voltage is missing or excluded.")
+        valid = usable and not clipped and not interrupted_tail and None not in voltage
+        et = e1 - e2 if e1 is not None and e2 is not None else None
+        es = e3 - e4 if e3 is not None and e4 is not None else None
+        diffusion = None
+        if valid and length is not None and et:
+            value = (4 / (pi * params.duration_s)) * length**2 * (es / et)**2
+            diffusion = value if isfinite(value) else None
+        elif valid and et == 0:
+            reasons.append("Diffusion unavailable because E1 equals E2.")
+        previous_e4 = previous[1].e4_V if continuous and previous[1].valid else None
+        if valid and previous_e4 is not None:
+            instantaneous, polarisation = e1 - previous_e4, e2 - previous_e4
+            kinetic = Kinetic(step, direction, before, previous_e4, instantaneous, polarisation,
+                              abs(instantaneous) / (abs(current) / 1000),
+                              abs(polarisation) / (abs(current) / 1000), "")
+        else:
+            kinetic = Kinetic(step, direction, before, previous_e4, None, None, None, None,
+                              "Requires this pulse and the immediately preceding equilibrium in the same acquisition.")
+        relaxation, fitted = _tail(table, end_pulse, stop, params, step, direction, interrupted_tail)
+        equilibrium = e4 if usable and not clipped and not interrupted_tail else None
+        summary = Summary(step, segment, direction, original_row(table, start), original_row(table, end_pulse - 1),
+                          original_row(table, end_pulse) if stop > end_pulse else None,
+                          original_row(table, stop - 1) if stop > end_pulse else None, current, params.duration_s,
+                          detected, detected - params.duration_s if detected is not None else None,
+                          *point_ids, *voltage, equilibrium, et, es, diffusion, increment, accumulated,
+                          ion, before, content, valid, " ".join(reasons))
+        previous = block, summary
+        pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation))
+        segment_rows.append(summary)
+    energies.append(_energy(segment_rows))
+    warnings = []
+    if not charge_sign:
+        warnings.append("Set the charge-current convention in Cell Info to label charge and discharge and calculate alkali content.")
+    if length is None:
+        warnings.append("Diffusion requires mass, molar mass, molar volume and electrode area.")
+    if mass is None:
+        warnings.append("Specific capacity and energy require the active material mass.")
+    if params.initial_x is None or reference_mass is None:
+        warnings.append("Alkali content requires an initial composition and reference molar mass.")
+    if table.e is None:
+        warnings.append("Choose a measured potential or voltage column to calculate voltage-dependent results.")
+    if any(not pulse.summary.valid for pulse in pulses):
+        warnings.append("Some voltage results are withheld. See GITT summary for the pulse diagnostics.")
+    return Analysis(tuple(pulses), tuple(energies), tuple(warnings))

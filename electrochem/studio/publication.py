@@ -163,6 +163,14 @@ class Page:
         return replace(self, panels=tuple(panels))
 
 
+def comparison_page(data):
+    if data.auxiliary is not None:
+        if not data.series:
+            return Page((data.auxiliary,))
+        return Page((data, data.auxiliary), dual_ce=True)
+    return Page((data,))
+
+
 def _axis_signature(data, side):
     axis = getattr(data.appearance, side)
     quantity, unit = (data.x_quantity, data.x_unit) if side == "x" else (data.y_quantity, data.y_unit)
@@ -183,7 +191,8 @@ def build_page(page, journal, *, interactive=False):
         fig.axes[0]._cyclara_panel = 0
         return fig
     plotting.apply_style(journal)
-    layout = page.grid or GridOptions(rows=len(page.panels), columns=1)
+    layout = page.grid or GridOptions(rows=len(page.panels), columns=1,
+                                     shared_legend=page.dual_ce and page.panels[0].plot == "gitt")
     width = plotting.col_width("single" if len(page.panels) == 1 else "double", journal)
     height = width * (.69 if len(page.panels) == 1 else min(1.6, .62 * layout.rows))
     fig, axes = plt.subplots(1 if page.dual_ce else layout.rows, layout.columns,

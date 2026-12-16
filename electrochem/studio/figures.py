@@ -578,15 +578,16 @@ class FigureStudio(QWidget):
             self._apply_appearance(settings.journal, settings.formats)
         self.list.blockSignals(True)
         self.list.clear()
-        item = QListWidgetItem({"waterfall": "dQ/dV waterfall", "peak_tracking": "Peak tracking",
+        item = QListWidgetItem({"waterfall": "dQ/dV waterfall", "peak_tracking": "Peak tracking", "gitt": "GITT",
                                 "capacity_regions": "Capacity contributions",
                                 "polarisation": "Polarisation"}.get(data.plot, "Comparison overlay"))
         item.setData(Qt.UserRole, "comparison")
         self.list.addItem(item)
         self.list.setCurrentRow(0)
         self.list.blockSignals(False)
-        self.current = "comparison" if data.series else None
-        self._clear(None if data.series else "No compatible comparison series are available.")
+        available = bool(data.series or data.auxiliary is not None)
+        self.current = "comparison" if available else None
+        self._clear(None if available else "No compatible comparison series are available.")
         self._sync_export()
         self._timer.start()
 
@@ -690,7 +691,7 @@ class FigureStudio(QWidget):
         standalone = self.grid_page is None and self.comparison is None
         checked = standalone and any(self.list.item(row).checkState() == Qt.Checked for row in range(self.list.count()))
         ok = (any(data.series for data in self.grid_page.panels) if self.grid_page is not None else
-              bool(self.comparison.series) if self.comparison is not None else
+              bool(self.comparison.series or self.comparison.auxiliary is not None) if self.comparison is not None else
               bool(self.current and self.rec and self.rec.current))
         self.export_current_btn.setEnabled(ok)
         self.export_btn.setEnabled(ok and checked)
@@ -784,7 +785,8 @@ class FigureStudio(QWidget):
         if self.grid_page is not None:
             page = self.grid_page
         elif self.comparison is not None:
-            page = Page((self.comparison,))
+            from .publication import comparison_page
+            page = comparison_page(self.comparison)
         else:
             from .native_publication import GROUPS, single_panels
             if name not in GROUPS or self.rec is None or not self.rec.current:

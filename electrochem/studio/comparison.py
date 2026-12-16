@@ -31,6 +31,7 @@ from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_prese
                         safe_spacing, sd_bounds, visible_curve, visible_uncertainty)
 
 from .waterfall import Waterfall
+from .gitt_data import Display as GittDisplay
 from .rate_plot import RateOptions, RatePoint, band_sections, connected_xy, connections, rate_series
 
 PLOTS = {
@@ -92,9 +93,12 @@ class ComparisonSettings:
     region_definitions: dict[str, RegionSettings] = field(default_factory=dict)
     polarisation: PolarisationSettings = field(default_factory=lambda: PolarisationSettings(mode="curve"))
     polarisation_definitions: dict[str, PolarisationSettings] = field(default_factory=dict)
+    gitt_display: GittDisplay | None = None
 
     @property
     def appearance_key(self):
+        if self.plot == "gitt":
+            return (self.gitt_display or GittDisplay()).appearance_key
         if self.plot == "polarisation":
             return f"polarisation:{self.polarisation.mode}:{self.polarisation.axis}"
         return (f"profiles:{self.profile_axes.mode}" if self.plot == "profiles" and self.profile_axes.mode != "capacity"
@@ -111,6 +115,7 @@ class ComparisonSettings:
         data["polarisation_definitions"] = {
             key: config.model_dump(mode="json") for key, config in self.polarisation_definitions.items()}
         data["peak_tracking"] = self.peak_tracking.model_dump(mode="json") if self.peak_tracking else None
+        data["gitt_display"] = self.gitt_display.model_dump(mode="json") if self.gitt_display else None
         for key, member in self.members.items():
             data["members"][key]["stages"] = [stage.model_dump(mode="json") for stage in member.stages]
         data["group_styles"] = {key: value.model_dump(mode="json") for key, value in self.group_styles.items()}
@@ -125,6 +130,8 @@ class ComparisonSettings:
         fields["profile_axes"] = ProfileAxes.model_validate(fields.get("profile_axes", {}))
         if fields.get("peak_tracking") is not None:
             fields["peak_tracking"] = TrackingSettings.model_validate(fields["peak_tracking"])
+        if fields.get("gitt_display") is not None:
+            fields["gitt_display"] = GittDisplay.model_validate(fields["gitt_display"])
         fields["region_definitions"] = {key: RegionSettings.model_validate(config) for key, config in fields.get("region_definitions", {}).items()}
         fields["polarisation"] = PolarisationSettings.model_validate(fields.get("polarisation", {"mode": "curve"}))
         fields["polarisation_definitions"] = {
@@ -225,6 +232,7 @@ class ComparisonData:
     nonstackable: frozenset[tuple[str, str]] = frozenset()
     native_differential: bool = False
     profile_inputs: dict[str, tuple[Run, Settings]] = field(default_factory=dict, repr=False, compare=False)
+    auxiliary: ComparisonData | None = None
 
     @cached_property
     def statistics_available(self):
@@ -312,6 +320,9 @@ def _describe(items):
 
 def collect(records, options: ComparisonSettings) -> ComparisonData:
     """Read existing runs. Never change the active dataset, its inputs or its selected cycles."""
+    if options.plot == "gitt":
+        from .gitt_data import collect_study
+        return collect_study(records, options)
     if options.plot == "polarisation":
         from .polarisation import comparison_data
         return comparison_data(records, options)
@@ -691,7 +702,7 @@ def write_csv(path, data: ComparisonData, *, original=False):
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
                 rate = trace.rate_points[index] if trace.rate_points else None
-                cycle = (rate.cycle if rate else trace.cycle if trace.cycle is not None
+                cycle = ("" if data.plot == "gitt" else rate.cycle if rate else trace.cycle if trace.cycle is not None
                          else "" if data.plot in TIME_PLOTS else int(x))
                 writer.writerow((trace.dataset_id, trace.label, trace.source, trace.sha256, cycle, trace.branch,
                                  data.x_quantity, data.x_unit, x if np.isfinite(x) else "",

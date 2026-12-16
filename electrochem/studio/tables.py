@@ -22,7 +22,8 @@ from . import theme
 from .model import reason_for
 from .platform_support import shortcut_text
 
-UNITS = [("_mAh_g", "mAh g⁻¹"), ("_mAh_cm2", "mAh cm⁻²"), ("_mA_g", "mA g⁻¹"),
+UNITS = [("_cm2_s", "cm²/s"), ("_mV_h", "mV/h"), ("_V_s", "V/s"), ("_ohm", "Ω"),
+         ("_mAh_g", "mAh g⁻¹"), ("_mAh_cm2", "mAh cm⁻²"), ("_mA_g", "mA g⁻¹"),
          ("_mA_cm2", "mA cm⁻²"), ("_Wh_kg", "Wh kg⁻¹"), ("_mWh", "mWh"), ("_mAh", "mAh"),
          ("_mA", "mA"), ("_pct", "%"), ("_mV", "mV"), ("_V", "V"), ("_s", "s"), ("_h", "h"), ("_C", "°C")]
 WORDS = {"fwhm": "FWHM", "cv": "CV", "cc": "CC", "ocv": "OCV", "ce": "CE", "c_rate": "C-rate", "delta_x": "Δx"}
@@ -340,6 +341,7 @@ class Results(QWidget):
     cycleActivated = Signal(int)
     collapsedChanged = Signal(bool)
     peakCorrection = Signal(dict, str)
+    gittPulseRequested = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -409,6 +411,26 @@ class Results(QWidget):
         polarisation_layout.addWidget(export, 0, Qt.AlignLeft)
         polarisation_layout.addWidget(self.polarisation, 1)
         self.polarisation_tab = self.addTab(polarisation_panel, "Polarisation")
+        self.gitt_tables = []
+        self.gitt_tabs = []
+        for label in ("GITT summary", "Kinetic resistance", "Relaxation diagnostics", "Capacity and energy"):
+            table = Table()
+            table.setAccessibleName(label)
+            table.set_placeholder("Open the GITT workspace to see these results.")
+            panel = QWidget()
+            layout = QVBoxLayout(panel)
+            layout.setContentsMargins(0, 0, 0, 0)
+            button = QPushButton("Export CSV or Excel…")
+            button.clicked.connect(lambda _=False, t=table, title=label: self._export_rows(
+                t, title.lower().replace(" ", "_") + ".csv", title, excel=True))
+            layout.addWidget(button, 0, Qt.AlignLeft)
+            layout.addWidget(table, 1)
+            self.gitt_tables.append(table)
+            self.gitt_tabs.append(self.addTab(panel, label))
+            if label != "Capacity and energy":
+                table.doubleClicked.connect(lambda index, t=table: self.gittPulseRequested.emit(
+                    t.model_.rows[t.proxy.mapToSource(index).row()]["step"]))
+        self.show_gitt_tabs(False)
         self.cycles.rowActivated.connect(lambda row: self.cycleActivated.emit(int(row["cycle"])))
         self.cycles.setAccessibleName("Cycles table")
         self.branches.setAccessibleName("Branches table")
@@ -422,18 +444,49 @@ class Results(QWidget):
     def _export_peaks(self):
         self._export_rows(self.peaks, "peak_tracking.csv", "Peak tracking")
 
-    def _export_rows(self, table, filename, title):
+    def show_gitt_tabs(self, visible):
+        if not visible and self.currentIndex() in self.gitt_tabs:
+            self.setCurrentIndex(0)
+        for index in self.gitt_tabs:
+            self.bar.setTabVisible(index, visible)
+
+    def set_gitt_results(self, analysis):
+        pulses = analysis.pulses if analysis is not None else ()
+        results = ([pulse.summary for pulse in pulses], [pulse.kinetic for pulse in pulses],
+                   [pulse.relaxation for pulse in pulses], analysis.energy if analysis is not None else ())
+        for table, rows in zip(self.gitt_tables, results):
+            table.set_rows(rows)
+
+    def _export_rows(self, table, filename, title, *, excel=False):
         rows = table.model_.rows
         if not rows:
             return
         from pathlib import Path
         from .quantitative import write_rows
 
-        path, _ = QFileDialog.getSaveFileName(self, f"Export {title.lower()}", filename, "CSV (*.csv)")
+        formats = "CSV (*.csv);;Excel (*.xlsx)" if excel else "CSV (*.csv)"
+        path, selected = QFileDialog.getSaveFileName(self, f"Export {title.lower()}", filename, formats)
         if path:
             try:
-                write_rows(Path(path), rows)
-            except OSError as exc:
+                if excel and (selected.startswith("Excel") or Path(path).suffix.lower() == ".xlsx"):
+                    from openpyxl import Workbook
+                    from openpyxl.cell import WriteOnlyCell
+
+                    book = Workbook(write_only=True)
+                    sheet = book.create_sheet(title[:31])
+                    sheet.append(tuple(rows[0]))
+                    for row in rows:
+                        cells = []
+                        for value in row.values():
+                            if isinstance(value, str) and value.startswith("="):
+                                value = WriteOnlyCell(sheet, value=value)
+                                value.data_type = "s"
+                            cells.append(value)
+                        sheet.append(cells)
+                    book.save(Path(path).with_suffix(".xlsx"))
+                else:
+                    write_rows(Path(path), rows)
+            except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, f"{title} export failed", str(exc))
 
     def set_peak_rows(self, rows):
