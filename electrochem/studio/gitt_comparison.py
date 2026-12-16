@@ -7,7 +7,8 @@ from pydantic import Field, FiniteFloat, model_validator
 
 from .. import gitt
 from ..workflow import parse_cycles
-from .gitt_data import DIFFUSION_LABELS, METRICS, PLOTS, dataset_analysis, effective_parameters, trend_axes, trend_methods
+from .gitt_data import (DIFFUSION_LABELS, LEGACY_DIFFUSION_LABELS, METRICS, PLOTS, dataset_analysis, effective_parameters,
+                        trend_axes, trend_methods)
 from .plot_edit import AxisOptions, CurveOptions, Options, PlotAppearance, StatisticsStyle
 from .quantitative import summarize
 
@@ -98,7 +99,7 @@ def _sample(traces, grid, interpolate, positive):
     return values, support & unique[:-1] & unique[1:], (visits > 1).any(), nonmonotone
 
 
-def _group_means(variants, settings, warnings):
+def _group_means(variants, settings, warnings, *, legacy=False):
     from .comparison import Series, group_color
 
     view = settings.gitt_comparison
@@ -162,7 +163,7 @@ def _group_means(variants, settings, warnings):
         label = f"{style.label or group} " + ("geometric mean (log₁₀ SD)" if logarithmic else
                                              "arithmetic mean" if domain else "mean")
         if method:
-            label += f" · {DIFFUSION_LABELS[method]}"
+            label += " · " + (LEGACY_DIFFUSION_LABELS if legacy else DIFFUSION_LABELS)[method]
         if pulse is not None:
             label += f" · pulse {pulse}"
         yield Series(f"group:{group}", label, group_color(group, settings), "", "", None, branch, x, y,
@@ -222,7 +223,14 @@ def collect_gitt(records, options):
     references = {ref_text(settings.reference) for _, _, _, _, _, settings, _ in inputs
                   if not settings.terminal_voltage and settings.reference}
     ions = {effective_parameters(rec).ion for rec, *_ in inputs} if axis == "alkali" else set()
+    versions = {rec.gitt_parameters.diffusion_version for rec, *_ in inputs}
+    legacy = view.metric == "diffusion" and "legacy" in versions
     blocked = False
+    if legacy:
+        warnings.append(gitt.LEGACY_WARNING)
+        if len(versions) > 1:
+            warnings.append("Select datasets with the same diffusivity equations or recalculate the legacy datasets.")
+            blocked = True
     if len(configurations) > 1:
         warnings.append("Incompatible cell configurations. Enable only half-cells or only full cells.")
         blocked = True
@@ -246,6 +254,8 @@ def collect_gitt(records, options):
             x_name = f"Equilibrium {voltage[0].lower()}{voltage[1:]}"
         if view.metric == "equilibrium":
             y_name = f"Equilibrium {voltage[0].lower()}{voltage[1:]}"
+        elif legacy:
+            y_name = "Legacy diffusivity"
     if blocked:
         return ComparisonData(PLOT, x_name, x_unit, y_name, y_unit, warnings=tuple(warnings), appearance=appearance)
 
@@ -294,7 +304,7 @@ def collect_gitt(records, options):
                     direction = pulses[0].summary.direction
                     title = label + (f" · segment {segment}" if segment_counts[direction] > 1 else "")
                     if method:
-                        title += f" · {DIFFUSION_LABELS[method]}"
+                        title += " · " + (LEGACY_DIFFUSION_LABELS if legacy else DIFFUSION_LABELS)[method]
                     add(direction, f"{segment}:{method}", title, [get_x(p.summary) for p in pulses],
                         [getter(p) if p.summary.step in selected and not p.summary.excluded else None for p in pulses],
                         [p.summary.step for p in pulses])
@@ -303,7 +313,7 @@ def collect_gitt(records, options):
 
     if options.replicate_statistics:
         if variants:
-            series.extend(_group_means(variants, options, warnings))
+            series.extend(_group_means(variants, options, warnings, legacy=legacy))
         if not any(trace.sd is not None for trace in series):
             warnings.append("No replicate statistics available for the selected groups and coordinates.")
         if view.metric == "diffusion" and view.diffusivity_statistics == "log10":

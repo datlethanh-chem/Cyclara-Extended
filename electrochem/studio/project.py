@@ -133,6 +133,13 @@ class Dataset(Model):
     plot_appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
     plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
+    @field_validator("gitt_parameters", mode="before")
+    @classmethod
+    def historical_gitt_equations(cls, value):
+        if isinstance(value, dict) and "diffusion_version" not in value:
+            return value | {"diffusion_version": "legacy"}
+        return value
+
 
 class MemberSettings(Model):
     enabled: bool = True
@@ -508,6 +515,10 @@ def signature(rec):
     gitt_params = rec.gitt_parameters
     # Keep historical figure fingerprints when no scientific point edits or exclusions are present.
     omit = {"quality"}
+    if gitt_params.diffusion_version == "legacy":
+        omit.add("diffusion_version")
+    if gitt_params.density_g_cm3 is None:
+        omit.add("density_g_cm3")
     if not gitt_params.point_overrides:
         omit.add("point_overrides")
     if not gitt_params.excluded_pulses:

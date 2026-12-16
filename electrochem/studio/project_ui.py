@@ -281,6 +281,17 @@ class ProjectUI:
         self._install(manifest, records, path, stamp, staging)
         self.remember(path)
         self.win._status(f"Opened project {path.name}")
+        studies = [manifest.comparison, *manifest.comparisons.values()]
+        for figure in manifest.figures.values():
+            if figure.comparison is not None:
+                studies.append(figure.comparison)
+            if figure.layout is not None:
+                studies.extend(panel.study for panel in figure.layout.panels)
+        legacy = project.GittParameters(diffusion_version="legacy")
+        if (any(rec.gitt_parameters.diffusion_version == "legacy" for rec in records)
+                and (manifest.active_workspace == "GITT" or any(study.plot in {"gitt", "gitt_comparison"} for study in studies)
+                     or any(rec.gitt_parameters.diffusion_version == "legacy" and rec.gitt_parameters != legacy for rec in records))):
+            self.win.toast.show_message("Legacy GITT diffusivity retained. Open GITT and choose Recalculate diffusivity…")
         if manifest.application_version != project.workflow.VERSION:
             self._fail("Project reanalysed", f"This project was saved by Cyclara {manifest.application_version}. "
                        "Results have been regenerated with the current version. Review scientific settings before export.")

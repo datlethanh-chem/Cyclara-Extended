@@ -23,7 +23,7 @@ from .comparison import (BASES, BRANCHES, CURVES, PLOTS, REPLICATE_PLOTS, TIME_P
                          ComparisonSettings, Member, collect, write_csv)
 from .comparison_setup import RateStageDialog, ReplicateDialog
 from .gitt_comparison import AXIS_LABELS, GRID_AXES, METRIC_LABELS, PLOT as GITT_COMPARISON, STATISTICS_LABELS, GittComparison, pulses_for
-from .gitt_data import DIFFUSION_METHODS
+from .gitt_data import DIFFUSION_METHODS, LEGACY_DIFFUSION_METHODS
 from .quantitative import write_rows
 from .polarisation import MODES
 from .strip import compress
@@ -898,7 +898,10 @@ class ComparisonView(QWidget):
         current = self.settings.gitt_comparison
         fields = []
         if current.metric == "diffusion":
-            fields.extend((("diffusion_method", "Diffusivity method", DIFFUSION_METHODS),
+            versions = {rec.gitt_parameters.diffusion_version for rec in self.records()
+                        if self.settings.members.get(rec.dataset_id) and self.settings.members[rec.dataset_id].enabled}
+            methods = LEGACY_DIFFUSION_METHODS if versions == {"legacy"} else DIFFUSION_METHODS
+            fields.extend((("diffusion_method", "Diffusivity method", methods),
                            ("diffusivity_statistics", "Replicate diffusivity statistics", STATISTICS_LABELS)))
         if current.horizontal in GRID_AXES:
             fields.extend((("grid_points", "Common grid points (blank for exact coordinates)", int),

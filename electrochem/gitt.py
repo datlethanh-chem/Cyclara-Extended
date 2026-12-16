@@ -1,7 +1,7 @@
-"""Notebook GITT conventions applied to Cyclara's SI measurement table."""
+"""GITT pulse analysis with versioned apparent chemical diffusivity."""
 from dataclasses import dataclass
 from functools import cached_property
-from math import isfinite, pi
+from math import isfinite, pi, sqrt
 from typing import Literal
 
 import numpy as np
@@ -11,6 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, mod
 F_MAH_PER_MOL = 96485.33212 / 3.6
 PointName = Literal["e1", "e2", "e3", "e4"]
 POINT_NAMES = ("e1", "e2", "e3", "e4")
+LEGACY_WARNING = ("Legacy GITT diffusivity uses superseded equations. Open GITT and choose "
+                  "Recalculate diffusivity… to apply the scientific correction.")
+GEOMETRY_REQUIRED = "D_app requires active-material mass, density and geometric electrode area."
 
 
 class Point(BaseModel):
@@ -45,6 +48,8 @@ class Parameters(BaseModel):
     reference_molar_mass: FiniteFloat | None = Field(default=None, gt=0)
     molar_volume: FiniteFloat | None = Field(default=None, gt=0)
     area_cm2: FiniteFloat | None = Field(default=None, gt=0)
+    density_g_cm3: FiniteFloat | None = Field(default=None, gt=0)
+    diffusion_version: Literal["legacy", "corrected"] = "corrected"
     ion: str | None = Field(default=None, min_length=1, max_length=24)
     initial_x: FiniteFloat | None = None
     electrons: FiniteFloat | None = Field(default=None, gt=0)
@@ -55,8 +60,10 @@ class Parameters(BaseModel):
 
     @property
     def diffusion_length_cm(self):
-        if all((self.mass_mg, self.molar_volume, self.molar_mass, self.area_cm2)):
+        if self.diffusion_version == "legacy" and all((self.mass_mg, self.molar_volume, self.molar_mass, self.area_cm2)):
             return self.mass_mg / 1000 * self.molar_volume / (self.molar_mass * self.area_cm2)
+        if self.diffusion_version == "corrected" and all((self.mass_mg, self.density_g_cm3, self.area_cm2)):
+            return self.mass_mg / 1000 / (self.density_g_cm3 * self.area_cm2)
         return None
 
 
@@ -106,6 +113,13 @@ class Summary:
     reason: str
     excluded: bool = False
     quality: str = ""
+    e0_row: int | None = None
+    e0_V: float | None = None
+    e0_step: int | None = None
+    pulse_duration_s: float | None = None
+    diffusion_length_cm: float | None = None
+    diffusion_version: str = "corrected"
+    diffusion_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -168,7 +182,8 @@ class Analysis:
     warnings: tuple[str, ...] = ()
 
     @cached_property
-    def preceding_equilibria(self):
+    def legacy_preceding_equilibria(self):
+        """Historical √t lookup, used only to reproduce older projects."""
         previous, acquisition = None, None
         references = []
         for pulse in self.pulses:
@@ -197,9 +212,13 @@ class SqrtFitSummary:
     delta_es_V: float | None = None
     length_cm: float | None = None
     sqrt_diffusion_cm2_s: float | None = None
-    original_diffusion_cm2_s: float | None = None
+    conventional_diffusion_cm2_s: float | None = None
+    legacy_notebook_diffusion_cm2_s: float | None = None
     fit_status: str = ""
     diffusion_status: str = ""
+    e0_row: int | None = None
+    pulse_duration_s: float | None = None
+    diffusion_version: str = "corrected"
 
 
 @dataclass(frozen=True)
@@ -226,18 +245,39 @@ def sqrt_fit_points(table, pulse, fit):
                  for row, predicted in zip(fit.rows, fit.predicted))
 
 
+def _apparent_diffusion(length, duration, delta_es, delta_et):
+    if duration is None or not isfinite(duration) or duration <= 0:
+        return None, "A measured pulse duration with a supported current interruption is required."
+    if delta_es is None:
+        return None, "Requires E4 and an initial or immediately preceding valid equilibrium (E0)."
+    if not delta_es:
+        return None, "The equilibrium potential change E4 − E0 is zero."
+    if not delta_et or not isfinite(delta_et):
+        return None, "The pulse potential change must be finite and nonzero."
+    if length is None or not isfinite(length) or length <= 0:
+        return None, GEOMETRY_REQUIRED
+    with np.errstate(over="ignore", invalid="ignore"):
+        value = float((4 / (pi * duration)) * np.square(length * np.float64(delta_es) / delta_et))
+    return (value, "") if isfinite(value) and value > 0 else (None, "The diffusivity is numerically unresolved.")
+
+
 def fit_sqrt_time(table, pulse, interval, length_cm, preceding=None):
-    """OLS on the measured pulse. ΔEs is Eeq(current) − Eeq(preceding valid step)."""
+    """Fit E = a + b√t, then use ΔEτ = b√τ for the measured full-pulse duration."""
     row = pulse.summary
     time = table.t[pulse.start:pulse.end + 1] - table.t[pulse.start]
     start, end = interval.start_s, float(time[-1]) if interval.end_s is None else interval.end_s
-    equilibrium = row.equilibrium_V
-    previous = preceding.equilibrium_V if preceding is not None else None
-    delta_es = equilibrium - previous if equilibrium is not None and previous is not None else None
+    legacy = row.diffusion_version == "legacy"
+    equilibrium = row.e4_V if not legacy and row.es_V is not None else row.equilibrium_V
+    previous = preceding.equilibrium_V if legacy and preceding is not None else row.e0_V
+    reference = preceding.step if legacy and preceding is not None else row.e0_step
+    delta_es = (equilibrium - previous if equilibrium is not None and previous is not None else None) if legacy else row.es_V
     summary = dict(step=row.step, direction=row.direction, fit_start_s=start, fit_end_s=end,
-                   reference_step=preceding.step if preceding is not None else None, previous_equilibrium_V=previous,
+                   reference_step=reference, previous_equilibrium_V=previous,
                    equilibrium_V=equilibrium, delta_es_V=delta_es, length_cm=length_cm,
-                   original_diffusion_cm2_s=row.diffusion_cm2_s)
+                   e0_row=preceding.e4_row if legacy and preceding is not None else row.e0_row,
+                   pulse_duration_s=row.pulse_duration_s, diffusion_version=row.diffusion_version,
+                   conventional_diffusion_cm2_s=None if legacy else row.diffusion_cm2_s,
+                   legacy_notebook_diffusion_cm2_s=row.diffusion_cm2_s if legacy else None)
 
     if row.excluded:
         return SqrtFit(SqrtFitSummary(**summary, fit_status="Pulse excluded from kinetic analysis.",
@@ -267,6 +307,9 @@ def fit_sqrt_time(table, pulse, interval, length_cm, preceding=None):
     diffusion, reason = None, ""
     if not slope or not isfinite(slope):
         reason = "The fitted slope must be finite and nonzero."
+    elif not legacy:
+        duration = row.pulse_duration_s
+        diffusion, reason = _apparent_diffusion(length_cm, duration, delta_es, slope * sqrt(duration) if duration else None)
     elif delta_es is None:
         reason = "Requires the current and preceding valid step's equilibrium potentials in this acquisition."
     elif not delta_es:
@@ -348,7 +391,7 @@ def quality_issues(table, pulse, sqrt_fit, thresholds):
         issues.append("One or more characteristic potentials are missing, unavailable or out of order.")
     if not row.excluded:
         if row.diffusion_cm2_s is None or row.diffusion_cm2_s <= 0:
-            issues.append("Original GITT diffusivity is missing or non-positive.")
+            issues.append(row.diffusion_status or "GITT diffusivity is missing or non-positive.")
         if sqrt_fit.sqrt_diffusion_cm2_s is None:
             issues.append(f"√t diffusivity unavailable. {sqrt_fit.diffusion_status}")
     return tuple(issues)
@@ -426,6 +469,7 @@ def analyse(table, params, charge_sign=None):
         return Analysis(warnings=("No GITT pulses exceed the current threshold.",))
     mass = params.mass_mg / 1000 if params.mass_mg else None
     length = params.diffusion_length_cm
+    legacy = params.diffusion_version == "legacy"
     reference_mass = params.reference_molar_mass or params.molar_mass
     ion = params.ion or "Na"
     content = (params.initial_x if all((mass, reference_mass, charge_sign))
@@ -494,14 +538,39 @@ def analyse(table, params, charge_sign=None):
         if excluded:
             reasons.append("Pulse excluded from kinetic analysis.")
         valid = usable and not clipped and not interrupted_tail and None not in voltage and not excluded
-        et = e1 - e2 if usable and not excluded and e1 is not None and e2 is not None else None
-        es = e3 - e4 if usable and not excluded and e3 is not None and e4 is not None else None
-        diffusion = None
-        if valid and length is not None and et:
-            value = (4 / (pi * params.duration_s)) * length**2 * (es / et)**2
-            diffusion = value if isfinite(value) else None
-        elif valid and et == 0:
-            reasons.append("Diffusion unavailable because E1 equals E2.")
+        e0 = e0_row = e0_step = duration = diffusion = None
+        diffusion_status = ""
+        equilibrium = e4 if usable and not clipped and not interrupted_tail and not excluded else None
+        et = e2 - e1 if usable and not excluded and e1 is not None and e2 is not None else None
+        if legacy:
+            et = -et if et is not None else None
+            es = e3 - e4 if usable and not excluded and e3 is not None and e4 is not None else None
+            if valid and length is not None and et:
+                value = (4 / (pi * params.duration_s)) * length**2 * (es / et)**2
+                diffusion = value if isfinite(value) else None
+            elif valid and et == 0:
+                reasons.append("Diffusion unavailable because E1 equals E2.")
+        else:
+            # Time to the first logged rest sample. A gap longer than the largest
+            # in-pulse sampling interval does not locate the current interruption.
+            if end_pulse < stop and len(time) > 1:
+                interruption = table.t[end_pulse] - time[-1]
+                elapsed = float(table.t[end_pulse] - time[0])
+                longest = np.diff(time).max()
+                if 0 <= interruption and (interruption <= longest or np.isclose(interruption, longest)) and elapsed > 0:
+                    duration = elapsed
+            relaxed = e4 if usable and duration is not None and not interrupted_tail and not excluded else None
+            if continuous and previous[1].equilibrium_V is not None:
+                prior = previous[1]
+                e0, e0_row, e0_step = prior.equilibrium_V, prior.e4_row, prior.step
+            elif (step == 1 and start > boundaries[block] and sign[start - 1] == 0
+                  and table.e is not None and isfinite(table.e[start - 1])):
+                e0, e0_row = float(table.e[start - 1]), original_row(table, start - 1)
+            es = relaxed - e0 if relaxed is not None and e0 is not None else None
+            if excluded:
+                diffusion_status = "Pulse excluded from kinetic analysis."
+            else:
+                diffusion, diffusion_status = _apparent_diffusion(length, duration, es, et)
         previous_e4 = previous[1].e4_V if continuous and previous[1].valid else None
         if valid and previous_e4 is not None:
             instantaneous, polarisation = e1 - previous_e4, e2 - previous_e4
@@ -513,22 +582,27 @@ def analyse(table, params, charge_sign=None):
                               "Pulse excluded from kinetic analysis." if excluded else
                               "Requires this pulse and the immediately preceding equilibrium in the same acquisition.")
         relaxation, fitted = _tail(table, end_pulse, stop, params, step, direction, interrupted_tail)
-        equilibrium = e4 if usable and not clipped and not interrupted_tail and not excluded else None
         summary = Summary(step, segment, direction, original_row(table, start), original_row(table, end_pulse - 1),
                           original_row(table, end_pulse) if stop > end_pulse else None,
                           original_row(table, stop - 1) if stop > end_pulse else None, current, params.duration_s,
                           detected, detected - params.duration_s if detected is not None else None,
                           *point_ids, *voltage, equilibrium, et, es, diffusion, increment, accumulated,
-                          ion, before, content, valid, " ".join(reasons), excluded)
+                          ion, before, content, valid, " ".join(reasons), excluded,
+                          e0_row=e0_row, e0_V=e0, e0_step=e0_step, pulse_duration_s=duration,
+                          diffusion_length_cm=length, diffusion_version=params.diffusion_version,
+                          diffusion_status=diffusion_status)
         previous = block, summary
         pulses.append(Pulse(start, end_pulse - 1, stop, points, fitted, summary, kinetic, relaxation, block))
         segment_rows.append(summary)
     energies.append(_energy(segment_rows))
     warnings = []
+    if legacy:
+        warnings.append(LEGACY_WARNING)
     if not charge_sign:
         warnings.append("Set the charge-current convention in Cell Info to label charge and discharge and calculate alkali content.")
     if length is None:
-        warnings.append("Diffusion requires mass, molar mass, molar volume and electrode area.")
+        warnings.append("Legacy diffusivity requires mass, molar mass, molar volume and electrode area."
+                        if legacy else GEOMETRY_REQUIRED)
     if mass is None:
         warnings.append("Specific capacity and energy require the active material mass.")
     if params.initial_x is None or reference_mass is None:

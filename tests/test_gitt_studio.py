@@ -1,8 +1,9 @@
+from json import dumps, loads
 from zipfile import ZipFile
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from openpyxl import load_workbook
 
 from electrochem.gitt import QualityThresholds
@@ -109,7 +110,7 @@ def test_sqrt_time_controls_cache_and_project_reopen(workspace, win, app, tmp_pa
     assert win.results.gitt_tables[-2].model_.rows[1]["reference_step"] == 1
 
     view.change(plot="diffusion", diffusion_method="both")
-    assert any("Original GITT" in trace.label for trace in view.data.series)
+    assert any("Conventional GITT" in trace.label for trace in view.data.series)
     assert any("√t fit" in trace.label for trace in view.data.series)
     view.inspect_sqrt(2)
     view.copy_xy(view.plot_tools.entries(view.plot))
@@ -199,3 +200,63 @@ def test_gitt_quality_edit_filter_undo_and_reopen(workspace, win, app, tmp_path)
     view.inspect(step)
     assert view.result.pulses[step - 1].summary.e4_row == e4
     assert view.result.pulses[step - 1].summary.increment_mAh_g == original_rows[step - 1].increment_mAh_g
+
+
+def test_legacy_diffusivity_project_requires_explicit_recalculation(workspace, win, app, tmp_path, monkeypatch):
+    control, messages = workspace
+    control.new()
+    sample = measurements()
+    rec = open_sample(win, app, tmp_path, sample)
+    view = win.gitt
+    legacy = rec.gitt_parameters.model_copy(update={"diffusion_version": "legacy", "density_g_cm3": None})
+    win.change_gitt_parameters(rec, legacy, "Use historical fixture")
+    view.change(plot="diffusion", diffusion_method="both")
+    old_value = 4 * .002**2 / (np.pi * 600)
+    np.testing.assert_allclose(view.result.pulses[0].summary.diffusion_cm2_s, old_value)
+    assert "Legacy" in view.data.ylabel and view.legacy_banner.isVisible()
+    assert view.data.gitt_sqrt_fits[0].sqrt_diffusion_cm2_s is None
+    legacy_fit = view.data.gitt_sqrt_fits[1]
+    np.testing.assert_allclose(legacy_fit.sqrt_diffusion_cm2_s,
+                               (4 / np.pi) * (.002 * .1 / legacy_fit.slope_V_sqrt_s)**2, atol=0)
+
+    saved = tmp_path / "versioned.cyclara"
+    old = tmp_path / "before_correction.cyclara"
+    assert control.save(saved), messages
+    with ZipFile(saved) as source, ZipFile(old, "w") as target:
+        for name in source.namelist():
+            contents = source.read(name)
+            if name == "project.json":
+                manifest = loads(contents)
+                for dataset in manifest["datasets"]:
+                    dataset["gitt_parameters"].pop("diffusion_version")
+                    dataset["gitt_parameters"].pop("density_g_cm3")
+                contents = dumps(manifest).encode()
+            target.writestr(name, contents)
+    assert control.open(old), messages
+    pump(app)
+    assert win.rec.gitt_parameters.diffusion_version == "legacy"
+    assert view.legacy_banner.isVisible()
+    np.testing.assert_allclose(view.result.pulses[0].summary.diffusion_cm2_s, old_value)
+    assert view.data.gitt_sqrt_fits[1] == legacy_fit
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Cancel)
+    view.recalculate_diffusion()
+    assert win.rec.gitt_parameters.diffusion_version == "legacy"
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    view.recalculate_diffusion()
+    assert win.rec.gitt_parameters.diffusion_version == "corrected"
+    assert win.rec.gitt_parameters.density_g_cm3 == 5.
+    assert not view.legacy_banner.isVisible()
+    assert "D_app" in view.data.ylabel and not any("Legacy" in curve.label for curve in view.data.series)
+    corrected = view.result.pulses[0].summary.diffusion_cm2_s
+    np.testing.assert_allclose(corrected, old_value * (.19 / .03)**2, atol=0)
+    np.testing.assert_array_equal(win.rec.loaded.tab.e, sample.e)
+    win.undo.undo()
+    np.testing.assert_allclose(view.result.pulses[0].summary.diffusion_cm2_s, old_value, atol=0)
+    win.undo.redo()
+    win.open_gitt_publication(view)
+    pump(app)
+    assert "D_app" in win.studio.editable_page().panels[0].ylabel
+    assert control.save(saved) and control.open(saved), messages
+    pump(app)
+    assert win.rec.gitt_parameters.diffusion_version == "corrected"

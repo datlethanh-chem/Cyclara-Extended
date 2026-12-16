@@ -4,13 +4,13 @@ from dataclasses import replace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSpinBox,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox,
                                QVBoxLayout, QWidget)
 
-from ..gitt import (FitInterval, Parameters, POINT_NAMES, original_row, point_candidates, quality_issues,
+from ..gitt import (FitInterval, LEGACY_WARNING, Parameters, POINT_NAMES, original_row, point_candidates, quality_issues,
                     sqrt_fit_points)
 from . import theme
-from .gitt_data import (AXES, DIFFUSION_METHODS, PLOTS, appearance_for, dataset_analysis, dataset_sqrt_fits,
+from .gitt_data import (AXES, DIFFUSION_METHODS, LEGACY_DIFFUSION_METHODS, PLOTS, appearance_for, dataset_analysis, dataset_sqrt_fits,
                         effective_parameters, plot_data)
 from .line_styles import qt_pen
 from .plot_controls import ReadableCombo, edit_fields
@@ -27,9 +27,12 @@ def edit_parameters(parent, rec):
     characteristics = tuple(field for key in POINT_NAMES for field in (
         (f"{key}_anchor", f"{key.upper()} anchor", {"start": "Region start", "end": "Region end"}),
         (f"{key}_offset", f"{key.upper()} rows inward from anchor", int)))
+    legacy = rec.gitt_parameters.diffusion_version == "legacy"
+    geometry = (("molar_volume", "Legacy molar volume (cm³/mol)", float),) if legacy else (
+        ("density_g_cm3", "Active material density (g/cm³)", float),)
     material = (
         ("mass_mg", "Active material mass (mg)", float), ("molar_mass", "Molar mass (g/mol)", float),
-        ("molar_volume", "Molar volume (cm³/mol)", float), ("area_cm2", "Electrode area (cm²)", float),
+        *geometry, ("area_cm2", "Geometric electrode area (cm²)", float),
         ("ion", "Alkali ion (Li, Na, K, …)", str), ("initial_x", "Initial alkali content", float),
         ("reference_molar_mass", "Alkali reference molar mass (g/mol)", float),
         ("electrons", "Electrons per ion", float),
@@ -93,6 +96,18 @@ class GittView(View):
         body = QVBoxLayout(self.body)
         body.setContentsMargins(0, 0, 0, 0)
         body.addLayout(top)
+        self.legacy_banner = QWidget()
+        legacy_row = QHBoxLayout(self.legacy_banner)
+        legacy_row.setContentsMargins(0, 0, 0, 0)
+        warning = QLabel("⚠ Legacy GITT diffusivity uses superseded equations.")
+        warning.setWordWrap(True)
+        warning.setToolTip(LEGACY_WARNING)
+        legacy_row.addWidget(warning, 1)
+        recalculate = QPushButton("Recalculate diffusivity…")
+        recalculate.clicked.connect(self.recalculate_diffusion)
+        legacy_row.addWidget(recalculate)
+        self.legacy_banner.hide()
+        body.addWidget(self.legacy_banner)
         body.addLayout(second)
         self.picker = ReadableCombo()
         self.axis = ReadableCombo()
@@ -353,6 +368,24 @@ class GittView(View):
         if self.rec is not None and (params := edit_parameters(self, self.rec)) is not None:
             self.parametersChanged.emit(self.rec, params, "Edit GITT parameters")
 
+    def recalculate_diffusion(self):
+        rec = self.rec
+        if rec is None or rec.gitt_parameters.diffusion_version != "legacy":
+            return
+        current = effective_parameters(rec)
+        density = current.density_g_cm3
+        if density is None and current.molar_mass is not None and current.molar_volume is not None:
+            density = current.molar_mass / current.molar_volume
+        geometry = (f"The existing material inputs give a density of {density:g} g/cm³."
+                    if density is not None else "Enter the active material density in GITT parameters to calculate D_app.")
+        if QMessageBox.question(self, "Recalculate legacy GITT diffusivity",
+                                "Apply the corrected equations to this dataset? This updates GITT, comparison and "
+                                f"figure results in the open project. The saved project changes when you save.\n\n{geometry}",
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        params = rec.gitt_parameters.model_copy(update={"diffusion_version": "corrected", "density_g_cm3": density})
+        self.parametersChanged.emit(rec, params, "Recalculate GITT diffusivity")
+
     def show_record(self, rec, selected, focus):
         if self.rec is not rec:
             self.local_display = None
@@ -382,6 +415,7 @@ class GittView(View):
         self._points.clear()
         self._drawn.clear()
         if self.rec is None or self.rec.loaded is None or self.rec.loaded.tab is None:
+            self.legacy_banner.hide()
             self.data, self.result = None, None
             self.set_empty("Open a measurement file to analyse GITT.")
             self.resultsChanged.emit(None)
@@ -389,6 +423,10 @@ class GittView(View):
             self._update_quality_table(())
             return
         table, result = dataset_analysis(self.rec)
+        legacy = self.rec.gitt_parameters.diffusion_version == "legacy"
+        self.legacy_banner.setVisible(legacy)
+        for key, label in (LEGACY_DIFFUSION_METHODS if legacy else DIFFUSION_METHODS).items():
+            self.diffusion_method.setItemText(self.diffusion_method.findData(key), label)
         display = self.display
         if result.pulses and display.pulse > len(result.pulses):
             display = display.model_copy(update={"pulse": len(result.pulses)})

@@ -39,6 +39,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 7.6 | GITT square-root-of-time fits | Fit selected pulse intervals and compare equilibrium-step diffusivity with the original GITT method. Persist shared intervals, pulse exceptions and publication figures. |
 | 7.7 | GITT quality control | Edit characteristic measurement rows, exclude pulses from kinetic analysis while retaining transferred charge, and review configurable quality flags. |
 | 7.8 | Multi-cell GITT comparison | Compare cached pulse results with independent ranges and branches, shared composition or potential grids, and explicit arithmetic or log-domain diffusivity statistics. |
+| 7.9 | GITT diffusivity correction | Use adjacent equilibrium potentials, measured pulse duration and active-material geometry. Preserve legacy project results until explicitly recalculated. See the [GITT user manual](docs/GITT_User_Manual.md). |
 | 8.1–8.4 | Research workflow automation | Analysis templates, batch processing, metadata editing, project recovery and report generation. |
 | 9.1–9.3 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, performance optimization, and a standalone installer. |
 

@@ -22,7 +22,7 @@ def measurements():
 
 
 def parameters():
-    return gitt.Parameters(mass_mg=10., molar_mass=100., molar_volume=20., area_cm2=1., initial_x=1.)
+    return gitt.Parameters(mass_mg=10., molar_mass=100., molar_volume=20., density_g_cm3=5., area_cm2=1., initial_x=1.)
 
 
 def sqrt_measurements():
@@ -40,17 +40,17 @@ def test_sqrt_fit_diffusivity_uses_preceding_equilibrium():
     analysis = gitt.analyse(table, params, charge_sign=1)
     first, second, third, _ = analysis.pulses
     bounds = gitt.FitInterval(start_s=150., end_s=450.)
-    fit = gitt.fit_sqrt_time(table, second, bounds, params.diffusion_length_cm, analysis.preceding_equilibria[1])
+    fit = gitt.fit_sqrt_time(table, second, bounds, params.diffusion_length_cm)
     row = fit.summary
     assert row.points == 3 and row.reference_step == 1
     assert row.slope_V_sqrt_s == pytest.approx(.01)
     assert row.intercept_V == pytest.approx(3.2)
     assert row.r_squared == pytest.approx(1.)
     assert row.delta_es_V == pytest.approx(.1)
-    assert row.sqrt_diffusion_cm2_s == pytest.approx(4 / np.pi * .002**2 * (.1 / .01)**2)
-    assert row.original_diffusion_cm2_s == second.summary.diffusion_cm2_s
+    assert row.sqrt_diffusion_cm2_s == pytest.approx(4 / np.pi * .002**2 * (.1 / (.01 * 600))**2)
+    assert row.conventional_diffusion_cm2_s == second.summary.diffusion_cm2_s
     np.testing.assert_allclose(fit.predicted, table.e[list(fit.rows)])
-    assert gitt.fit_sqrt_time(table, first, bounds, params.diffusion_length_cm).summary.sqrt_diffusion_cm2_s is None
+    assert gitt.fit_sqrt_time(table, first, bounds, params.diffusion_length_cm).summary.delta_es_V == pytest.approx(.19)
     outside = gitt.fit_sqrt_time(table, second, gitt.FitInterval(end_s=500.), params.diffusion_length_cm, first.summary)
     assert outside.summary.slope_V_sqrt_s is None and "outside" in outside.summary.fit_status
     excluded = exclude_voltage(table, {second.start + 1})
@@ -60,8 +60,9 @@ def test_sqrt_fit_diffusivity_uses_preceding_equilibrium():
     constant = gitt.fit_sqrt_time(flat, second, bounds, params.diffusion_length_cm, first.summary)
     assert constant.summary.slope_V_sqrt_s == 0.
     assert constant.summary.r_squared is None and constant.summary.sqrt_diffusion_cm2_s is None
-    reanalysed = gitt.analyse(excluded, params, charge_sign=1)
-    assert reanalysed.preceding_equilibria[third.summary.step - 1].step == 1
+    no_e4 = exclude_voltage(table, {second.summary.e4_row - 1})
+    reanalysed = gitt.analyse(no_e4, params, charge_sign=1)
+    assert reanalysed.pulses[third.summary.step - 1].summary.e0_V is None
 
 
 def test_notebook_equations_for_charge_discharge_and_relaxation():
@@ -73,7 +74,9 @@ def test_notebook_equations_for_charge_discharge_and_relaxation():
     assert row.valid and row.detected_s == 600.
     assert (row.e1_row, row.e2_row, row.e3_row, row.e4_row) == (3, 4, 6, 9)
     assert (row.e1_V, row.e2_V, row.e3_V, row.equilibrium_V) == pytest.approx((3.36, 3.39, 3.22, 3.19))
-    assert row.diffusion_cm2_s == pytest.approx(4 * .002**2 / (np.pi * 600))
+    assert row.e0_row == 1 and row.e0_V == 3.
+    assert row.et_V == pytest.approx(.03) and row.es_V == pytest.approx(.19)
+    assert row.diffusion_cm2_s == pytest.approx(4 * .002**2 / (np.pi * 600) * (.19 / .03)**2)
     assert second.kinetic.instantaneous_ohm == pytest.approx(270.)
     assert second.kinetic.polarisation_ohm == pytest.approx(300.)
     assert first.kinetic.instantaneous_ohm is None
@@ -133,7 +136,8 @@ def test_manual_characteristics_exclude_kinetics_but_preserve_charge():
     assert pulse.kinetic.instantaneous_ohm is None and fit.summary.sqrt_diffusion_cm2_s is None
     assert pulse.summary.e1_V == changed.summary.e1_V
     assert result.pulses[2].kinetic.instantaneous_ohm is None
-    assert result.preceding_equilibria[2] == first.summary
+    assert result.pulses[2].summary.e0_V is None
+    assert result.pulses[2].summary.diffusion_cm2_s is None
     assert result.energy[0].specific_energy_Wh_kg is None
     for before, after in zip(automatic.pulses, result.pulses):
         assert after.summary.increment_mAh_g == before.summary.increment_mAh_g
@@ -150,7 +154,32 @@ def test_quality_thresholds_flag_measurements_without_excluding():
     thresholds = gitt.QualityThresholds(duration_tolerance_pct=.1, min_relaxation_s=900.,
                                         max_tail_slope_mV_h=10., min_sqrt_r_squared=1.)
     issues = " ".join(gitt.quality_issues(table, pulse, fit.summary, thresholds))
-    for reason in ("Detected duration", "Measured relaxation", "relaxation-tail slope", "fit R²", "diffusivity unavailable"):
+    for reason in ("Detected duration", "Measured relaxation", "relaxation-tail slope", "fit R²"):
         assert reason in issues
     assert pulse.summary.valid and not pulse.summary.excluded
     assert pulse.summary.diffusion_cm2_s is not None
+
+
+def test_linear_pulse_matches_hand_calculated_diffusivity_and_measured_duration():
+    time = np.array([0., 10., 10., 35., 74., 110., 110., 150., 180., 210., 250., 280.])
+    current = np.array([0.] + [.001] * 5 + [0.] * 6)
+    pulse_voltage = 3.03 + .01 * np.sqrt(time[1:6] - time[1])
+    voltage = np.r_[3., pulse_voltage, [3.04, 3.025, 3.014, 3.01, 3.01, 3.01]]
+    table = replace(measurements(), t=time, i=current, e=voltage, ns=None, mode=None)
+    params = gitt.Parameters(mass_mg=10., density_g_cm3=5., area_cm2=2., duration_s=90.,
+                             e2=gitt.Point(anchor="end", offset=0))
+    pulse, = gitt.analyse(table, params, charge_sign=1).pulses
+    row = pulse.summary
+    fit = gitt.fit_sqrt_time(table, pulse, gitt.FitInterval(end_s=64.), params.diffusion_length_cm).summary
+    assert row.e0_V == 3. and row.e0_row == 1
+    assert (row.e1_V, row.e2_V, row.e3_V, row.e4_V) == pytest.approx((3.03, 3.13, 3.04, 3.01))
+    assert (row.es_V, row.et_V, params.diffusion_length_cm) == pytest.approx((.01, .1, .001))
+    assert row.pulse_duration_s == fit.pulse_duration_s == 100.
+    assert fit.slope_V_sqrt_s == pytest.approx(.01)
+    assert fit.fit_end_s == 64.
+    # 4(0.001 cm)²/(π·100 s) × (0.01 V/0.1 V)²
+    assert row.diffusion_cm2_s == pytest.approx(1.273239544735e-10, rel=1e-10, abs=0)
+    assert fit.sqrt_diffusion_cm2_s == pytest.approx(row.diffusion_cm2_s, rel=1e-10, abs=0)
+    interrupted = replace(table, t=np.r_[time[:6], time[6:] + 100])
+    pulse, = gitt.analyse(interrupted, params, charge_sign=1).pulses
+    assert pulse.summary.pulse_duration_s is None and pulse.summary.diffusion_cm2_s is None

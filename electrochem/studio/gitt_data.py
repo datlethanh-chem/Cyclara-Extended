@@ -14,7 +14,7 @@ PLOTS = {
     "raw": "Potential vs. time",
     "pulse": "Pulse and relaxation",
     "sqrt_time": "Potential vs. √t",
-    "diffusion": "Diffusion coefficient",
+    "diffusion": "Apparent chemical diffusivity (D_app)",
     "equilibrium": "Equilibrium potential",
     "instantaneous": "Instantaneous/apparent resistance",
     "polarisation": "Polarisation resistance",
@@ -22,10 +22,12 @@ PLOTS = {
 }
 AXES = {"step": "GITT step", "capacity": "Specific capacity", "equilibrium": "Equilibrium potential",
         "alkali": "Alkali content"}
-DIFFUSION_METHODS = {"original": "Original GITT method", "sqrt_time": "√t fitting method", "both": "Compare both methods"}
-DIFFUSION_LABELS = {"original": "Original GITT", "sqrt_time": "√t fit"}
+DIFFUSION_METHODS = {"original": "Conventional GITT", "sqrt_time": "√t fitting", "both": "Compare both methods"}
+DIFFUSION_LABELS = {"original": "Conventional GITT", "sqrt_time": "√t fit"}
+LEGACY_DIFFUSION_LABELS = {"original": "Legacy notebook", "sqrt_time": "Legacy √t fit"}
+LEGACY_DIFFUSION_METHODS = LEGACY_DIFFUSION_LABELS | {"both": "Compare legacy methods"}
 METRICS = {
-    "diffusion": ("Diffusion coefficient", "cm²/s", lambda pulse: pulse.summary.diffusion_cm2_s),
+    "diffusion": ("Apparent chemical diffusivity D_app", "cm²/s", lambda pulse: pulse.summary.diffusion_cm2_s),
     "equilibrium": ("Equilibrium potential", "V", lambda pulse: pulse.summary.equilibrium_V),
     "instantaneous": ("Instantaneous/apparent resistance", "Ω", lambda pulse: pulse.kinetic.instantaneous_ohm),
     "polarisation": ("Total pulse polarisation resistance", "Ω", lambda pulse: pulse.kinetic.polarisation_ohm),
@@ -108,13 +110,15 @@ def dataset_sqrt_fits(rec, display, steps):
     table, analysis = dataset_analysis(rec)
     cache = rec._gitt_cache[4]
     length = rec._gitt_cache[1][-1].diffusion_length_cm
+    legacy = rec.gitt_parameters.diffusion_version == "legacy"
     fits = {}
     for step in steps:
         pulse = analysis.pulses[step - 1]
         interval = display.interval_for(pulse)
         cached = cache.get(step)
         if cached is None or cached[0] != interval:
-            fit = gitt.fit_sqrt_time(table, pulse, interval, length, analysis.preceding_equilibria[step - 1])
+            reference = analysis.legacy_preceding_equilibria[step - 1] if legacy else None
+            fit = gitt.fit_sqrt_time(table, pulse, interval, length, reference)
             cached = cache[step] = interval, fit
         fits[step] = cached[1]
     return fits
@@ -131,6 +135,7 @@ def plot_data(rec, display, appearance=None):
     table, analysis = dataset_analysis(rec)
     appearance = appearance or appearance_for(rec, display)
     ions = effective_parameters(rec).ion
+    legacy = rec.gitt_parameters.diffusion_version == "legacy"
     series = []
 
     def add(target, label, track, x, y, numbers, *, branch="", color=None, marker="none", line="-", scope="row:"):
@@ -187,8 +192,11 @@ def plot_data(rec, display, appearance=None):
             r2 = "unavailable" if summary.r_squared is None else f"{summary.r_squared:.5g}"
             detail = (f"Slope {summary.slope_V_sqrt_s:.6g} V/√s · intercept {summary.intercept_V:.6g} V "
                       f"· R² {r2} · {summary.points} points")
+        warnings = (f"Fit interval {interval}. {detail}", summary.diffusion_status)
+        if legacy:
+            warnings += (gitt.LEGACY_WARNING,)
         return ComparisonData("gitt", "√t from pulse start", "√s", voltage_title, "V", tuple(series),
-                              (f"Fit interval {interval}. {detail}", summary.diffusion_status), appearance, exclusions,
+                              warnings, appearance, exclusions,
                               gitt_sqrt_fits=(summary,), gitt_sqrt_points=points)
 
     if display.plot == "pulse":
@@ -216,6 +224,8 @@ def plot_data(rec, display, appearance=None):
     kinetic = display.plot in {"instantaneous", "polarisation"}
     horizontal, x_unit, get_x = trend_axes(ions, kinetic)[display.axis]
     vertical, y_unit, _ = METRICS[display.plot]
+    if legacy and display.plot == "diffusion":
+        vertical = "Legacy diffusivity"
     groups = {}
     for pulse in analysis.pulses:
         row = pulse.summary
@@ -227,16 +237,17 @@ def plot_data(rec, display, appearance=None):
         for method, getter in methods:
             title = f"{branch.capitalize()} · segment {segment}"
             if method:
-                title += " · " + DIFFUSION_LABELS[method]
+                title += " · " + (LEGACY_DIFFUSION_LABELS if legacy else DIFFUSION_LABELS)[method]
             add(series, title, f"sqrt:{segment}" if method == "sqrt_time" else str(segment),
                 [get_x(pulse.summary) for pulse in pulses],
                 [None if pulse.summary.excluded else getter(pulse) for pulse in pulses],
                 [pulse.summary.step for pulse in pulses], color="#0072B2" if branch in {"charge", "positive"} else "#D55E00",
                 marker="square" if method == "sqrt_time" else "circle", line="--" if method == "sqrt_time" else "-", scope="")
     warnings = analysis.warnings
-    if fits:
-        warnings += ("√t method uses ΔEs = current equilibrium potential minus the preceding valid step's equilibrium potential.",
-                     "See √t fits for unavailable values.")
+    if display.plot == "diffusion":
+        if not legacy:
+            warnings += ("D_app uses E4 − E0 with an initial or immediately preceding valid equilibrium.",)
+        warnings += ("See GITT summary or √t fits for unavailable values.",)
     if not series:
         warnings += (f"No valid {vertical.lower()} values on the selected horizontal axis.",)
     if appearance.y.logarithmic and any(np.any(trace.y <= 0.) for trace in series):

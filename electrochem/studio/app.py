@@ -2425,6 +2425,8 @@ class MainWindow(QMainWindow):
             self._refresh_files()
         elif self.comparison.settings.plot == "gitt_comparison" and self.stack.currentWidget() is self.comparison:
             self.comparison.refresh(True)
+        elif self.project.active_figure is not None:
+            self.project.refresh_figure()
         self.project.changed()
 
     def open_gitt_publication(self, view):
