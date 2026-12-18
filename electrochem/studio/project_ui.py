@@ -25,6 +25,7 @@ class ProjectUI:
         self.saved_key = None
         self.comparisons = {}
         self.figures = {}
+        self.figure_inputs = {}
         self.publication_presets = {}
         self.notes = ""
         self.active_comparison = None
@@ -72,6 +73,8 @@ class ProjectUI:
                     label += " (inputs changed)"
                 menu = saved.addMenu(label.replace("&", "&&"))
                 menu.addAction("Open", lambda _=False, n=name: open_item(n))
+                if kind == "figure" and items()[name].frozen_inputs:
+                    menu.addAction("Refresh from updated datasets", lambda _=False, n=name: self.refresh_saved_figure(n))
                 menu.addAction("Rename…", lambda _=False, n=name: self.rename_dialog(kind, n))
                 menu.addAction("Duplicate…", lambda _=False, n=name: self.rename_dialog(kind, n, duplicate=True))
                 menu.addAction("Delete…", lambda _=False, n=name: self.delete_dialog(kind, n))
@@ -111,7 +114,8 @@ class ProjectUI:
     def _key(self):
         # Dirty tracking compares authored settings, so a worker completing does not dirty a project.
         return (
-            [(rec.dataset_id, rec.path, rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
+            [(rec.dataset_id, rec.path, rec.source_fingerprint, rec.update_source, rec.captured_measurements,
+              rec.display_label, rec.color, rec.default_color, rec.answers.to_dict(),
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
               rec.automatic_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
@@ -171,23 +175,26 @@ class ProjectUI:
         return chosen if chosen.suffix.lower() == project.SUFFIX else chosen.with_name(chosen.name + project.SUFFIX)
 
     def _manifest(self, staging):
-        datasets, files = [], []
-        for rec in self.win.records:
+        datasets, files, figure_inputs = [], [], {}
+        revisions = {revision for figure in self.figures.values() for revision in figure.frozen_inputs.values()}
+        records = [(None, rec) for rec in self.win.records] + [(key, self.figure_inputs[key]) for key in sorted(revisions)]
+        for revision, rec in records:
             if rec.source_fingerprint is None:
                 raise ValueError(f"Finish opening or close {rec.source_name} before saving the project.")
             reduced = rec.loaded.compact_seg is not None
+            captured = not reduced and (rec.captured_measurements or revision is not None)
             source, digest = rec.path, rec.source_fingerprint
-            if reduced:
+            if reduced or captured:
                 from .cycle_removal import write_measurements
 
-                source = staging / rec.dataset_id
+                source = staging / str(revision or rec.dataset_id)
                 write_measurements(source, rec.loaded)
                 with source.open("rb") as handle:
                     digest = file_digest(handle, "sha256").hexdigest()
             asset = project.Asset(name=rec.source_name, sha256=digest)
             files.append((asset, source))
             sidecar = None
-            if rec.loaded.header_source and rec.loaded.header_source != rec.source_name:
+            if not (reduced or captured) and rec.loaded.header_source and rec.loaded.header_source != rec.source_name:
                 sidecar = project.Asset(name=rec.loaded.header_source, sha256=rec.loaded.header_sha256)
                 files.append((sidecar, rec.path.with_name(sidecar.name)))
             profile = rec.import_mapping
@@ -196,8 +203,9 @@ class ProjectUI:
             run = rec.valid_run()
             review = ([project.IcaVoltageDecision(**asdict(point)) for point in run.ica_voltage_review()]
                       if run is not None else [])
-            datasets.append(project.Dataset(
+            dataset = project.Dataset(
                 dataset_id=UUID(rec.dataset_id), source=asset, sidecar=sidecar, mapping=mapping, reduced=reduced,
+                captured_measurements=captured, update_source=str(rec.update_source) if rec.update_source and revision is None else None,
                 display_label=rec.display_label, color=rec.color, default_color=rec.default_color,
                 answers=project.ScientificAnswers.model_validate(rec.answers.to_dict()),
                 differential=project.Processing.model_validate(asdict(rec.differential)), cycles=rec.cycles_spec,
@@ -214,10 +222,14 @@ class ProjectUI:
                 draft_automatic_voltage_exclusions=(sorted(rec.draft_automatic_voltage_exclusions)
                                                      if rec.draft_automatic_voltage_exclusions != rec.automatic_voltage_exclusions else None),
                 potential_column=run.tab.labels.get("potential") if run is not None else None,
-            ))
+            )
+            if revision is None:
+                datasets.append(dataset)
+            else:
+                figure_inputs[revision] = dataset
         active = UUID(self.win.rec.dataset_id) if self.win.rec else None
         return project.Manifest(datasets=datasets, comparison=self._live_study(), comparisons=self.comparisons,
-                                figures=self.figures, publication_presets=self.publication_presets,
+                                figures=self.figures, figure_inputs=figure_inputs, publication_presets=self.publication_presets,
                                 appearance=self._single_appearance(), figure_ticks=self._saved_ticks(),
                                 active_dataset=active, active_workspace=self._workspace(), notes=self.notes,
                                 active_comparison=self.active_comparison, active_figure=self.active_figure,
@@ -312,6 +324,7 @@ class ProjectUI:
         win.close_all_records(force=True)
         self.path, self.stamp, self.staging, self.enabled = path, stamp, staging, enabled
         self.comparisons, self.figures = manifest.comparisons, manifest.figures
+        self.figure_inputs = manifest._figure_records
         self.publication_presets = manifest.publication_presets
         self.notes, self.active_comparison = manifest.notes, manifest.active_comparison
         win.records[:] = records
@@ -414,6 +427,9 @@ class ProjectUI:
                                     size_mm=win.studio.saved_size())
         else:
             raise ValueError("The preview needs a current analysis before it can be saved.")
+        if active is not None and active.frozen_inputs:
+            figure = figure.model_copy(update={"frozen_inputs": {key: revision for key, revision in active.frozen_inputs.items()
+                                                                 if key in figure.dataset_ids()}})
         figure.scientific_inputs.update(self._signatures(figure))
         self.enabled = True
         self.figures[name] = figure
@@ -513,7 +529,7 @@ class ProjectUI:
         for item in listing.selectedItems():
             kind, name, value = sources[listing.row(item)]
             make = from_study if kind == "Comparison" else from_figure
-            entry = make(name, value, self.win.records)
+            entry = make(name, value, self.win.records if kind == "Comparison" else self.figure_records(value))
             (missing if entry is None else entries).append(name if entry is None else entry)
         if not entries:
             self._fail("Nothing to export", "The selected publications have no current results.")
@@ -662,9 +678,47 @@ class ProjectUI:
             self.enabled = True
             self.open_figure(name)
 
+    def figure_records(self, figure):
+        return [self.figure_inputs[figure.frozen_inputs[rec.dataset_id]] if rec.dataset_id in figure.frozen_inputs else rec
+                for rec in self.win.records]
+
+    def figure_record(self, rec):
+        figure = self.figures.get(self.active_figure)
+        if rec is not None and figure is not None and str(figure.dataset_id) == rec.dataset_id:
+            revision = figure.frozen_inputs.get(rec.dataset_id)
+            if revision is not None:
+                return self.figure_inputs[revision]
+        return rec
+
+    def pin_figures(self, dataset_id):
+        from uuid import uuid4
+        from .dataset_update import snapshot
+
+        revisions = {}
+        changes = {}
+        for name, figure in self.figures.items():
+            if dataset_id not in figure.dataset_ids() or dataset_id in figure.frozen_inputs:
+                continue
+            frozen = dict(figure.frozen_inputs)
+            for record in self.figure_records(figure):
+                key = record.dataset_id
+                if key in figure.dataset_ids() and key not in frozen and record.source_fingerprint is not None:
+                    if key not in revisions:
+                        revisions[key] = uuid4()
+                        self.figure_inputs[revisions[key]] = snapshot(record)
+                    frozen[key] = revisions[key]
+            changes[name] = (figure, figure.model_copy(update={"frozen_inputs": frozen}))
+        return changes
+
+    def refresh_saved_figure(self, name):
+        figure = self.figures[name].model_copy(update={"frozen_inputs": {}, "scientific_inputs": {}})
+        figure.scientific_inputs.update(self._signatures(figure))
+        self.figures[name] = figure
+        self.open_figure(name)
+
     def _signatures(self, figure):
-        return {key: project.signature(rec) for key in figure.dataset_ids()
-                if (rec := self.win.record_by_id(key)) is not None}
+        return {rec.dataset_id: project.signature(rec) for rec in self.figure_records(figure)
+                if rec.dataset_id in figure.dataset_ids()}
 
     def open_figure(self, name):
         win = self.win
@@ -679,6 +733,7 @@ class ProjectUI:
             if figure.dataset_id:
                 rec = win.record_by_id(str(figure.dataset_id))
                 win._refresh_files(select=rec)
+                win.studio.show_record(self.figure_record(rec))
                 win.studio.size_override = figure.size_mm
                 win.studio.cycle_override = tuple(figure.cycles)
                 win.studio.ticks[rec.dataset_id] = {key: key in figure.appearance.plots for key in project.workflow.FIGURE_NAMES}
@@ -696,6 +751,7 @@ class ProjectUI:
     def leave_figure(self):
         if self.active_figure is not None:
             studio = self.win.studio
+            figure = self.figures[self.active_figure]
             self.active_figure = None
             self._figure_key = None
             studio.annotation = ""
@@ -704,7 +760,7 @@ class ProjectUI:
             studio.figure_notice("")
             was_grid = studio.grid_page is not None
             studio.clear_grid()
-            if studio.comparison is not None or was_grid:
+            if studio.comparison is not None or was_grid or figure.frozen_inputs:
                 studio.show_record(self.win.rec)
             if self.base_appearance is not None:
                 studio.set_project_appearance(self.base_appearance)
@@ -721,15 +777,16 @@ class ProjectUI:
             return
         win = self.win
         figure = self.figures[self.active_figure]
+        records = self.figure_records(figure)
         signatures = self._signatures(figure)
         old = self._figure_key
-        key = (self.active_figure, tuple((k, id(win.record_by_id(k).valid_run()), signatures.get(k),
-                                          frozenset(win.record_by_id(k).plot_masks))
-                                         for k in sorted(figure.dataset_ids()) if win.record_by_id(k) is not None))
+        key = (self.active_figure, tuple((rec.dataset_id, id(rec.valid_run()), signatures.get(rec.dataset_id),
+                                         frozenset(rec.plot_masks))
+                                        for rec in records if rec.dataset_id in figure.dataset_ids()))
         if figure.comparison is not None and key != old:
             self._figure_key = key
             settings = figure.comparison.settings()
-            win.studio.show_comparison(collect(win.records, settings), settings, follow=False)
+            win.studio.show_comparison(collect(records, settings), settings, follow=False)
         elif figure.layout is not None and key != old:
             from .native_publication import native_differential
             from .publication import Page
@@ -737,14 +794,17 @@ class ProjectUI:
             self._figure_key = key
             panels = []
             for panel in figure.layout.panels:
-                data = collect(win.records, panel.study.settings())
+                data = collect(records, panel.study.settings())
                 panels.append(native_differential(data, panel.native_dq_units, panel.native_dq_orientation)
                               if panel.native_dq_units else data)
             win.studio.show_grid(Page(tuple(panels), tuple(p.label for p in figure.layout.panels),
                                       figure.layout.options, panel_ids=tuple(p.panel_id for p in figure.layout.panels)))
         changed = signatures != figure.scientific_inputs
-        win.studio.figure_notice("Scientific inputs changed. Preview regenerates from current results. Save the figure again to acknowledge the change."
-                                 if changed else "")
+        if figure.frozen_inputs:
+            win.studio.figure_notice("This figure uses its saved dataset revisions. Choose Refresh from updated datasets in Project → Figures to refresh it.")
+        else:
+            win.studio.figure_notice("Scientific inputs changed. Preview regenerates from current results. Save the figure again to acknowledge the change."
+                                     if changed else "")
         if changed and figure.dataset_id and win.rec and not win.rec.current:
             win.studio.invalidate_scientific_preview()
 

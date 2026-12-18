@@ -275,6 +275,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     gitt_parameters: GittParameters = field(default_factory=GittParameters, kw_only=True)
     gitt_display: GittDisplay = field(default_factory=GittDisplay, kw_only=True)
     _gitt_cache: tuple | None = field(default=None, init=False, repr=False)
+    update_source: Path | None = field(default=None, kw_only=True)
+    captured_measurements: bool = field(default=False, kw_only=True)
 
     @property
     def source_name(self) -> str:

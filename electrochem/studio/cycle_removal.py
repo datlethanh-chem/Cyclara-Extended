@@ -68,13 +68,16 @@ def write_measurements(path, loaded):
     columns = [name for name in COLUMNS if name != "paused" and getattr(tab, name) is not None]
     separate = {name: values for name, values in tab.potentials.items() if values is not tab.e}
     aliases = [name for name in tab.potentials if name not in separate]
-    header = dict(version=1, rows=tab.n, fields=columns, potentials=list(separate), aliases=aliases,
+    header = dict(version=1 if seg is not None else 2, rows=tab.n, fields=columns, potentials=list(separate), aliases=aliases,
                   paused=tab.paused.tolist() if tab.paused is not None else None,
                   table={key: getattr(tab, key) for key in ("source_name", "source_sha256", "format", "columns", "labels", "header")},
-                  meta=loaded.meta, mps_mass=loaded.mps_mass, convention=seg.convention,
-                  reasons=seg.edges.reason, included=seg.edges.boundary_included,
-                  branches=[asdict(branch) for branch in seg.branches],
-                  pairs=[(pair.index, pair.charge.index if pair.charge else None,
+                  meta=loaded.meta, mps_mass=loaded.mps_mass)
+    if seg is None:
+        header.update(header_sha256=loaded.header_sha256, invalid_rows=tab.invalid_rows)
+    else:
+        header.update(convention=seg.convention, reasons=seg.edges.reason, included=seg.edges.boundary_included,
+                      branches=[asdict(branch) for branch in seg.branches],
+                      pairs=[(pair.index, pair.charge.index if pair.charge else None,
                           pair.discharge.index if pair.discharge else None, pair.complete, pair.native_cycle, pair.note)
                          for pair in seg.pairs])
     raw = json.dumps(header, ensure_ascii=False, default=str).encode("utf-8") + b"\n"
@@ -84,7 +87,8 @@ def write_measurements(path, loaded):
         file.write(raw)
         for column in (*(getattr(tab, key) for key in columns), *separate.values()):
             np.asarray(column, dtype="<f8").tofile(file)
-        np.asarray(seg.edges.supported, dtype=np.uint8).tofile(file)
+        if seg is not None:
+            np.asarray(seg.edges.supported, dtype=np.uint8).tofile(file)
 
 
 def read_measurements(path, source_name):
@@ -97,15 +101,17 @@ def read_measurements(path, source_name):
             header = json.loads(raw)
             n, fields, potentials = header["rows"], header["fields"], header["potentials"]
             names = [*potentials, *header["aliases"]]
-            if (header["version"] != 1 or type(n) is not int or n < 1 or not {"t", "i", "source_rows"} <= set(fields) or
+            reduced = header["version"] == 1
+            required = {"t", "i", "source_rows"} if reduced else {"t"}
+            if (header["version"] not in (1, 2) or type(n) is not int or n < 1 or not required <= set(fields) or
                     set(fields) - set(COLUMNS) or len(set(fields)) != len(fields) or
                     len(set(names)) != len(names) or len(names) > 1024 or ("e" not in fields and header["aliases"]) or
-                    len(raw) + n * 8 * (len(fields) + len(potentials)) + n - 1 != path.stat().st_size):
+                    len(raw) + n * 8 * (len(fields) + len(potentials)) + (n - 1 if reduced else 0) != path.stat().st_size):
                 raise ValueError("Invalid reduced measurement columns")
             columns = {key: np.fromfile(file, dtype="<f8", count=n) for key in fields}
             values = {key: np.fromfile(file, dtype="<f8", count=n) for key in potentials}
             values.update({key: columns["e"] for key in header["aliases"]})
-            supported = np.fromfile(file, dtype=np.uint8, count=n - 1).astype(bool)
+            supported = np.fromfile(file, dtype=np.uint8, count=n - 1).astype(bool) if reduced else None
         paused = header.get("paused")
         if paused is not None:
             if any(type(row) is not int or not 0 <= row < n for row in paused):
@@ -113,11 +119,19 @@ def read_measurements(path, source_name):
             columns["paused"] = np.asarray(paused, dtype=int)
         elif "paused" in columns:
             columns["paused"] = np.flatnonzero(columns["paused"])
-        original_rows = columns["source_rows"]
-        row_numbers = original_rows.astype(np.int64)
-        if not np.array_equal(row_numbers, original_rows) or row_numbers[0] < 0 or np.any(np.diff(row_numbers) <= 0):
-            raise ValueError("Invalid original measurement row numbers")
-        columns["source_rows"] = row_numbers
+        if (original_rows := columns.get("source_rows")) is not None:
+            row_numbers = original_rows.astype(np.int64)
+            if not np.array_equal(row_numbers, original_rows) or row_numbers[0] < 0 or np.any(np.diff(row_numbers) <= 0):
+                raise ValueError("Invalid original measurement row numbers")
+            columns["source_rows"] = row_numbers
+        if header["table"]["source_name"] != source_name:
+            raise ValueError("Invalid measurement source name")
+        table = Table(**header["table"], **{key: columns.get(key) for key in COLUMNS},
+                      potentials=values, invalid_rows=header.get("invalid_rows", {}))
+        mass = header["mps_mass"]
+        if not reduced:
+            return Loaded(path, table, header["meta"], None, header_sha256=header.get("header_sha256"),
+                          mps_mass=tuple(mass) if mass else None)
         branches = [Branch(**branch) for branch in header["branches"]]
         by_id = {branch.index: branch for branch in branches}
         pairs = [Pair(index, by_id[charge] if charge is not None else None,
@@ -130,12 +144,9 @@ def read_measurements(path, source_name):
                 any(before.end >= after.start for before, after in zip(branches, branches[1:])) or
                 any(not 0 <= row < n - 1 for row in (*reasons, *included)) or
                 any(pair.index <= 0 or (pair.charge is None and pair.discharge is None) for pair in pairs) or
-                any(before.index >= after.index for before, after in zip(pairs, pairs[1:])) or
-                header["table"]["source_name"] != source_name):
+                any(before.index >= after.index for before, after in zip(pairs, pairs[1:]))):
             raise ValueError("Invalid reduced measurement cycle or row references")
         seg = Segmentation(Edge(supported, reasons, included), branches, pairs, header["convention"])
-        table = Table(**header["table"], **{key: columns.get(key) for key in COLUMNS}, potentials=values)
-        mass = header["mps_mass"]
         return Loaded(path, table, header["meta"], None, mps_mass=tuple(mass) if mass else None, compact_seg=seg)
     except (AttributeError, IndexError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Invalid reduced measurement payload") from exc

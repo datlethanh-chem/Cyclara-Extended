@@ -132,6 +132,47 @@ class GittParametersCommand(QUndoCommand):
         self.win.gitt_configuration_changed()
 
 
+class DatasetUpdateCommand(QUndoCommand):
+    def __init__(self, win, rec, replacement):
+        super().__init__("Update dataset")
+        from .dataset_update import snapshot
+
+        self.win, self.dataset_id = win, rec.dataset_id
+        self.before, self.after = snapshot(rec), replacement
+        self.before.captured_measurements = True
+        self.figures = win.project.pin_figures(rec.dataset_id)
+
+    def redo(self):
+        self.apply(self.after, 1)
+
+    def undo(self):
+        self.apply(self.before, 0)
+
+    def apply(self, value, direction):
+        from .dataset_update import UPDATE_FIELDS
+
+        win = self.win
+        rec = win.record_by_id(self.dataset_id)
+        if rec is None:
+            self.setObsolete(True)
+            return
+        for name in UPDATE_FIELDS:
+            setattr(rec, name, getattr(value, name))
+        rec._analysis_revision += 1
+        rec._analysis_job = None
+        rec.analysing = False
+        rec.analysis_error = None
+        rec.run.selected = rec.selected_cycles()
+        for name, pair in self.figures.items():
+            if win.project.figures.get(name) is pair[1 - direction]:
+                win.project.figures[name] = pair[direction]
+        win.project.enabled = True
+        win._sync_busy()
+        win._refresh_files()
+        win._show_record()
+        win._status(f"{'Updated' if direction else 'Restored previous data for'} {rec.label}")
+
+
 # ------------------------------------------------------------------ small pieces
 def app_icon() -> QIcon:
     """The app icon at every size the platforms ask for, from the bundled renders."""
@@ -1430,7 +1471,8 @@ class MainWindow(QMainWindow):
         recs = []
         defaults = self._cell_defaults()
         for p in new:
-            rec = Record(p, answers=Answers(**defaults), default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)])
+            rec = Record(p, answers=Answers(**defaults), default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)],
+                         update_source=p.resolve())
             self._next_color += 1
             self.records.append(rec)
             recs.append(rec)
@@ -2086,7 +2128,7 @@ class MainWindow(QMainWindow):
         for v in self.views:
             v.show_record(rec, sel, rec.focus_cycle)
         if self.studio.comparison is None and self.studio.grid_page is None:
-            self.studio.show_record(rec)
+            self.studio.show_record(self.project.figure_record(rec))
         self.results.show_record(rec)
         if self.results.currentIndex() == self.results.polarisation_tab:
             next(view.polarisation for view in self.views if isinstance(view, VoltageView)).update_results()
@@ -2315,7 +2357,7 @@ class MainWindow(QMainWindow):
     def _strip_selection(self, sel):
         if not self.rec:
             return
-        self.rec.cycles_spec = compress(sel)
+        self.rec.cycles_spec = ":" if sel and set(sel) == set(self.rec.available_cycles()) else compress(sel)
         self.rec._cycles_explicit = True
         self._show_cycle_expression(self.rec)
         self._selection_changed()
@@ -2328,6 +2370,8 @@ class MainWindow(QMainWindow):
         rec = self.rec
         if not rec or not rec.run:
             return
+        if spec.strip().casefold() == "all":
+            spec = ":"
         missing = []
         sel = parse_cycles(spec, rec.available_cycles(), missing)
         if not sel:
@@ -2338,7 +2382,7 @@ class MainWindow(QMainWindow):
             av = rec.available_cycles()
             self._status(f"Not in this file, left out: {', '.join(missing[:6])}{'…' if len(missing) > 6 else ''} "
                          f"(cycles {av[0]} to {av[-1]})")
-        rec.cycles_spec = compress(sel)
+        rec.cycles_spec = ":" if spec.strip() == ":" else compress(sel)
         rec._cycles_explicit = True
         self.strip.set_selection(sel, rec.focus_cycle if rec.focus_cycle in sel else sel[0])
         rec.focus_cycle = self.strip.focus
@@ -2378,7 +2422,7 @@ class MainWindow(QMainWindow):
             rec.run.selected = sel
         self.inspector.show_record(rec, rec.focus_cycle)
         if self.stack.currentWidget() is self.studio and self.studio.comparison is None and self.studio.grid_page is None:
-            self.studio.show_record(rec)
+            self.studio.show_record(self.project.figure_record(rec))
 
     # ---------------------------------------------------------------- views
     def show_view(self, k, *, comparison_figure=False):
@@ -2408,7 +2452,7 @@ class MainWindow(QMainWindow):
         else:
             self._panels()
             if self.stack.currentWidget() is self.studio and self.rec:
-                self.studio.show_record(self.rec)
+                self.studio.show_record(self.project.figure_record(self.rec))
         self._update_chrome()
         self._sync_modes()
         self.project.changed()
@@ -2923,6 +2967,60 @@ class MainWindow(QMainWindow):
             if color.isValid():
                 self.set_dataset_presentation(rec.dataset_id, color=color.name())
 
+    def update_dataset(self, rec, *, choose_file=False):
+        from .dataset_update import prepare_update, revision, snapshot
+
+        if rec.valid_run() is None or rec.analysing:
+            return
+        source = rec.update_source
+        if choose_file:
+            filename, _ = QFileDialog.getOpenFileName(self, "Choose an updated measurement file",
+                                                      str(source or rec.path))
+            if not filename:
+                return
+            source = Path(filename)
+        if source is None or not source.is_file():
+            QMessageBox.warning(self, "Measurement source unavailable",
+                                "Use Update from another file… to choose the experimental source.")
+            return
+        source = source.resolve()
+        if any(other is not rec and source in (other.update_source, other.path.resolve()) for other in self.records):
+            QMessageBox.warning(self, "Measurement source already open", "This source belongs to another open dataset.")
+            return
+        token = revision(rec)
+        self._status(f"Checking updated measurements for {rec.label}…")
+        worker.start(worker.Job((rec, token), prepare_update, snapshot(rec), source),
+                     done=self._dataset_update_ready, failed=self._dataset_update_failed)
+
+    def _dataset_update_current(self, token):
+        from .dataset_update import revision
+
+        rec, before = token
+        return rec in self.records and not rec.analysing and revision(rec) == before
+
+    def _dataset_update_ready(self, token, update):
+        if not self._dataset_update_current(token):
+            self._status("The dataset changed while checking the replacement. Start the update again.")
+            return
+        dialog = QMessageBox(QMessageBox.Question if update.prefix else QMessageBox.Warning, "Update dataset",
+                             update.preview(), QMessageBox.Cancel, self)
+        dialog.setTextFormat(Qt.PlainText)
+        if update.losses:
+            dialog.setDetailedText(update.loss_details())
+        apply = dialog.addButton("Update dataset" if update.prefix else "Replace dataset", QMessageBox.AcceptRole)
+        dialog.setDefaultButton(QMessageBox.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() is apply and self._dataset_update_current(token):
+            self.undo.push(DatasetUpdateCommand(self, token[0], update.candidate))
+        else:
+            self._status("Dataset update cancelled.")
+
+    def _dataset_update_failed(self, token, message, traceback):
+        self._log_error(traceback)
+        if self._dataset_update_current(token):
+            self._status("Dataset update failed.")
+            QMessageBox.warning(self, "Dataset update failed", message)
+
     def _file_menu(self, pos):
         item = self.files.itemAt(pos)
         if not item:
@@ -2930,6 +3028,9 @@ class MainWindow(QMainWindow):
         rec = self.records[self.files.row(item)]
         menu = styled_menu(QMenu(self))
         menu.addAction("Show in folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(rec.path.parent))))
+        can_update = rec.valid_run() is not None and not rec.analysing and rec.loaded.compact_seg is None
+        menu.addAction("Update dataset…", lambda: self.update_dataset(rec)).setEnabled(can_update)
+        menu.addAction("Update from another file…", lambda: self.update_dataset(rec, choose_file=True)).setEnabled(can_update)
         menu.addAction("Rename dataset…", lambda: self._rename_dataset(rec))
         menu.addAction("Choose dataset color…", lambda: self._choose_dataset_color(rec))
         if rec.color:

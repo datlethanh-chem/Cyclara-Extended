@@ -1,4 +1,4 @@
-"""Version 1 of the portable Cyclara Studio project archive."""
+"""Versioned portable Cyclara Studio project archives."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator, model_validator
 
 from ..composition import Composition, ProfileAxes
 from ..gitt import Parameters as GittParameters
@@ -102,6 +102,8 @@ class IcaVoltageDecision(Model):
 
 
 class Dataset(Model):
+    captured_measurements: bool = False
+    update_source: str | None = Field(default=None, max_length=4096)
     dataset_id: UUID
     source: Asset
     sidecar: Asset | None = None
@@ -260,6 +262,7 @@ class Figure(Model):
     annotation: str = Field(default="", max_length=1000)
     size_mm: tuple[Annotated[float, Field(gt=0, le=1000)], Annotated[float, Field(gt=0, le=1000)]] | None = None
     scientific_inputs: dict[str, Digest] = Field(default_factory=dict)
+    frozen_inputs: dict[str, UUID] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def one_source(self):
@@ -278,12 +281,14 @@ class Figure(Model):
 
 
 class Manifest(Model):
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 2
     application_version: str = workflow.VERSION
     datasets: list[Dataset] = Field(default_factory=list)
     comparison: Study = Field(default_factory=Study)
     comparisons: dict[str, Study] = Field(default_factory=dict)
     figures: dict[str, Figure] = Field(default_factory=dict)
+    figure_inputs: dict[UUID, Dataset] = Field(default_factory=dict)
+    _figure_records: dict[UUID, Record] = PrivateAttr(default_factory=dict)
     publication_presets: dict[str, StylePreset] = Field(default_factory=dict)
     appearance: Appearance = Field(default_factory=Appearance)
     figure_ticks: dict[str, dict[str, bool]] = Field(default_factory=dict)
@@ -300,9 +305,11 @@ class Manifest(Model):
         ids = {str(item.dataset_id) for item in self.datasets}
         if len(ids) != len(self.datasets) or (self.active_dataset is not None and str(self.active_dataset) not in ids):
             raise ValueError("Invalid dataset identifiers or active dataset")
-        for dataset in self.datasets:
-            if dataset.reduced and dataset.sidecar is not None:
-                raise ValueError("A reduced dataset cannot include an original sidecar")
+        for dataset in (*self.datasets, *self.figure_inputs.values()):
+            if (dataset.reduced or dataset.captured_measurements) and dataset.sidecar is not None:
+                raise ValueError("A captured measurement table cannot include an original sidecar")
+            if dataset.reduced and dataset.captured_measurements:
+                raise ValueError("A captured dataset cannot be both reduced and complete")
             if dataset.sidecar and dataset.sidecar.name.casefold() == dataset.source.name.casefold():
                 raise ValueError("Source and sidecar filenames collide")
         studies = [self.comparison, *self.comparisons.values()]
@@ -310,6 +317,10 @@ class Manifest(Model):
             edges = figure.dataset_ids()
             if edges - ids or set(figure.scientific_inputs) - edges:
                 raise ValueError("A figure references a missing dataset")
+            for key, revision in figure.frozen_inputs.items():
+                snapshot = self.figure_inputs.get(revision)
+                if key not in edges or snapshot is None or str(snapshot.dataset_id) != key:
+                    raise ValueError("A figure references a missing or mismatched dataset revision")
             if figure.comparison_name is not None and figure.comparison_name not in self.comparisons:
                 raise ValueError("A figure references a missing comparison")
         if any(set(study.members) - ids for study in studies) or set(self.figure_ticks) - ids:
@@ -336,7 +347,7 @@ def _member(digest):
 
 
 def _assets(manifest):
-    for dataset in manifest.datasets:
+    for dataset in (*manifest.datasets, *manifest.figure_inputs.values()):
         yield dataset.source
         if dataset.sidecar is not None:
             yield dataset.sidecar
@@ -430,24 +441,27 @@ def load_archive(path: Path):
         with ZipFile(path) as archive:
             manifest = _read_manifest(archive)
             records = []
-            for dataset in manifest.datasets:
-                directory = Path(staging.name) / str(dataset.dataset_id)
-                directory.mkdir()
+            inputs = [(None, dataset) for dataset in manifest.datasets] + list(manifest.figure_inputs.items())
+            for revision, dataset in inputs:
+                directory = Path(staging.name) / ("datasets" if revision is None else "figures") / str(revision or dataset.dataset_id)
+                directory.mkdir(parents=True)
+                compact = dataset.reduced or dataset.captured_measurements
                 for asset in (dataset.source, dataset.sidecar):
                     if asset is not None:
                         name = _member(asset.sha256)
-                        filename = "retained.cyclara-table" if dataset.reduced else asset.name
+                        filename = "retained.cyclara-table" if compact else asset.name
                         with archive.open(name) as source, (directory / filename).open("xb") as dest:
                             _copy_verified(source, dest, asset.sha256, archive.getinfo(name).file_size)
                 source = directory / dataset.source.name
                 try:
-                    if dataset.reduced:
+                    if compact:
                         from .cycle_removal import read_measurements
 
                         loaded = read_measurements(directory / "retained.cyclara-table", dataset.source.name)
                     else:
                         loaded = workflow.open_file(source, profile=dataset.mapping)
-                    if loaded.tab is None or (not dataset.reduced and loaded.tab.source_sha256 != dataset.source.sha256):
+                    if (loaded.tab is None or (not compact and loaded.tab.source_sha256 != dataset.source.sha256)
+                            or (loaded.compact_seg is not None) != dataset.reduced):
                         raise ValueError("Could not reproduce the saved import")
                     expected_sidecar = dataset.sidecar.name if dataset.sidecar is not None else None
                     found_sidecar = loaded.header_source if loaded.header_source != source.name else None
@@ -458,7 +472,8 @@ def load_archive(path: Path):
                                  answers=Answers(**dataset.answers.model_dump()), cycles_spec=dataset.cycles,
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"), composition=dataset.composition,
-                                 profile_axes=dataset.profile_axes)
+                                 profile_axes=dataset.profile_axes, captured_measurements=dataset.captured_measurements,
+                                 update_source=Path(dataset.update_source) if dataset.update_source else None)
                     rec.peak_tracking = dataset.peak_tracking
                     rec.capacity_regions = dataset.capacity_regions
                     rec.polarisation = dataset.polarisation
@@ -490,7 +505,10 @@ def load_archive(path: Path):
                     if (rec.run and dataset.potential_column is not None
                             and rec.run.tab.labels.get("potential") != dataset.potential_column):
                         raise ValueError("The resolved voltage or potential column changed")
-                    records.append(rec)
+                    if revision is None:
+                        records.append(rec)
+                    else:
+                        manifest._figure_records[revision] = rec
                 except (ValueError, OSError, RuntimeError) as exc:
                     raise ValueError(f"{dataset.source.name}: {exc}") from exc
         return manifest, records, staging
