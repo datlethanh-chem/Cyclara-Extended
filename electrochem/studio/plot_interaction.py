@@ -37,7 +37,12 @@ def nearest_plot_point(plot, scene, items=None, *, max_pixels=np.inf):
         dx, dy = map(abs, box.viewPixelSize())
         if not dx or not dy:
             continue
-        indices = np.flatnonzero((x >= area.left()) & (x <= area.right()) & (y >= area.top()) & (y <= area.bottom()))
+        visible = (x >= area.left()) & (x <= area.right()) & (y >= area.top()) & (y <= area.bottom())
+        if isinstance(item, pg.PlotDataItem) and item.opts["pen"] is None:
+            symbols = item.scatter.data["symbol"]
+            if symbols.shape == x.shape and np.ndim(item.opts["symbol"]):
+                visible &= symbols != None  # noqa: E711 - elementwise check for intentionally omitted markers
+        indices = np.flatnonzero(visible)
         if indices.size:
             distances = ((x[indices] - cursor.x()) / dx) ** 2 + ((y[indices] - cursor.y()) / dy) ** 2
             index = int(np.argmin(distances))

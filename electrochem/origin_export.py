@@ -239,9 +239,22 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
     else:
         template = ""
 
-    def exported_notes(panel):
-        return [note.model_dump() | {"text": _origin_text(note.text), "origin_line": origin_line(note.line)}
-                for note in panel.appearance.annotations if note.visible]
+    def exported_notes(panel, index):
+        arrows = axes.get(index, {}).get("annotation_arrows", {})
+        notes = []
+        for i, note in enumerate(panel.appearance.annotations):
+            if not note.visible:
+                continue
+            values = note.model_dump() | {"text": _origin_text(note.text), "origin_line": origin_line(note.line)}
+            if note.kind == "arrow":
+                if note.line != "none":
+                    values.update(arrows.get(i, {"segments": [[note.x, note.y, note.end, note.end_y]]}))
+                elif note.text:
+                    values["kind"] = "text"
+                else:
+                    continue
+            notes.append(values)
+        return notes
 
     def add(a, b=None):
         data = panels[a]
@@ -254,7 +267,7 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                  "legend_layout": data.appearance.legend_layout.model_dump(), "title": _origin_text(data.appearance.title),
                  "title_style": data.appearance.title_style.model_dump(),
                  "notes": list(dict.fromkeys(note for entry in entries for note in entry.warnings)),
-                 "annotations": exported_notes(data) + [
+                 "annotations": exported_notes(data, a) + [
                      note | {"text": _origin_text(note.get("text", ""))}
                      for note in axes.get(a, {}).get("differential_guides", ())
                  ],
@@ -293,7 +306,7 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
         graph["y"] = axis_config(data, "y", a)
         if b is not None:
             graph["right"] = axis_config(panels[b], "y", b)
-            graph["right_annotations"] = exported_notes(panels[b])
+            graph["right_annotations"] = exported_notes(panels[b], b)
         if data.secondary is not None:
             top_name, forward, _ = secondary_mapping(data.secondary, data.profile_axes.mode)
             top = axis_config(data, "top", a)
@@ -1081,6 +1094,12 @@ def custom_graph(graph):
                 lt(primary, f"draw -n {line} -w {note['width']} -l {coords};")
                 if color := rgb(note.get("color")):
                     lt(primary, f"{line}.color={color};")
+                if note.get("origin_line") is not None:
+                    lt(primary, f"{line}.style={note['origin_line']};")
+            if note.get("text"):
+                lt(primary, f'label -s -n {name} "{safe_text(note["text"])}";',
+                   f"{name}.x={note['x']};", f"{name}.y={note['y']};")
+                font(primary, name, note.get("style", {}))
         elif note["kind"] in {"horizontal", "vertical"} and note.get("line") != "none":
             direction, key = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             lt(primary, f"draw -n {name} -l -{direction} {note[key]};")

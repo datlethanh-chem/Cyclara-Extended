@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import numpy as np
-from PySide6.QtCore import QPointF, QTimer, Qt
+from PySide6.QtCore import QPoint, QPointF, QTimer, Qt
 from PySide6.QtTest import QTest
 
 import plateau_cell
@@ -112,15 +112,14 @@ def test_cleaning_zoom_draws_and_selects_every_visible_measurement(workspace, wi
     selection = view.table.selectionModel().selectedRows()
     assert list(view.model.ids[index.row()] for index in selection) == [row]
 
-    view.rectangle_tool.click()
-    assert view.rectangle is not None
-    # Range-triggered marker updates keep editing state and select the unsampled overview row.
     view.graph.setXRange(x[row - 3], x[row + 3], padding=0)
     pump(app)
-    assert view.rectangle is not None
-    view.rectangle.setPos((x[row] - .01, y[row] - .01))
-    view.rectangle.setSize((.02, .02))
+    from test_cleaning_interaction import drag_rectangle
+
+    center = view.graph.mapFromScene(box.mapViewToScene(QPointF(x[row], y[row])))
     view.rectangle_tool.click()
+    drag_rectangle(view, center + QPoint(-8, -8), center + QPoint(8, 8))
+    assert view.rectangle is not None
     assert row in view.selected
 
 

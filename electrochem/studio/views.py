@@ -291,6 +291,9 @@ class View(QWidget):
     def _hover(self, w, pos):
         if self.interaction.mode != "inspect":
             return
+        if inspect := getattr(w, "_cyclara_inspect", None):
+            self.readout.setText(inspect(pos) or " ")
+            return
         pi = w.getPlotItem()
         vb = pi.getViewBox()
         if not vb.sceneBoundingRect().contains(pos):

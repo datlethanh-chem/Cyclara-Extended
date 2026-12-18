@@ -277,7 +277,7 @@ def click_targets(fig):
         box = axis.bbox
         lines = []
         for line in axis.lines:
-            if line.get_gid() is None or not line.get_visible():
+            if not line.get_gid() or line.get_gid().startswith("annotation:") or not line.get_visible():
                 continue
             path = line.get_transform().transform_path(line.get_path())
             # Use the same display simplification as Matplotlib, then bound hit-test data.
@@ -301,6 +301,19 @@ def click_targets(fig):
         texts = [(kind, key, tuple(artist.get_window_extent(renderer).extents / np.tile(scale, 2)),
                   _text_values(artist)) for artist, kind, key in artists
                  if artist.get_visible() and artist.get_text()]
+        for artist in (*axis.lines, *axis.patches):
+            gid = artist.get_gid() or ""
+            if not gid.startswith("annotation:") or not artist.get_visible():
+                continue
+            if artist in axis.lines and artist.get_linestyle() == "None":
+                continue
+            bounds = Bbox.intersection(artist.get_window_extent(renderer).padded(6), box)
+            if bounds is not None:
+                effective = {}
+                if points := getattr(artist, "_cyclara_endpoints", None):
+                    effective["segment"] = (axis.transData.transform(points) / scale).tolist()
+                texts.append(("annotation", int(gid.split(":")[1]),
+                              tuple(bounds.extents / np.tile(scale, 2)), effective))
         for artist in (*axis.texts, *axis.patches):
             gid = artist.get_gid() or ""
             if not gid.startswith("differential-guide:"):
@@ -399,13 +412,15 @@ def origin_appearance(fig):
         guide_prefix = "differential-guide:"
         inverse = axis.transData.inverted()
         notes = []
+        arrows = {}
         for label in axis.texts:
             if (label.get_gid() or "").startswith(guide_prefix):
                 x, y = inverse.transform(label.get_transform().transform(label.get_position()))
                 text = _text_values(label)
                 notes.append({"kind": "text", "x": x, "y": y, "text": text.pop("text"), "style": text})
         for arrow in axis.patches:
-            if (arrow.get_gid() or "").startswith(guide_prefix):
+            gid = arrow.get_gid() or ""
+            if gid.startswith(guide_prefix) or getattr(arrow, "_cyclara_endpoints", None):
                 from matplotlib.colors import to_hex
 
                 # Export editable line segments using the final arrow geometry, including the head.
@@ -416,10 +431,16 @@ def origin_appearance(fig):
                     segments.extend([float(x1), float(y1), float(x2), float(y2)]
                                     for (x1, y1), (x2, y2) in zip(vertices, vertices[1:])
                                     if (x1, y1) != (x2, y2) and np.isfinite([x1, y1, x2, y2]).all())
-                notes.append({"kind": "arrow", "segments": segments, "width": arrow.get_linewidth(),
-                              "color": to_hex(arrow.get_edgecolor())})
+                geometry = {"kind": "arrow", "segments": segments, "width": arrow.get_linewidth(),
+                            "color": to_hex(arrow.get_edgecolor())}
+                if gid.startswith(guide_prefix):
+                    notes.append(geometry)
+                else:
+                    arrows[int(gid.split(":")[1])] = geometry
         if notes:
             style["differential_guides"] = notes
+        if arrows:
+            style["annotation_arrows"] = arrows
         if legends and legends[0].get_visible():
             bbox = legends[0].get_window_extent(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
             style["legend_anchor"] = (float(bbox.x0), float(bbox.y1))

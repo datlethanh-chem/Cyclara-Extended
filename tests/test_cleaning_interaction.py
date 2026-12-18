@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import matplotlib.pyplot as plt
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QPointF, QTimer, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialogButtonBox, QDoubleSpinBox, QPushButton
 
@@ -20,6 +20,17 @@ from electrochem.studio.model import DifferentialSettings
 from electrochem.studio.plot_interaction import PlotInteraction
 from electrochem.studio.views import ProfilesView
 from test_studio import app, pump, win
+
+
+def drag_rectangle(view, start, end):
+    viewport = view.graph.viewport()
+    QTest.mouseMove(viewport, start)
+    QTest.mousePress(viewport, Qt.LeftButton, pos=start)
+    QTest.qWait(30)
+    QTest.mouseMove(viewport, (start + end) / 2)
+    QTest.qWait(30)
+    QTest.mouseMove(viewport, end)
+    QTest.mouseRelease(viewport, Qt.LeftButton, pos=end)
 
 
 def test_retained_profile_preserves_real_interruptions():
@@ -106,21 +117,33 @@ def test_automatic_cleaning_and_rectangle_preserve_manual_state(win, app, tmp_pa
         assert view.auto_exclude.isChecked() and rec.draft_automatic_voltage_exclusions == {flagged}
 
         x, y = view._axes()
-        view.rectangle_tool.click()
-        assert view.rectangle is not None and view.rectangle_tool.isChecked()
         chosen = flagged - 5
-        view.rectangle.setPos((x[chosen] - .001, y[chosen] - .01))
-        view.rectangle.setSize((.002, .02))
+        view.graph.setXRange(x[chosen - 10], x[chosen + 10], padding=0)
+        view.graph.setYRange(y[chosen] - .1, y[chosen] + .1, padding=0)
+        pump(app)
+        center = view.graph.mapFromScene(view.plot_box.mapViewToScene(QPointF(x[chosen], y[chosen])))
+        corner, opposite = QPoint(25, -25), QPoint(-25, 25)
         view.rectangle_tool.click()
-        assert chosen in view.selected and not view.rectangle_tool.isChecked()
+        assert view.rectangle is None and view.rectangle_tool.isChecked()
+        drag_rectangle(view, center + corner, center + opposite)
+        assert view.rectangle is not None
+        assert chosen in view.selected and len(view.rectangle.getHandles()) == 4
+        initial = view.selected.copy()
+        drag_rectangle(view, center, center + QPoint(40, 0))
+        assert view.selected != initial
+        rect = view.rectangle
+        size = tuple(rect.size())
+        handle = view.graph.mapFromScene(rect.getHandles()[0].scenePos())
+        drag_rectangle(view, handle, handle + QPoint(22, -15))
+        assert tuple(rect.size()) != size
         assert {int(view.model.ids[index.row()]) for index in view.table.selectionModel().selectedRows()} == view.selected
-        view.rectangle_tool.click()
+        assert rec.draft_voltage_exclusions == {manual, flagged}
         view.graph.setFocus()
         QTest.keyClick(view.graph, Qt.Key_Escape)
-        assert view.rectangle is None and not view.selected
+        assert view.rectangle is None and not view.selected and not view.rectangle_tool.isChecked()
         view.rectangle_tool.click()
         next(button for button in view.findChildren(QPushButton) if button.text() == "Clear selection").click()
-        assert view.rectangle is None and not view.rectangle_tool.isChecked()
+        assert view.rectangle is None and not view.selected and not view.rectangle_tool.isChecked()
 
         view.tolerance.setValue(.725)
         view.tolerance.editingFinished.emit()

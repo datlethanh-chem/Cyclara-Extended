@@ -231,8 +231,11 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
         widget.setObjectName(name)
         baselines[name] = read, read()
         (forms[name] if tabs else form).addRow(label, widget)
-    def changes():
-        return {key: read() for key, read in readers.items() if baselines[key][0]() != baselines[key][1]}
+    def changes(*, reset=False):
+        delta = {key: read() for key, read in readers.items() if baselines[key][0]() != baselines[key][1]}
+        if reset:
+            baselines.update({key: (read, read()) for key, (read, _) in baselines.items()})
+        return delta
 
     return body, changes
 

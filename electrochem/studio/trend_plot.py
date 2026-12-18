@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout
 from ..cycling import cycle_capacity
 from . import theme
 from .plot_edit import CurveOptions
+from .plot_interaction import nearest_plot_point
 
 _VISIBLE = CurveOptions()
 
@@ -26,6 +27,8 @@ class TrendPlot:
             bar.addWidget(box)
         bar.addStretch(1)
         p = self.plot = owner.new_plot(cycles_x=True, source=primary)
+        p._cyclara_inspect = self.inspect
+        self.cycles = {}
         layout.addWidget(p, 1)
         self.right = pg.ViewBox(enableMenu=False)
         p._trend_right_view = self.right
@@ -66,7 +69,8 @@ class TrendPlot:
         owner.plot_tools.traces.pop(plot, None)
         owner._points = []
         owner._drawn = []
-        self.inspectable = []
+        self.cycles = {}
+        owner.readout.setText(" ")
         rec = owner.rec
         if rec is None or rec.run is None:
             return
@@ -96,6 +100,8 @@ class TrendPlot:
         x = np.array([row.cycle for row in rows], float)
         y = {key: np.asarray([get(row, key) for row in rows], dtype=float)
              for key in ("charge", "discharge", "secondary")}
+        self.cycles = {row.cycle: index for index, row in enumerate(rows)}
+        self.values = y
         branch = {"charge": "charge", "discharge": "discharge", "secondary": ""}
         kind = {"charge": self.primary, "discharge": self.primary, "secondary": self.secondary}
         active = {key: self.boxes[key].isChecked() and (key == "secondary" or self.boxes["primary"].isChecked())
@@ -128,24 +134,33 @@ class TrendPlot:
             else:
                 plot.addItem(item)
             item.setVisible(active[key])
-            if active[key]:
-                self.inspectable.append((target, x, y[key], label))
         owner.set_note(["Select a quantity to plot."] if not any(active.values()) else [])
 
-
     def inspect(self, scene):
-        if not self.plot.getViewBox().sceneBoundingRect().contains(scene):
-            return
-        best = None
-        for target, x, y, label in self.inspectable:
-            point = target.mapSceneToView(scene)
-            dx, dy = map(abs, target.viewPixelSize())
-            if dx <= 0 or dy <= 0:
-                continue
-            with np.errstate(invalid="ignore"):
-                distance = np.where(np.isfinite(y), ((x - point.x()) / dx) ** 2 + ((y - point.y()) / dy) ** 2, np.inf)
-            index = int(np.argmin(distance))
-            if distance[index] < (best[0] if best else 144.):
-                best = distance[index], f"Cycle {int(x[index])}: {label} {y[index]:.5g}"
-        if best:
-            self.owner.readout.setText(best[1])
+        tools = self.owner.plot_tools
+        items = {item: trace for trace in tools.traces.get(self.plot, {}).values()
+                 for item in (trace.item, getattr(trace.item, "_cyclara_bar", None)) if item is not None}
+        match = nearest_plot_point(self.plot, scene, items, max_pixels=18)
+        if match is None:
+            return None
+        item, point = match
+        target = item.getViewBox()
+        x = target.mapSceneToView(point).x()
+        cycle = round(10 ** x if target.state["logMode"][0] else x)
+        if cycle not in self.cycles:
+            return None
+        trace = items[item]
+        index = self.cycles[cycle]
+        if self.primary == "capacity":
+            from .views import capacity_unit
+
+            unit = capacity_unit(self.owner.rec.run.settings)
+            quantities = (("charge", "Charge capacity", unit), ("discharge", "Discharge capacity", unit),
+                          ("secondary", "Coulombic efficiency", "%"))
+        else:
+            quantities = (("charge", "Charge potential", "V"), ("discharge", "Discharge potential", "V"),
+                          ("secondary", "Voltage hysteresis", "V"))
+        readings = [f"{label} {values[index]:.5g} {unit}" for key, label, unit in quantities
+                    if np.isfinite((values := self.values[key])[index])]
+        return " · ".join((self.owner.rec.label, f"Cycle {cycle}",
+                           tools.options(trace).label or trace.label, *readings))

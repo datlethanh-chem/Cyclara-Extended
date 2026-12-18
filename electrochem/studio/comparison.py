@@ -795,6 +795,8 @@ def _finite_tick(value):
 
 
 def draw_annotations(ax, notes):
+    from matplotlib.patches import FancyArrowPatch
+
     xlim, ylim = ax.get_xlim(), ax.get_ylim()
     for index, note in enumerate(notes):
         if not note.visible:
@@ -807,14 +809,31 @@ def draw_annotations(ax, notes):
             if note.text:
                 text = ax.annotate("", (note.x, .97) if vertical else (.97, note.y),
                                    xycoords=("data", "axes fraction") if vertical else ("axes fraction", "data"),
-                                   ha="right", va="bottom", gid=f"annotation:{index}")
+                                   ha="right", va="bottom", clip_on=True, gid=f"annotation:{index}")
+                text.set_in_layout(False)
+                decorate(text, note.text, **note.style.model_dump())
+        elif note.kind == "arrow":
+            points = ((note.x, note.y), (note.end, note.end_y))
+            if (ax.get_xscale() == "log" and min(note.x, note.end) <= 0
+                    or ax.get_yscale() == "log" and min(note.y, note.end_y) <= 0):
+                continue
+            head = {"filled": "-|>", "open": "->", "line": "-"}[note.arrow_style]
+            arrow = FancyArrowPatch(*points, transform=ax.transData, arrowstyle=head, mutation_scale=10,
+                                    shrinkA=0, shrinkB=0, color=note.color or "gray",
+                                    linewidth=note.width, linestyle=mpl_line(note.line), gid=f"annotation:{index}")
+            arrow._cyclara_endpoints = points
+            ax.add_artist(arrow)
+            if note.text:
+                text = ax.text(note.x, note.y, note.text, clip_on=True, gid=f"annotation:{index}")
+                text.set_in_layout(False)
                 decorate(text, note.text, **note.style.model_dump())
         elif note.kind in {"x-range", "y-range"}:
             vertical = note.kind == "x-range"
             (ax.axvspan if vertical else ax.axhspan)(note.x if vertical else note.y, note.end,
                                                      color="gray", alpha=0.2, gid=f"annotation:{index}")
         else:
-            label = ax.text(note.x, note.y, note.text, gid=f"annotation:{index}")
+            label = ax.text(note.x, note.y, note.text, clip_on=True, gid=f"annotation:{index}")
+            label.set_in_layout(False)
             decorate(label, note.text, **note.style.model_dump())
     ax.set_xlim(xlim)
     ax.set_ylim(ylim)

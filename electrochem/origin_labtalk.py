@@ -233,6 +233,10 @@ def _annotations(graph, notes):
                 yield f"draw -n {line} -w {note['width']} -l {coords};"
                 if note.get("color"):
                     yield f"{line}.color={_color(note['color'])};"
+                if note.get("origin_line") is not None:
+                    yield f"{line}.style={note['origin_line']};"
+            if note.get("text"):
+                yield from _note(name, note["text"], f"-a {note['x']} {note['y']}", note.get("style", {}))
         elif note["kind"] in {"horizontal", "vertical"} and (stroke := origin_line(note.get("line", "--"))) is not None:
             side, coord = ("h", "y") if note["kind"] == "horizontal" else ("v", "x")
             yield f"draw -n {name} -a 2 -d {stroke} -w {note['width']} -l -{side} {note[coord]};"

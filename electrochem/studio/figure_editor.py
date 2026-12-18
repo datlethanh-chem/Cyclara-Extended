@@ -1,11 +1,12 @@
 """Appearance-only controls for the publication preview."""
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QInputDialog, QMenu, QMessageBox, QRubberBand
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QLabel, QLineEdit, QInputDialog,
+                               QMenu, QMessageBox, QRubberBand, QVBoxLayout)
 
 from .legend_item import drag_zone, legend_cursor
-from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
-                            edit_fields)
+from .plot_controls import ANNOTATION_FIELDS, TEXT_FIELDS, edit_fields, field_panel
+from .reference_lines import LINE_FIELDS, update_note
 from .plot_clipboard import figure_columns
 from .plot_edit import (Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend,
                         curve_effective, legend_groups, legend_visibility, orient_differential)
@@ -13,6 +14,8 @@ from .publication import PageOptions, StylePreset
 
 
 class FigureEditor(QObject):
+    annotationMoved = Signal(int, int, dict)
+
     def __init__(self, studio):
         super().__init__(studio)
         self.studio = studio
@@ -23,6 +26,8 @@ class FigureEditor(QObject):
         self.legend_press = None
         self.legend_outline = QRubberBand(QRubberBand.Rectangle, studio.sheet)
         self.legend_outline.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.annotation_outline = QRubberBand(QRubberBand.Rectangle, studio.sheet)
+        self.annotation_outline.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.legend_handle = QLabel(studio.sheet)
         self.legend_handle.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.legend_handle.setStyleSheet("background: #6484ac; border: 1px solid white")
@@ -35,7 +40,8 @@ class FigureEditor(QObject):
         menu = QMenu(self.studio)
         guide_hit = text_hit is not None and text_hit[0] == "differential_guide"
         if text_hit is not None and not guide_hit:
-            menu.addAction("Edit this text…", lambda: self.edit_text_hit(panel, *text_hit))
+            menu.addAction("Edit annotation…" if text_hit[0] == "annotation" else "Edit this text…",
+                           lambda: self.edit_text_hit(panel, *text_hit))
             if text_hit[0] == "annotation":
                 menu.addAction("Hide annotation", lambda: self.annotation_change(panel, text_hit[1], visible=False))
                 menu.addAction("Delete annotation", lambda: self.annotation_change(panel, text_hit[1], delete=True))
@@ -73,6 +79,7 @@ class FigureEditor(QObject):
         menu.addSeparator()
         notes = menu.addMenu("Annotations")
         notes.addAction("Add annotation…", lambda: self.annotate(panel))
+        notes.addAction("Add arrow…", lambda: self.annotate(panel, kind="arrow"))
         notes.addAction("Edit or delete annotation…", lambda: self.manage_annotations(panel))
         notes.addAction("Panel label…", lambda: self.edit_text_hit(panel, "panel_label", None, {}))
         notes.addAction("Clear annotations", lambda: self.change(panel, annotations=[]))
@@ -144,6 +151,9 @@ class FigureEditor(QObject):
             box = self.legend_at(pos)
             zone = drag_zone(box[1], pos) if box else None
             if kind == QEvent.MouseMove:
+                if self.drag is not None and self.drag[0][1] == "annotation":
+                    self.preview_annotation_drag(pos)
+                    return True
                 preview = self.dragged_legend(pos) if self.legend_drag else box[1] if box else None
                 self.outline(preview)
                 if self.legend_drag:
@@ -202,6 +212,7 @@ class FigureEditor(QObject):
         if event.type() == QEvent.MouseButtonRelease and self.drag is not None:
             hit, start = self.drag
             self.drag = None
+            self.annotation_outline.hide()
             if (event.position() - start).manhattanLength() > 4:
                 if hit[1] == "differential_guide":
                     self.move_differential_guide(hit[0], hit[2], start, event.position())
@@ -331,12 +342,39 @@ class FigureEditor(QObject):
                     legend_layout=style.legend_layout.model_copy(update={"hidden": sorted(hidden)}))
 
     def text_at(self, pos):
-        (x, y), _ = self.position(pos)
+        (x, y), size = self.position(pos)
         for index, _, _, texts, _ in reversed(self.targets):
             for kind, key, (left, bottom, right, top), appearance in reversed(texts):
                 if left <= x <= right and bottom <= y <= top:
+                    if segment := appearance.get("segment"):
+                        start, end = np.asarray(segment) * size
+                        delta = end - start
+                        cursor = np.array([x, y]) * size - start
+                        fraction = np.clip(cursor @ delta / max(1., delta @ delta), 0., 1.)
+                        if np.linalg.norm(cursor - fraction * delta) > 7:
+                            continue
                     return index, kind, key, appearance
         return None
+
+    def preview_annotation_drag(self, pos):
+        (index, _, slot, _), start = self.drag
+        page = self.studio.editable_page()
+        if page is None or index >= len(page.panels) or slot >= len(page.panels[index].appearance.annotations):
+            return
+        kind = page.panels[index].appearance.annotations[slot].kind
+        dx, dy = pos.x() - start.x(), pos.y() - start.y()
+        (_, _), size = self.position(pos)
+        boxes = [bounds for i, _, _, texts, _ in self.targets if i == index
+                 for name, key, bounds, _ in texts if name == "annotation" and key == slot]
+        if not boxes:
+            return
+        left, bottom, right, top = np.asarray(boxes).reshape(-1, 4).T
+        lo = QPoint(round(min(left) * size[0] + 1), round((1 - max(top)) * size[1] + 1))
+        hi = QPoint(round(max(right) * size[0] + 1), round((1 - min(bottom)) * size[1] + 1))
+        delta = QPoint(0 if kind in {"horizontal", "y-range"} else dx,
+                       0 if kind in {"vertical", "x-range"} else dy)
+        self.annotation_outline.setGeometry(QRect(lo + delta, hi + delta))
+        self.annotation_outline.show()
 
     def at(self, pos):
         (x, y), size = self.position(pos)
@@ -518,27 +556,100 @@ class FigureEditor(QObject):
             self.apply(index, app.model_copy(update=change))
 
     def annotate(self, index, slot=None, effective=None, kind="text"):
-        if (chosen := self.panel(index)) is not None:
-            index, data = chosen
-            notes = list(data.appearance.annotations)
-            axes = self.axis_values(index, "x"), self.axis_values(index, "y")
-            x, y = (sum(item.get("limits", (0., 0.))) / 2 for item in axes)
-            note = notes[slot] if slot is not None else Annotation(kind=kind, x=x, y=y)
-            native = note.model_dump()
-            native.pop("style")
-            values = native | note.style.model_dump()
-            def validate(changes):
-                return Annotation.model_validate(native | {k: v for k, v in changes.items() if k in native}
-                                                | {"style": note.style.model_dump() |
-                                                   {k: v for k, v in changes.items() if k not in native}})
-            result = edit_fields(self.studio, "Figure annotation", (*ANNOTATION_FIELDS, *TEXT_FIELDS), values,
-                                 validate, effective=effective or {}, changed_only=True)
-            if result is not None:
+        if (chosen := self.panel(index)) is None:
+            return
+        index, data = chosen
+
+        def target():
+            return self.studio.current, id(self.studio.rec), id(self.studio.comparison), id(self.studio.grid_page)
+
+        initial = target()
+        if (existing := self.studio.findChild(QDialog, "figure-annotation")) and existing.isVisible():
+            existing.close()
+        axes = self.axis_values(index, "x"), self.axis_values(index, "y")
+
+        def position(axis, fraction):
+            low, high = axis.get("limits", (0., 1.))
+            return low * (high / low) ** fraction if axis.get("scale") == "log" else low + (high - low) * fraction
+
+        note = data.appearance.annotations[slot] if slot is not None else Annotation(
+            kind=kind, x=position(axes[0], .5), y=position(axes[1], .5),
+            end=position(axes[0], .65), end_y=position(axes[1], .65))
+        dialog = QDialog(self.studio)
+        dialog.setObjectName("figure-annotation")
+        dialog.setWindowTitle("Figure annotation")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        kinds = ANNOTATION_FIELDS[0][2] | {"arrow": "Arrow"}
+        geometry = (("kind", "Type", kinds), *ANNOTATION_FIELDS[1:3],
+                    ("end", "End X / range end", float), ("end_y", "End Y", float), *ANNOTATION_FIELDS[4:])
+        stroke = (*LINE_FIELDS, ("arrow_style", "Arrowhead", {"filled": "Filled", "open": "Open", "line": "None"}))
+        text = tuple((f"text_{key}", label, field) for key, label, field in TEXT_FIELDS)
+        fields = (*geometry, *stroke, *text)
+        values = note.model_dump() | {f"text_{key}": val for key, val in note.style.model_dump().items()}
+        text_style = (axes[0].get("text_style", {}) | (effective or {})
+                      | {key: value for key, value in note.style.model_dump().items() if value not in ("", None)})
+        panel, read = field_panel(dialog, fields, values,
+                                  effective={"color": note.color or "#808080"} |
+                                  {f"text_{key}": val for key, val in text_style.items() if key in Typography.model_fields},
+                                  tabs={"Position and text": [key for key, *_ in geometry],
+                                        "Line and arrow": [key for key, *_ in stroke],
+                                        "Typography": [key for key, *_ in text]})
+        layout.addWidget(panel)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Apply)
+        layout.addWidget(buttons)
+
+        def submit(close):
+            nonlocal slot
+            page = self.studio.editable_page() if target() == initial else None
+            if page is None or index >= len(page.panels):
+                dialog.reject()
+                return
+            notes = page.panels[index].appearance.annotations
+            if slot is not None and slot >= len(notes):
+                dialog.reject()
+                return
+            current = note if slot is None else notes[slot]
+            try:
+                delta = read()
+                style = {key.removeprefix("text_"): delta.pop(key) for key in list(delta) if key.startswith("text_")}
+                updated = Annotation.model_validate(current.model_dump() | delta |
+                                                     {"style": current.style.model_dump() | style})
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "Check the annotation properties", str(exc))
+                return
+            if slot is None or updated != current:
+                fresh = update_note(notes, slot, updated)
                 if slot is None:
-                    notes.append(result)
-                else:
-                    notes[slot] = result
-                self.apply(index, data.appearance.model_copy(update={"annotations": notes}))
+                    slot = len(notes)
+                self.change(index, annotations=fresh)
+            read(reset=True)
+            if close:
+                dialog.accept()
+
+        def sync(panel_number, note_number, moved):
+            if target() == initial and (panel_number, note_number) == (index, slot):
+                for key, value in moved.items():
+                    panel.findChild(QLineEdit, key).setText(str(value))
+
+        self.annotationMoved.connect(sync)
+
+        def check_target():
+            if target() != initial:
+                dialog.reject()
+
+        self.studio.configurationChanged.connect(check_target)
+
+        def disconnect():
+            self.annotationMoved.disconnect(sync)
+            self.studio.configurationChanged.disconnect(check_target)
+
+        dialog.finished.connect(disconnect)
+        buttons.accepted.connect(lambda: submit(True))
+        buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.Apply).clicked.connect(lambda: submit(False))
+        dialog.resize(510, 375)
+        dialog.show()
 
     def manage_annotations(self, index):
         if (chosen := self.panel(index)) is None:
@@ -574,20 +685,27 @@ class FigureEditor(QObject):
         if (chosen := self.panel(index)) is None:
             return
         note = chosen[1].appearance.annotations[slot]
-        _, (left, bottom, right, top), *_ = next(target for target in self.targets if target[0] == index)
+        target = next((target for target in self.targets if target[0] == index), None)
+        if target is None:
+            return
+        _, (left, bottom, right, top), *_ = target
         (x0, y0), _ = self.position(start)
         (x1, y1), _ = self.position(end)
         updates = {}
         for side, fraction in (("x", (x1-x0)/(right-left)), ("y", (y1-y0)/(top-bottom))):
+            if (note.kind, side) in {("horizontal", "x"), ("vertical", "y"), ("x-range", "y"), ("y-range", "x")}:
+                continue
             limits = self.axis_values(index, side)
             a, b = limits["limits"]
-            value = getattr(note, side)
-            if limits["scale"] == "log":
-                value *= (b / a) ** fraction
-            else:
-                value += (b - a) * fraction
-            updates[side] = float(value)
+            fields = [side]
+            if note.kind == f"{side}-range" or note.kind == "arrow":
+                fields.append("end_y" if note.kind == "arrow" and side == "y" else "end")
+            for field in fields:
+                value = getattr(note, field)
+                updates[field] = float(value * (b / a) ** fraction if limits["scale"] == "log"
+                                       else value + (b - a) * fraction)
         self.annotation_change(index, slot, **updates)
+        self.annotationMoved.emit(index, slot, updates)
 
     def set_differential_orientation(self, index, value):
         if (chosen := self.panel(index)) is not None and chosen[1].plot == "differential":

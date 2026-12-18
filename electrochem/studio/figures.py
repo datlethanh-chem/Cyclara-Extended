@@ -13,7 +13,7 @@ import threading
 
 from PySide6.QtCore import QMimeData, QRect, QSize, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget, QToolButton)
 
@@ -662,6 +662,10 @@ class FigureStudio(QWidget):
         self.preview_name = None
         self.displayed_figure = None
         self.editor.targets = []
+        self.editor.drag = None
+        self.editor.annotation_outline.hide()
+        if (dialog := self.findChild(QDialog, "figure-annotation")) and dialog.isVisible():
+            dialog.reject()
         self.sheet.setPixmap(QPixmap())
         self.sheet.setText(why or "")
         self.sheet.setFixedSize(QSize(420, 120))

@@ -161,6 +161,19 @@ class DraftCommand(QUndoCommand):
         self._set(self.before)
 
 
+class CleaningPlotBox(pg.ViewBox):
+    rectangleDragged = Signal(object, object, bool)
+    selecting_rectangle = False
+
+    def mouseDragEvent(self, event, axis=None):
+        if self.selecting_rectangle and axis is None and event.button() == Qt.LeftButton:
+            event.accept()
+            self.rectangleDragged.emit(self.mapSceneToView(event.buttonDownScenePos()),
+                                       self.mapSceneToView(event.scenePos()), event.isFinish())
+        else:
+            super().mouseDragEvent(event, axis)
+
+
 class CleaningView(QWidget):
     applyRequested = Signal(object)
     toleranceChanged = Signal(object, float)
@@ -178,6 +191,7 @@ class CleaningView(QWidget):
         self.selected = set()
         self.syncing = False
         self.rectangle = None
+        self.drawing_rectangle = False
         self.model = Measurements(self)
         layout = QVBoxLayout(self)
         scope = QLabel("Voltage-only cleaning preserves charge, current and cycle boundaries. "
@@ -200,7 +214,7 @@ class CleaningView(QWidget):
         self.yx.addItems(self.plots)
         for combo in (self.branch, self.visibility):
             combo.currentIndexChanged.connect(self._filter)
-        self.yx.currentIndexChanged.connect(self._plot)
+        self.yx.currentIndexChanged.connect(self._change_axes)
         for combo in (self.branch, self.visibility, self.yx):
             filters.addWidget(combo)
         layout.addLayout(filters)
@@ -222,7 +236,11 @@ class CleaningView(QWidget):
         layout.addLayout(detection)
 
         split = QSplitter(Qt.Vertical)
-        self.graph = pg.PlotWidget(axisItems=theme.plain_axes())
+        self.plot_box = CleaningPlotBox()
+        self.graph = pg.PlotWidget(viewBox=self.plot_box, axisItems=theme.plain_axes())
+        self.plot_box.rectangleDragged.connect(self._draw_rectangle)
+        self.rectangle_timer = QTimer(self, singleShot=True, interval=20)
+        self.rectangle_timer.timeout.connect(self._select_rectangle)
         self.graph.setMinimumHeight(100)
         self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
         self.markers = {}
@@ -240,8 +258,7 @@ class CleaningView(QWidget):
             tools.addWidget(self.interaction.button(icon, label, mode))
         from .plot_controls import plot_button
         tools.addWidget(plot_button("fit", "Fit measurements", self.graph.enableAutoRange))
-        self.rectangle_tool = plot_button("select", "Rectangle selection", self._rectangle)
-        self.rectangle_tool.setCheckable(True)
+        self.rectangle_tool = self.interaction.button("select", "Rectangle selection", "rectangle")
         tools.addWidget(self.rectangle_tool)
         clear = QPushButton("Clear selection")
         clear.clicked.connect(self.clear_selection)
@@ -305,6 +322,7 @@ class CleaningView(QWidget):
             return
         if record is not self.record or source is not self.table_source:
             self.selected.clear()
+            self._dismiss_rectangle()
         self.record, self.table_source, self.run = record, source, run
         if record is not None:
             self.initialize_automatic(record)
@@ -470,11 +488,18 @@ class CleaningView(QWidget):
     def _sample(self, rows):
         return rows[::max(1, math.ceil(len(rows) / self.marker_budget))]
 
+    def _change_axes(self):
+        self._dismiss_rectangle()
+        self._plot()
+
     def _plot(self, *_):
         self.marker_timer.stop()
+        if self.rectangle is not None:
+            self.graph.removeItem(self.rectangle)
         self.graph.clear()
-        self.rectangle = self.highlight = None
-        self.rectangle_tool.setChecked(False)
+        if self.rectangle is not None:
+            self.graph.addItem(self.rectangle, ignoreBounds=True)
+        self.highlight = None
         self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
         self.markers.clear()
         col_x, col_y = self.plots[self.yx.currentText()]
@@ -484,6 +509,8 @@ class CleaningView(QWidget):
         x, y = self._axes()
         self.plot_rows = ids = self._visible_rows()
         if not ids.size:
+            if self.rectangle is not None:
+                self._select_rectangle()
             return
         # A non-drawing item gives Fit the bounds of all filtered measurements.
         # The marker items can then change with the viewport without zoom feedback.
@@ -496,6 +523,8 @@ class CleaningView(QWidget):
             self.graph.addItem(item, ignoreBounds=True)
             self.markers[excluded] = item
         self._render_markers()
+        if self.rectangle is not None:
+            self._select_rectangle()
         if len(self.viewport_rows) > len(self.rendered_rows):
             self.status.emit("Zoom in to see every marker. The table and range tools use every row.")
 
@@ -531,19 +560,26 @@ class CleaningView(QWidget):
         self.graph.addItem(self.highlight, ignoreBounds=True)
 
     def _dismiss_rectangle(self):
+        self.rectangle_timer.stop()
+        self.drawing_rectangle = False
         if self.rectangle is not None:
             self.graph.removeItem(self.rectangle)
             self.rectangle = None
-        self.rectangle_tool.setChecked(False)
 
     def clear_selection(self):
         self._dismiss_rectangle()
+        if self.interaction.mode == "rectangle":
+            self.interaction.set_mode("select")
         if self.model.arrays:
             self.select_rows(set())
 
     def _mode_changed(self):
-        if self.interaction.mode != "select":
+        armed = self.interaction.mode == "rectangle"
+        if armed and not self.plot_box.selecting_rectangle:
+            self.status.emit("Drag between opposite corners to select measurements. Press Esc to clear.")
+        if not armed:
             self._dismiss_rectangle()
+        self.plot_box.selecting_rectangle = armed
 
     def _inspect(self, scene):
         box = self.graph.getViewBox()
@@ -568,23 +604,46 @@ class CleaningView(QWidget):
             if metric[index] <= 100:
                 self.select_rows({int(rows[index])}, bool(event.modifiers() & Qt.ControlModifier))
 
-    def _rectangle(self):
-        self.interaction.set_mode("select")
+    def _draw_rectangle(self, anchor, point, finished):
         if not self.model.arrays:
-            self.rectangle_tool.setChecked(False)
             return
-        if self.rectangle is None:
-            (left, right), (bottom, top) = self.graph.getViewBox().viewRange()
-            self.rectangle = pg.RectROI(((left + right) / 2, (bottom + top) / 2),
-                                        ((right - left) / 4, (top - bottom) / 4), pen="#FF9800")
+        x, y = sorted((anchor.x(), point.x())), sorted((anchor.y(), point.y()))
+        if x[0] == x[1] or y[0] == y[1]:
+            if finished and self.drawing_rectangle:
+                self.clear_selection()
+            return
+        position, size = (x[0], y[0]), (x[1] - x[0], y[1] - y[0])
+        if not self.drawing_rectangle:
+            self._dismiss_rectangle()
+            self.drawing_rectangle = True
+            self.rectangle = pg.RectROI(position, size, pen="#FF9800", handlePen="#FF9800",
+                                        handleHoverPen="#ffaa40")
+            for corner in ((0, 0), (1, 0), (0, 1)):
+                self.rectangle.addScaleHandle(corner, tuple(1 - value for value in corner))
+            self.rectangle.setZValue(10)
             self.graph.addItem(self.rectangle, ignoreBounds=True)
-            self.rectangle_tool.setChecked(True)
-            self.status.emit("Move or resize the rectangle, then click Rectangle selection again to select its rows.")
+            self.rectangle.sigRegionChanged.connect(self._queue_rectangle_selection)
+            self.rectangle.sigRegionChangeFinished.connect(self._select_rectangle)
+        else:
+            self.rectangle.setPos(position, update=False)
+            self.rectangle.setSize(size, finish=False)
+        if finished:
+            self.drawing_rectangle = False
+            self._select_rectangle()
+        else:
+            self._queue_rectangle_selection()
+
+    def _queue_rectangle_selection(self):
+        if not self.rectangle_timer.isActive():
+            self.rectangle_timer.start()
+
+    def _select_rectangle(self):
+        self.rectangle_timer.stop()
+        if self.rectangle is None:
             return
         left, bottom = self.rectangle.pos()
         width, height = self.rectangle.size()
-        self._dismiss_rectangle()
-        self._select_limits(left, left + width, bottom, bottom + height)
+        self._select_limits(left, left + width, bottom, bottom + height, rows=self.plot_rows)
 
     def _numeric_range(self, title):
         text, accepted = QInputDialog.getText(self, title, "Enter minimum and maximum, separated by a comma")
@@ -604,13 +663,15 @@ class CleaningView(QWidget):
         if limits is not None:
             self._select_limits(*limits)
 
-    def _select_limits(self, lo, hi, bottom=-np.inf, top=np.inf):
+    def _select_limits(self, lo, hi, bottom=-np.inf, top=np.inf, *, rows=None):
         if not self.model.arrays:
             return
-        rows = self._visible_rows()
+        rows = self._visible_rows() if rows is None else rows
         x, y = self._axes()
         keep = (x[rows] >= lo) & (x[rows] <= hi) & (y[rows] >= bottom) & (y[rows] <= top)
-        self.select_rows(set(map(int, rows[keep])))
+        selected = set(map(int, rows[keep]))
+        if selected != self.selected:
+            self.select_rows(selected)
 
     def _copy(self):
         rows = [int(self.model.ids[index.row()]) for index in self.table.selectionModel().selectedRows()]
