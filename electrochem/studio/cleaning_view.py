@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QUndoCommand
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
@@ -142,11 +142,10 @@ class Measurements(QAbstractTableModel):
 
 
 class DraftCommand(QUndoCommand):
-    def __init__(self, view, record, rows, automatic):
+    def __init__(self, view, record, before, after):
         super().__init__("Edit voltage exclusions")
         self.view, self.record = view, record
-        self.before = record.draft_voltage_exclusions, record.draft_automatic_voltage_exclusions
-        self.after = rows, automatic
+        self.before, self.after = before, after
 
     def _set(self, state):
         if self.record not in self.view.records():
@@ -170,6 +169,7 @@ class CleaningView(QWidget):
 
     plots = {"Potential / voltage vs. time": (5, 6), "Potential / voltage vs. capacity": (8, 6),
              "Current vs. time": (5, 7), "Capacity vs. time": (5, 8)}
+    marker_budget = 30000
 
     def __init__(self, undo, records):
         super().__init__()
@@ -206,6 +206,7 @@ class CleaningView(QWidget):
         layout.addLayout(filters)
         detection = QHBoxLayout()
         self.auto_exclude = QCheckBox("Exclude detected voltage-reversal points")
+        self.auto_exclude.setToolTip("Proposes draft exclusions for review. Apply Cleaning and Recalculate updates the analysis.")
         self.auto_exclude.toggled.connect(self._toggle_automatic)
         detection.addWidget(self.auto_exclude)
         self.tolerance = QDoubleSpinBox()
@@ -223,6 +224,11 @@ class CleaningView(QWidget):
         split = QSplitter(Qt.Vertical)
         self.graph = pg.PlotWidget(axisItems=theme.plain_axes())
         self.graph.setMinimumHeight(100)
+        self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
+        self.markers = {}
+        self.marker_timer = QTimer(self, singleShot=True, interval=25)
+        self.marker_timer.timeout.connect(self._render_markers)
+        self.graph.getViewBox().sigRangeChanged.connect(lambda *_: self.marker_timer.start())
         from .plot_interaction import PlotInteraction
         self.interaction = PlotInteraction(self, default="select")
         self.interaction.register(self.graph)
@@ -300,23 +306,29 @@ class CleaningView(QWidget):
         if record is not self.record or source is not self.table_source:
             self.selected.clear()
         self.record, self.table_source, self.run = record, source, run
+        if record is not None:
+            self.initialize_automatic(record)
         tab = with_potential(source, record.effective_settings().potential_role) if source is not None else None
         self.model.populate(tab, run)
         self.model.set_mask(record.draft_voltage_exclusions if tab is not None else ())
 
-    def set_draft(self, record, rows, automatic=frozenset()):
+    def set_draft(self, record, rows, automatic, enabled, pending):
         if record not in self.records():
             return
         record.draft_voltage_exclusions = rows
         record.draft_automatic_voltage_exclusions = automatic
+        record.cleaning_auto_exclude, record.cleaning_auto_pending = enabled, pending
         if self.record is record:
             self.model.set_mask(rows)
             self._counts()
         self.changed.emit()
 
-    def _edit_draft(self, rec, rows, automatic):
-        if (rows, automatic) != (rec.draft_voltage_exclusions, rec.draft_automatic_voltage_exclusions):
-            self.undo.push(DraftCommand(self, rec, rows, automatic))
+    def _edit_draft(self, rec, rows, automatic, *, enabled=None, pending=None):
+        before = (rec.draft_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
+                  rec.cleaning_auto_exclude, rec.cleaning_auto_pending)
+        after = (rows, automatic, before[2] if enabled is None else enabled, before[3] if pending is None else pending)
+        if before != after:
+            self.undo.push(DraftCommand(self, rec, before, after))
 
     def _tolerance_changed(self):
         rec = self.record
@@ -337,22 +349,35 @@ class CleaningView(QWidget):
                          for point in detect_branch_voltage_noise(tab, run.seg, run.settings, branch, options)
                          if point.excluded)
 
-    def recheck_automatic(self, rec, settings):
+    def initialize_automatic(self, rec):
+        if rec.cleaning_auto_pending and rec.automatic_cleaning_enabled:
+            manual = rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions
+            detected = self._detected_rows(rec, manual, rec.differential)
+            if detected is not None:
+                rec.draft_voltage_exclusions = manual | detected
+                rec.draft_automatic_voltage_exclusions = detected
+                rec.cleaning_auto_pending = False
+
+    def recheck_automatic(self, rec, settings, *, enabled=None):
         manual = rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions
         detected = self._detected_rows(rec, manual, settings)
         if detected is not None:
-            self._edit_draft(rec, manual | detected, detected)
+            self._edit_draft(rec, manual | detected, detected, enabled=enabled, pending=False)
+        elif enabled:
+            self._edit_draft(rec, rec.draft_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
+                             enabled=True, pending=True)
 
     def _toggle_automatic(self, enabled):
         rec = self.record
         if rec is None:
             return
         if enabled:
-            self.recheck_automatic(rec, rec.differential)
+            self.recheck_automatic(rec, rec.differential, enabled=True)
             if not rec.draft_automatic_voltage_exclusions:
                 self.status.emit("No supported voltage-reversal exclusions detected.")
         else:
-            self._edit_draft(rec, rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions, frozenset())
+            self._edit_draft(rec, rec.draft_voltage_exclusions - rec.draft_automatic_voltage_exclusions,
+                             frozenset(), enabled=False, pending=False)
         self._counts()
 
     def edit(self, rows, exclude):
@@ -389,7 +414,7 @@ class CleaningView(QWidget):
                             f"{applied:,} applied · {len(self.selected):,} selected")
         can_clean = rec is not None and self.table_source is not None and self.table_source.e is not None
         with QSignalBlocker(self.auto_exclude), QSignalBlocker(self.tolerance):
-            self.auto_exclude.setChecked(bool(automatic))
+            self.auto_exclude.setChecked(bool(rec and rec.automatic_cleaning_enabled))
             self.auto_exclude.setEnabled(bool(can_clean and (automatic or (rec.run and rec.run.seg.pairs))))
             self.tolerance.setEnabled(can_clean)
             if can_clean and not self.tolerance.hasFocus():
@@ -442,33 +467,55 @@ class CleaningView(QWidget):
             available &= ~self.model.mask[ids]
         return ids[available]
 
-    @staticmethod
-    def _sample(rows):
-        return rows[::max(1, math.ceil(len(rows) / 30000))]
+    def _sample(self, rows):
+        return rows[::max(1, math.ceil(len(rows) / self.marker_budget))]
 
     def _plot(self, *_):
+        self.marker_timer.stop()
         self.graph.clear()
         self.rectangle = self.highlight = None
         self.rectangle_tool.setChecked(False)
-        self.rendered_rows = np.empty(0, dtype=int)
+        self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
+        self.markers.clear()
         col_x, col_y = self.plots[self.yx.currentText()]
         theme.style_plot(self.graph, xlabel=self.model.headers[col_x], ylabel=self.model.headers[col_y])
         if not self.model.arrays:
             return
         x, y = self._axes()
-        ids = self._visible_rows()
-        shown = []
+        self.plot_rows = ids = self._visible_rows()
+        if not ids.size:
+            return
+        # A non-drawing item gives Fit the bounds of all filtered measurements.
+        # The marker items can then change with the viewport without zoom feedback.
+        bounds = self.graph.plot([x[ids].min(), x[ids].max()], [y[ids].min(), y[ids].max()],
+                                 pen=pg.mkPen((0, 0, 0, 0)))
+        bounds._cyclara_snap = False
         for excluded, color, symbol in ((False, theme.tokens().secondary, "o"), (True, "#808080", "x")):
-            rows = self._sample(ids[self.model.mask[ids] == excluded])
-            if rows.size:
-                shown.append(rows)
-                item = self.graph.plot(x[rows], y[rows], pen=None, symbol=symbol, symbolSize=4,
-                                       symbolBrush=color, symbolPen=color)
-                item._cyclara_snap = not excluded
-        if shown:
-            self.rendered_rows = np.concatenate(shown)
-        if len(ids) > len(self.rendered_rows):
-            self.status.emit("The plot samples large selections for display. The table and range tools use every row.")
+            item = pg.PlotDataItem(pen=None, symbol=symbol, symbolSize=4, symbolBrush=color, symbolPen=color)
+            item._cyclara_snap = not excluded
+            self.graph.addItem(item, ignoreBounds=True)
+            self.markers[excluded] = item
+        self._render_markers()
+        if len(self.viewport_rows) > len(self.rendered_rows):
+            self.status.emit("Zoom in to see every marker. The table and range tools use every row.")
+
+    def _render_markers(self):
+        if not self.markers:
+            return
+        x, y = self._axes()
+        view = self.graph.getViewBox()
+        rows = self.plot_rows
+        for values, bounds, automatic in zip((x, y), view.viewRange(), view.autoRangeEnabled()):
+            if not automatic:
+                coordinates = values[rows]
+                rows = rows[(coordinates >= bounds[0]) & (coordinates <= bounds[1])]
+        self.viewport_rows = rows
+        displayed = []
+        for excluded, item in self.markers.items():
+            sample = self._sample(rows[self.model.mask[rows] == excluded])
+            item.setData(x[sample], y[sample])
+            displayed.append(sample)
+        self.rendered_rows = np.concatenate(displayed)
         self._highlight()
 
     def _highlight(self):
@@ -476,7 +523,7 @@ class CleaningView(QWidget):
             return
         if self.highlight is not None:
             self.graph.removeItem(self.highlight)
-        rows = self._sample(np.intersect1d(self._visible_rows(), np.fromiter(self.selected, dtype=int)))
+        rows = self._sample(np.intersect1d(self.viewport_rows, np.fromiter(self.selected, dtype=int)))
         x, y = self._axes()
         self.highlight = pg.PlotDataItem(x[rows], y[rows], pen=None, symbol="o", symbolSize=9,
                                          symbolPen="#FF9800", symbolBrush=None)

@@ -261,6 +261,8 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     evolution_branch: str = field(default="charge", kw_only=True)
     automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
     draft_automatic_voltage_exclusions: frozenset[int] = field(default_factory=frozenset, kw_only=True)
+    cleaning_auto_exclude: bool | None = field(default=None, kw_only=True)
+    cleaning_auto_pending: bool = field(default=False, kw_only=True)
     plot_appearance: dict[str, PlotAppearance] = field(default_factory=dict, kw_only=True)
     plot_masks: set[str] = field(default_factory=set, kw_only=True)
     display_label: str = field(default="", kw_only=True)
@@ -293,6 +295,12 @@ class Record:                 # (field comparison reaches numpy arrays and raise
     @property
     def display_color(self) -> str:
         return self.color or self.default_color
+
+    @property
+    def automatic_cleaning_enabled(self) -> bool:
+        if self.cleaning_auto_exclude is not None:
+            return self.cleaning_auto_exclude
+        return bool(self.draft_automatic_voltage_exclusions)
 
     def effective_settings(self) -> Settings:
         return replace(settings_for(self.answers), peak_pair_window_mV=self.differential.peak_pair_window_mV)

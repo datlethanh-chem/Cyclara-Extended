@@ -38,7 +38,8 @@ def revision(rec):
     """Inputs that must still match when a background candidate is approved."""
     return (id(rec.loaded), rec._analysis_revision, rec.effective_settings(), rec.differential,
             rec.gitt_parameters, rec.gitt_display, rec.cycles_spec, rec._cycles_explicit,
-            rec.focus_cycle, rec.label, frozenset(rec.plot_masks), *(getattr(rec, key) for key in MASK_FIELDS))
+            rec.focus_cycle, rec.label, frozenset(rec.plot_masks), rec.cleaning_auto_exclude, rec.cleaning_auto_pending,
+            *(getattr(rec, key) for key in MASK_FIELDS))
 
 
 def match_rows(old, new):

@@ -132,6 +132,8 @@ class Dataset(Model):
     draft_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
     automatic_voltage_exclusions: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
     draft_automatic_voltage_exclusions: list[Annotated[int, Field(ge=0)]] | None = None
+    cleaning_auto_exclude: bool | None = None
+    cleaning_auto_pending: bool = False
     plot_appearance: dict[str, PlotAppearance] = Field(default_factory=dict)
     plot_masks: list[Annotated[str, Field(pattern=r"^(row:|[0-9a-f]{64}:)[0-9]{1,16}$")]] = Field(default_factory=list)
 
@@ -473,7 +475,9 @@ def load_archive(path: Path):
                                  focus_cycle=dataset.focus_cycle, differential=DifferentialSettings(**dataset.differential.model_dump()),
                                  profile=loaded.meta.get("profile"), composition=dataset.composition,
                                  profile_axes=dataset.profile_axes, captured_measurements=dataset.captured_measurements,
-                                 update_source=Path(dataset.update_source) if dataset.update_source else None)
+                                 update_source=Path(dataset.update_source) if dataset.update_source else None,
+                                 cleaning_auto_exclude=dataset.cleaning_auto_exclude,
+                                 cleaning_auto_pending=dataset.cleaning_auto_pending)
                     rec.peak_tracking = dataset.peak_tracking
                     rec.capacity_regions = dataset.capacity_regions
                     rec.polarisation = dataset.polarisation

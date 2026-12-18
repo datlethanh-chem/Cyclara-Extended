@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 from uuid import UUID
 from zipfile import BadZipFile
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox
 
 from . import project
 from .comparison import collect
@@ -36,6 +36,11 @@ class ProjectUI:
         self._figure_key = None
         self.timer = QTimer(win, singleShot=True)
         self.timer.timeout.connect(self.update_modified)
+        self.saved_lists = {"figure": win.saved_figures, "comparison": win.saved_comparisons}
+        for kind, listing in self.saved_lists.items():
+            listing.itemActivated.connect(lambda item, kind=kind: self.open_saved_item(kind, item.text()))
+            listing.setContextMenuPolicy(Qt.CustomContextMenu)
+            listing.customContextMenuRequested.connect(lambda pos, kind=kind: self.saved_item_menu(kind, pos))
 
     def add_menus(self, file_menu, project_menu, actions):
         file_menu.addActions([actions[key] for key in ("new_project", "open_project", "save_project",
@@ -46,40 +51,50 @@ class ProjectUI:
         comparisons = project_menu.addMenu("Comparisons")
         comparisons.addAction("New comparison", self.new_comparison)
         comparisons.addAction("Save current comparison…", self.save_comparison_dialog)
-        self.named_menu(comparisons, self.comparisons_for_menu, self.open_comparison, "comparison")
         figures = project_menu.addMenu("Figures")
         figures.addAction("Save current figure…", self.save_figure_dialog)
         figures.addAction("Compose multi-panel figure…", self.compose_figure_dialog)
-        self.named_menu(figures, self.figures_for_menu, self.open_figure, "figure")
         project_menu.addAction("Batch export figures and comparisons…", self.batch_export_dialog)
         project_menu.addAction("Project notes…", self.edit_notes)
 
-    def comparisons_for_menu(self):
-        return self.comparisons
+    def open_saved_item(self, kind, name):
+        if kind == "figure":
+            self.open_figure(name)
+        else:
+            self.open_comparison(name)
 
-    def figures_for_menu(self):
-        return self.figures
+    def saved_item_menu(self, kind, position):
+        listing = self.saved_lists[kind]
+        item = listing.itemAt(position)
+        if item is None:
+            return
+        name = item.text()
+        menu = QMenu(listing)
+        menu.addAction("Open", lambda: self.open_saved_item(kind, name))
+        menu.addAction("Export…", lambda: self.batch_export_dialog(selected=(kind, name)))
+        if kind == "figure" and self.figures[name].frozen_inputs:
+            menu.addAction("Refresh from updated datasets", lambda: self.refresh_saved_figure(name))
+        menu.addAction("Rename…", lambda: self.rename_dialog(kind, name))
+        menu.addAction("Duplicate…", lambda: self.rename_dialog(kind, name, duplicate=True))
+        menu.addAction("Delete…", lambda: self.delete_dialog(kind, name))
+        menu.exec(listing.viewport().mapToGlobal(position))
 
-    def named_menu(self, parent, items, open_item, kind):
-        saved = parent.addMenu("Saved " + kind + "s")
-
-        def populate():
-            saved.clear()
-            if not items():
-                saved.addAction("None saved").setEnabled(False)
-            for name in items():
-                label = name
-                if kind == "figure" and self._signatures(items()[name]) != items()[name].scientific_inputs:
-                    label += " (inputs changed)"
-                menu = saved.addMenu(label.replace("&", "&&"))
-                menu.addAction("Open", lambda _=False, n=name: open_item(n))
-                if kind == "figure" and items()[name].frozen_inputs:
-                    menu.addAction("Refresh from updated datasets", lambda _=False, n=name: self.refresh_saved_figure(n))
-                menu.addAction("Rename…", lambda _=False, n=name: self.rename_dialog(kind, n))
-                menu.addAction("Duplicate…", lambda _=False, n=name: self.rename_dialog(kind, n, duplicate=True))
-                menu.addAction("Delete…", lambda _=False, n=name: self.delete_dialog(kind, n))
-
-        saved.aboutToShow.connect(populate)
+    def _sync_saved_lists(self):
+        names_changed = False
+        for kind, items, active in (("figure", self.figures, self.active_figure),
+                                    ("comparison", self.comparisons, self.active_comparison)):
+            listing = self.saved_lists[kind]
+            names = list(items)
+            selected = listing.currentItem()
+            name = active if active in items else selected.text() if selected is not None else None
+            with QSignalBlocker(listing):
+                if names != [listing.item(row).text() for row in range(listing.count())]:
+                    listing.clear()
+                    listing.addItems(names)
+                    names_changed = True
+                listing.setCurrentRow(names.index(name) if name in items else -1)
+        if names_changed:
+            QTimer.singleShot(0, self.win._panels)
 
     def recent_menu(self, menu):
         menu.clear()
@@ -99,6 +114,7 @@ class ProjectUI:
         return f"{self.path.name if self.path else 'Untitled project'}[*]"
 
     def changed(self):
+        self._sync_saved_lists()
         if self.enabled:
             self.timer.start(120)
 
@@ -119,6 +135,7 @@ class ProjectUI:
               rec.differential, rec.cycles_spec, rec._cycles_explicit, rec.focus_cycle, frozenset(rec.plot_masks),
               rec.voltage_exclusions, rec.draft_voltage_exclusions,
               rec.automatic_voltage_exclusions, rec.draft_automatic_voltage_exclusions,
+              rec.cleaning_auto_exclude, rec.cleaning_auto_pending,
               rec.peak_tracking, rec.capacity_regions, rec.polarisation, rec.evolution_mode, rec.evolution_branch,
               rec.gitt_parameters, rec.gitt_display,
               rec.composition, rec.profile_axes, dict(rec.plot_appearance),
@@ -221,6 +238,7 @@ class ProjectUI:
                 automatic_voltage_exclusions=sorted(rec.automatic_voltage_exclusions),
                 draft_automatic_voltage_exclusions=(sorted(rec.draft_automatic_voltage_exclusions)
                                                      if rec.draft_automatic_voltage_exclusions != rec.automatic_voltage_exclusions else None),
+                cleaning_auto_exclude=rec.cleaning_auto_exclude, cleaning_auto_pending=rec.cleaning_auto_pending,
                 potential_column=run.tab.labels.get("potential") if run is not None else None,
             )
             if revision is None:
@@ -493,7 +511,7 @@ class ProjectUI:
         studio.publication_changed()
         win._update_chrome()
 
-    def batch_export_dialog(self):
+    def batch_export_dialog(self, *, selected=None):
         from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QListWidget, QVBoxLayout)
         from .batch_export import export_batch, from_figure, from_study
         from .origin_options import choose_origin
@@ -501,6 +519,8 @@ class ProjectUI:
 
         sources = ([("Comparison", name, value) for name, value in self.comparisons.items()] +
                    [("Figure", name, value) for name, value in self.figures.items()])
+        if selected is not None:
+            sources = [entry for entry in sources if (entry[0].lower(), entry[1]) == selected]
         if not sources:
             self._fail("Nothing to export", "Save one or more figures or comparisons first.")
             return
@@ -801,7 +821,7 @@ class ProjectUI:
                                       figure.layout.options, panel_ids=tuple(p.panel_id for p in figure.layout.panels)))
         changed = signatures != figure.scientific_inputs
         if figure.frozen_inputs:
-            win.studio.figure_notice("This figure uses its saved dataset revisions. Choose Refresh from updated datasets in Project → Figures to refresh it.")
+            win.studio.figure_notice("This figure uses its saved dataset revisions. To refresh it, right-click its name in Saved figures.")
         else:
             win.studio.figure_notice("Scientific inputs changed. Preview regenerates from current results. Save the figure again to acknowledge the change."
                                      if changed else "")

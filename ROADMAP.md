@@ -41,6 +41,7 @@ Use the v0.9.1 checkpoint and follow AGENTS.md. The [implementation plan](docs/C
 | 7.8 | Multi-cell GITT comparison | Compare cached pulse results with independent ranges and branches, shared composition or potential grids, and explicit arithmetic or log-domain diffusivity statistics. |
 | 7.9 | GITT diffusivity correction | Use adjacent equilibrium potentials, measured pulse duration and active-material geometry. Preserve legacy project results until explicitly recalculated. See the [GITT user manual](docs/GITT_User_Manual.md). |
 | 8.0 | Dataset updates | Preview and apply a newer file to the same dataset, retain matched measurement edits, and keep saved figures on their prior data until explicitly refreshed. |
+| 8.1 | Workflow usability | Default new imports to 100-point linear Q(V), review reversal exclusions in Data Cleaning, and organize files and saved work in one collapsible sidebar. |
 | 8.1–8.4 | Research workflow automation | Analysis templates, batch processing, metadata editing, project recovery and report generation. |
 | 9.1–9.3 | Validate and package | Scientific regression and native Windows launch, import, project and export validation, performance optimization, and a standalone installer. |
 

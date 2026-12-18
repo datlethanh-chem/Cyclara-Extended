@@ -95,8 +95,8 @@ def test_automatic_cleaning_and_rectangle_preserve_manual_state(win, app, tmp_pa
         pump(app)
         assert not any("Compare dQ/dV" in button.text() for button in view.findChildren(QPushButton))
 
+        assert view.auto_exclude.isChecked() and rec.draft_automatic_voltage_exclusions == {flagged}
         view.edit({manual}, True)
-        view.auto_exclude.click()
         assert rec.draft_voltage_exclusions == {manual, flagged}
         assert rec.draft_automatic_voltage_exclusions == {flagged}
         assert view.model.mask[manual] and view.model.mask[flagged]

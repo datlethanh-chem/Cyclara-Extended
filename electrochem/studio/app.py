@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QColorDialog, QDialog
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
-from .panels import CompactLabel, Panel
+from .panels import CompactLabel, FilesSidebar, Panel
 from .plot_controls import plot_button
 from .. import __author__, __url__, __version__, methods_text, origin_export, workflow
 from ..cycling import cycle_capacity
@@ -740,13 +740,21 @@ class MainWindow(QMainWindow):
         left = QFrame(); left.setObjectName("Panel"); left.setMinimumWidth(210); left.setMaximumWidth(340)
         self.left_panel = left
         ll = QVBoxLayout(left); ll.setContentsMargins(8, 10, 8, 8); ll.setSpacing(6)
-        lh = QLabel("Files"); lh.setProperty("role", "h2"); lh.setContentsMargins(6, 0, 0, 0); ll.addWidget(lh)
         self.files = FileList()
         self.files.currentRowChanged.connect(self._file_selected)
         self.files.setContextMenuPolicy(Qt.CustomContextMenu)
         self.files.customContextMenuRequested.connect(self._file_menu)
-        ll.addWidget(self.files, 1)
-        self.files_panel = Panel(left, "Files", edge="left")
+        self.saved_figures, self.saved_comparisons = QListWidget(), QListWidget()
+        for caption, listing in (("Saved figures", self.saved_figures), ("Saved comparisons", self.saved_comparisons)):
+            listing.setAccessibleName(caption)
+            listing.setMinimumHeight(36)
+            listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.sidebar = FilesSidebar(self.settings, (
+            ("files", "Files", self.files, 320), ("figures", "Saved figures", self.saved_figures, 130),
+            ("comparisons", "Saved comparisons", self.saved_comparisons, 130),
+        ))
+        ll.addWidget(self.sidebar, 1)
+        self.files_panel = Panel(left, "Files sidebar", edge="left")
         self.files_panel.toggled.connect(lambda on: self._set_panel("files", on))
         split.addWidget(self.files_panel)
 
@@ -1472,7 +1480,8 @@ class MainWindow(QMainWindow):
         defaults = self._cell_defaults()
         for p in new:
             rec = Record(p, answers=Answers(**defaults), default_color=DATASET_COLORS[self._next_color % len(DATASET_COLORS)],
-                         update_source=p.resolve())
+                         update_source=p.resolve(), differential=DifferentialSettings(method="qv", points=100, tolerance_mV=.1),
+                         cleaning_auto_exclude=True, cleaning_auto_pending=True)
             self._next_color += 1
             self.records.append(rec)
             recs.append(rec)
@@ -1679,7 +1688,7 @@ class MainWindow(QMainWindow):
         """Set per-dataset differential inputs using the existing analysis workflow."""
         rec = self.record_by_id(dataset_id)
         if rec is not None and settings != rec.differential:
-            if rec.draft_automatic_voltage_exclusions and settings.tolerance_mV != rec.differential.tolerance_mV:
+            if rec.automatic_cleaning_enabled and settings.tolerance_mV != rec.differential.tolerance_mV:
                 self.cleaning.recheck_automatic(rec, settings)
             rec.differential = settings
             self.request_analysis(rec)
@@ -1737,6 +1746,7 @@ class MainWindow(QMainWindow):
             return
         first = rec.run is None
         rec.run, rec.run_settings = run, replace(run.settings)
+        self.cleaning.initialize_automatic(rec)
         selected = rec.selected_cycles()
         run.selected = selected
         if rec.focus_cycle not in rec.available_cycles():
@@ -2031,7 +2041,7 @@ class MainWindow(QMainWindow):
         on_figures = self.stack.currentWidget() is self.studio
         comparing = self.stack.currentWidget() is self.comparison or self.studio.comparison is not None
         n = len(self.records)
-        show = n >= 2 or (n == 1 and self.width() >= self.FILES_WIDE)
+        show = n >= 2 or (n == 1 and (self.width() >= self.FILES_WIDE or bool(self.project.figures or self.project.comparisons)))
         first = show and not self.left_panel.isVisibleTo(self) and self._files_shown_for < n
         self.left_panel.setMinimumWidth(210 if self.width() >= 1280 else 170)
         before_left, before_right = self.left_panel.isHidden(), self.inspector.isHidden()
