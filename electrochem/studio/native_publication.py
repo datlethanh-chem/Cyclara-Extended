@@ -141,13 +141,13 @@ def _axis_delta(ax, dimension, source, edited):
     side = axis.get_label_position()
     if "logarithmic" in changes:
         getattr(ax, f"set_{dimension}scale")("log" if edited.logarithmic else "linear")
-    if {"low", "high"} & changes:
+    if {"low", "high", "range_mode"} & changes:
         if edited.low is None:
             current = getattr(ax, f"get_{dimension}lim")()
             getattr(ax, f"set_{dimension}lim")(*current, auto=True)
             ax.autoscale_view()
         else:
-            getattr(ax, f"set_{dimension}lim")(edited.low, edited.high)
+            getattr(ax, f"set_{dimension}lim")(*sorted((edited.low, edited.high), reverse=edited.reversed))
     if "interval" in changes and not edited.logarithmic:
         axis.set_major_locator(MultipleLocator(edited.interval) if edited.interval is not None else AutoLocator())
     if {"minor", "minor_interval"} & changes:
@@ -159,9 +159,7 @@ def _axis_delta(ax, dimension, source, edited):
         ax.spines[side].set_color(edited.line_color)
         axis.set_tick_params(which="both", color=edited.line_color)
     if "reversed" in changes:
-        current = getattr(ax, f"get_{dimension}lim")()
-        setattr_axis = getattr(ax, f"set_{dimension}lim")
-        setattr_axis(*sorted(current, reverse=edited.reversed))
+        axis.set_inverted(edited.reversed)
     if {"minor_length", "minor_width"} & changes:
         axis.set_tick_params(which="minor", length=edited.minor_length or edited.length * .35,
                              width=edited.minor_width or edited.width)
@@ -189,19 +187,39 @@ def _axis_delta(ax, dimension, source, edited):
     axis_visibility(ax, axis, edited, side)
 
 
-def secondary_delta(ax, top, panel, before, edited):
-    from ..composition import secondary_mapping
-
+def secondary_delta(top, before, edited):
+    """Limit the ticks on the converted ruler without shifting its alignment."""
     if before == edited:
         return
-    if panel.secondary is not None and (before.low, before.high) != (edited.low, edited.high) and edited.low is not None:
-        _, _, inverse = secondary_mapping(panel.secondary, panel.profile_axes.mode)
-        limits = inverse([edited.low, edited.high])
-        ax.set_xlim(*sorted(limits, reverse=ax.xaxis_inverted()))
-    if before.reversed != edited.reversed and ax.xaxis_inverted() != edited.reversed:
-        ax.invert_xaxis()
+    # Initialize the transform before setting locators. SecondaryAxis normally
+    # sets it on the first draw, which would then replace the custom locator.
+    top.apply_aspect()
     _axis_delta(top, "x", before, edited.model_copy(update={"low": before.low, "high": before.high,
-                                                           "reversed": before.reversed}))
+                                                           "reversed": before.reversed,
+                                                           "logarithmic": before.logarithmic}))
+    if edited.low is not None or edited.logarithmic:
+        from matplotlib.ticker import Locator, LogFormatterSciNotation, LogLocator
+
+        class LimitedTicks(Locator):
+            def __init__(self, base):
+                self.base = base
+
+            def __call__(self):
+                view_low, view_high = sorted(self.axis.get_view_interval())
+                lo, hi = (view_low, view_high) if edited.low is None else (
+                    max(view_low, edited.low), min(view_high, edited.high))
+                if hi < lo or (edited.logarithmic and hi <= 0):
+                    return []
+                values = self.base.tick_values(max(lo, hi / 1e12), hi) if edited.logarithmic else self.base()
+                return [value for value in values if np.nextafter(lo, -np.inf) <= value <= np.nextafter(hi, np.inf)]
+
+        major = LogLocator() if edited.logarithmic else top.xaxis.get_major_locator()
+        major.set_axis(top.xaxis)
+        top.xaxis.set_major_locator(LimitedTicks(major))
+        if edited.logarithmic:
+            top.xaxis.set_major_formatter(LogFormatterSciNotation())
+        else:
+            top.xaxis.set_minor_locator(LimitedTicks(top.xaxis.get_minor_locator()))
 
 
 def _transpose_axes(ax, orientation):
@@ -312,7 +330,7 @@ def apply_overrides(fig, base, page):
                 ax.set_xlim(*sorted((lower - padding, hi + padding), reverse=after.x.reversed))
         for top in ax.child_axes:
             if hasattr(top, "xaxis"):
-                secondary_delta(ax, top, panel, before.top, after.top)
+                secondary_delta(top, before.top, after.top)
         if before.frame != after.frame:
             for side in ("top", "right"):
                 ax.spines[side].set_visible(after.frame == "full")
@@ -339,7 +357,17 @@ def apply_overrides(fig, base, page):
         if before.panel_label != after.panel_label or before.panel_style != after.panel_style:
             decorate(ax._left_title, after.panel_label, **after.panel_style.model_dump())
         legend = ax.get_legend()
-        layout_changed = before.legend_layout != after.legend_layout or after.legend_layout != type(after.legend_layout)()
+        from .plot_edit import legend_groups, shown_legend_groups
+
+        all_groups = {label for label, _ in legend_groups(panel)}
+        shown_groups = {label for label, _ in shown_legend_groups(panel)}
+        hidden_entries = all_groups - shown_groups
+        for label in {f"Cycle {trace.cycle}" for trace in panel.series if trace.cycle is not None}:
+            traces = [t for t in panel.series if t.cycle is not None and f"Cycle {t.cycle}" == label]
+            if all(not after.curves.get(t.key, CurveOptions()).legend_visible for t in traces):
+                hidden_entries.add(label)
+        layout_changed = (before.legend_layout != after.legend_layout or bool(hidden_entries)
+                          or after.legend_layout != type(after.legend_layout)())
         if layout_changed and legend is not None and after.legend != "hidden":
             from .legend_layout import legend_entries, mpl_legend
             entries = legend_entries(legend)
@@ -352,7 +380,7 @@ def apply_overrides(fig, base, page):
                        "ncols": legend._ncols}
             title = legend.get_title().get_text() if before.legend_title == after.legend_title else after.legend_title
             legend.remove()
-            mpl_legend(ax, entries, after, default, title=title)
+            mpl_legend(ax, [(h, key) for h, key in entries if key not in hidden_entries], after, default, title=title)
         elif legend is not None:
             if before.legend != after.legend:
                 legend.set_visible(after.legend != "hidden")

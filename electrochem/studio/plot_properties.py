@@ -3,14 +3,15 @@ from dataclasses import dataclass, replace
 from math import isfinite
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog, QMessageBox, QPushButton,
-                               QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QListWidget, QSplitter, QStackedWidget, QTabWidget,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..palettes import CATEGORICAL, CUSTOM, category
 from .group_properties import FIELDS as GROUP_FIELDS, GroupProperties
 from .palette_controls import PaletteCombo
 from .plot_controls import AXIS_FIELDS, AXIS_VISIBILITY, CURVE_FIELDS, GENERAL_FIELDS, TEXT_FIELDS, edit_fields, field_panel
-from .plot_edit import AxisOptions, CurveOptions, LegendLayout, PlotAppearance, StatisticsStyle, Typography
+from .plot_edit import AxisOptions, CurveOptions, LegendLayout, PlotAppearance, StatisticsStyle, Typography, legend_visibility
 
 
 def _size(dialog, width=660):
@@ -66,7 +67,7 @@ def _pop_style(changes, prefix, original):
     })
 
 
-def edit_axes(parent, axes, effective, selected="x", *, preview=None, representation=None):
+def edit_axes(parent, axes, effective, selected="x", *, preview=None, representation=None, linked_top=False):
     """A single dialog with independent, transactional edits to each axis."""
     dialog = QDialog(parent)
     dialog.setWindowTitle("Axis properties")
@@ -75,16 +76,19 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None, representa
     labels = {"x": "Bottom X", "y": "Left Y", "top": "Top X", "right": "Right Y"}
     listing, selector = _selector(layout, [labels[side] for side in names], multiple=True)
     listing.setToolTip("Ctrl-click to apply styling to multiple axes. Ranges and axis labels stay independent.")
-    readers = {}
+    readers, modes = {}, {}
     axis_fields = {key: (key, label, kind) for key, label, kind in AXIS_FIELDS}
-    for index, (side, current) in enumerate(axes.items()):
+    for side, current in axes.items():
         actual = effective.get(side, {})
         values = current.model_dump() | {"automatic": current.low is None,
                                           "tick_text": "; ".join(f"{key}={val}" for key, val in current.tick_labels.items())}
         values |= _text_values("title_", current.text_style) | _text_values("tick_", current.tick_style)
         display = actual | _text_values("title_", actual.get("text_style", {})) | _text_values("tick_", actual.get("tick_style", {}))
+        if current.low is not None:
+            display.update(low=current.low, high=current.high)
         tabs = {
-            "Scale": (("automatic", "Automatic range", bool), axis_fields["low"], axis_fields["high"],
+            "Scale": (("automatic", "Range", {True: "Auto range", False: "Manual range"}),
+                      axis_fields["low"], axis_fields["high"],
                       axis_fields["logarithmic"], ("reversed", "Reverse direction", bool),
                       axis_fields["interval"], axis_fields["minor"], axis_fields["minor_interval"]),
             "Title": (axis_fields["label"], *_text_fields("title_")),
@@ -101,10 +105,21 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None, representa
             values["capacity_representation"] = representation
             tabs["Scale"] = (("capacity_representation", "Capacity representation", CAPACITY_REPRESENTATIONS),
                              *tabs["Scale"])
+        extras = None
+        if side == "top" and linked_top:
+            tabs["Scale"] = tuple(row for row in tabs["Scale"] if row[0] != "reversed")
+            hint = QLabel("The composition axis follows the bottom axis. Its range limits which converted ticks are shown.")
+            hint.setWordWrap(True)
+            extras = {"Scale": [hint]}
         fields = tuple(row for group in tabs.values() for row in group)
         widget, read = field_panel(dialog, fields, values, effective=display,
-                                   tabs={name: [row[0] for row in group] for name, group in tabs.items()})
+                                   tabs={name: [row[0] for row in group] for name, group in tabs.items()}, extras=extras)
+        widget.setObjectName(f"axis-properties-{side}")
         readers[side] = read
+        mode = modes[side] = widget.findChild(QComboBox, "automatic")
+        for bound in ("low", "high"):
+            widget.findChild(QLineEdit, bound).textEdited.connect(
+                lambda _, mode=mode: mode.setCurrentIndex(mode.findData(False)))
         selector.addWidget(widget)
     listing.setCurrentRow(names.index(selected) if selected in names else 0)
     result = {}
@@ -124,12 +139,16 @@ def edit_axes(parent, axes, effective, selected="x", *, preview=None, representa
                 side = names[listing.row(item)]
                 if side != current:
                     deltas[side] = shared | deltas[side]
+            for side, delta in deltas.items():
+                if {"automatic", "low", "high"} & delta.keys() or (
+                        side in applied and (applied[side].low is None) != (axes[side].low is None)):
+                    delta["automatic"] = modes[side].currentData()
             updates = {side: axis_delta(axes[side], effective.get(side, {}), delta)
                        for side, delta in deltas.items() if delta or side in applied}
             if choice != representation or choice != current_representation:
                 x = updates.get("x", axes["x"])
                 updates["capacity_representation"] = choice
-                updates["x"] = x.model_copy(update={"low": None, "high": None, "logarithmic": False})
+                updates["x"] = x.model_copy(update={"low": None, "high": None, "range_mode": "auto", "logarithmic": False})
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check axis properties", str(exc))
             return
@@ -150,12 +169,13 @@ def axis_delta(current, effective, delta):
     delta = dict(delta)
     auto = delta.pop("automatic", None)
     if auto is True:
-        delta.update(low=None, high=None)
+        delta.update(low=None, high=None, range_mode="auto")
     elif auto is False or {"low", "high"} & delta.keys():
         for key in ("low", "high"):
             delta.setdefault(key, effective.get(key, getattr(current, key)))
         if delta["low"] is None or delta["high"] is None:
-            delta.update(low=None, high=None)
+            raise ValueError("Enter both limits for a manual range.")
+        delta["range_mode"] = "manual"
     if "tick_text" in delta:
         labels = {}
         for entry in delta.pop("tick_text").split(";"):
@@ -185,21 +205,33 @@ def edit_legend_entries(parent, app, entries):
     dialog = QDialog(parent)
     dialog.setWindowTitle("Legend entries")
     body = QVBoxLayout(dialog)
-    listing = QListWidget()
-    listing.setDragDropMode(QListWidget.InternalMove)
+    if not isinstance(entries, dict):
+        entries = dict.fromkeys(entries, ())
+    listing = QTreeWidget()
+    listing.setRootIsDecorated(False)
+    listing.setHeaderLabels(["Data object", "Show curve", "Show legend entry"])
+    listing.header().setStretchLastSection(False)
+    listing.header().setSectionResizeMode(0, listing.header().ResizeMode.Stretch)
+    listing.setDragDropMode(QTreeWidget.InternalMove)
+    listing.setSelectionMode(QTreeWidget.ExtendedSelection)
     options = app.legend_layout
     labels = dict(app.legend_labels)
     breaks = set(options.breaks)
     hidden = set(options.hidden)
+    initial = {}
     for key in dict.fromkeys((*options.order, *entries)):
         if key not in entries:
             continue
-        item = QListWidgetItem()
-        item.setData(Qt.UserRole, key)
-        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-        item.setCheckState(Qt.Unchecked if key in hidden else Qt.Checked)
-        item.setText(labels.get(key, key) + ("   ↵" if key in breaks else ""))
-        listing.addItem(item)
+        item = QTreeWidgetItem(listing, [labels.get(key, key) + ("   ↵" if key in breaks else "")])
+        item.setData(0, Qt.UserRole, key)
+        item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)
+        styles = [app.curves.get(k, CurveOptions()) for k in entries[key]]
+        if styles:
+            states = {curve.visible for curve in styles}
+            item.setCheckState(1, Qt.PartiallyChecked if len(states) > 1 else Qt.Checked if True in states else Qt.Unchecked)
+        shown = key not in hidden and (not styles or any(curve.legend_visible for curve in styles))
+        item.setCheckState(2, Qt.Checked if shown else Qt.Unchecked)
+        initial[key] = (item.checkState(1), item.checkState(2))
     body.addWidget(listing)
     bar = QHBoxLayout()
     body.addLayout(bar)
@@ -208,30 +240,61 @@ def edit_legend_entries(parent, app, entries):
         item = listing.currentItem()
         if item is None:
             return
-        key = item.data(Qt.UserRole)
+        key = item.data(0, Qt.UserRole)
         if action == "label":
             label, ok = QInputDialog.getText(dialog, "Legend label", "Text", text=labels.get(key, key))
             if ok:
                 labels[key] = label or key
         else:
             breaks.symmetric_difference_update({key})
-        item.setText(labels.get(key, key) + ("   ↵" if key in breaks else ""))
+        item.setText(0, labels.get(key, key) + ("   ↵" if key in breaks else ""))
+
+    def batch_menu(pos):
+        from PySide6.QtWidgets import QMenu
+
+        selected = listing.selectedItems()
+        if not selected:
+            return
+        menu = QMenu(listing)
+        for label, column, checked in (("Show curves", 1, Qt.Checked), ("Hide curves", 1, Qt.Unchecked),
+                                        ("Show in legend", 2, Qt.Checked), ("Hide from legend", 2, Qt.Unchecked)):
+            def apply(_checked=False, column=column, checked=checked):
+                for item in selected:
+                    if column == 2 or entries[item.data(0, Qt.UserRole)]:
+                        item.setCheckState(column, checked)
+            menu.addAction(label, apply)
+        menu.exec(listing.viewport().mapToGlobal(pos))
+
+    listing.setContextMenuPolicy(Qt.CustomContextMenu)
+    listing.customContextMenuRequested.connect(batch_menu)
 
     for name, action in (("Edit label…", "label"), ("Toggle row break after entry", "break")):
         button = QPushButton(name)
         button.clicked.connect(lambda _, action=action: edit_row(action))
         bar.addWidget(button)
     _finish(dialog, body, dialog.accept)
-    _size(dialog, 480)
+    _size(dialog, 660)
     if not dialog.exec():
         return None
-    items = [listing.item(i) for i in range(listing.count())]
-    order = [item.data(Qt.UserRole) for item in items]
-    hidden.difference_update(order)
-    hidden.update(item.data(Qt.UserRole) for item in items if item.checkState() != Qt.Checked)
+    items = [listing.topLevelItem(i) for i in range(listing.topLevelItemCount())]
+    order = [item.data(0, Qt.UserRole) for item in items]
+    curves = dict(app.curves)
+    for key, item in zip(order, items):
+        curve_state, legend_state = item.checkState(1), item.checkState(2)
+        if curve_state != initial[key][0]:
+            for trace in entries[key]:
+                curves[trace] = curves.get(trace, CurveOptions()).model_copy(update={"visible": curve_state == Qt.Checked})
+        if legend_state != initial[key][1]:
+            if legend_state == Qt.Checked:
+                hidden.discard(key)
+                if entries[key] and not any(curves.get(k, CurveOptions()).legend_visible for k in entries[key]):
+                    curves.update(legend_visibility(app.model_copy(update={"curves": curves}), entries[key], True))
+            else:
+                hidden.add(key)
     previous = [entry for entry in options.order if entry not in order]
-    return options.model_copy(update={"order": order + previous, "breaks": sorted(breaks),
-                                      "hidden": sorted(hidden)}), labels
+    return app.model_copy(update={"legend_layout": options.model_copy(update={
+        "order": order + previous, "breaks": sorted(breaks), "hidden": sorted(hidden)}),
+        "legend_labels": labels, "curves": curves})
 
 
 def edit_appearance(parent, current, *, effective=None, publication=False, preview=None, entries=(), tab=None):
@@ -267,10 +330,7 @@ def edit_plot_panels(parent, panels, selected, *, publication=False, preview=Non
         if entries and entries.get(index):
             button = QPushButton("Organize legend entries…")
             def organize(_, index=index):
-                style = panels[index][1]
-                if index in organization:
-                    option, labels = organization[index]
-                    style = style.model_copy(update={"legend_layout": option, "legend_labels": labels})
+                style = organization.get(index, panels[index][1])
                 if updated := edit_legend_entries(dialog, style, entries[index]):
                     organization[index] = updated
             button.clicked.connect(organize)
@@ -293,11 +353,13 @@ def edit_plot_panels(parent, panels, selected, *, publication=False, preview=Non
                 current = panels[index][1]
                 title = _pop_style(delta, "title_", current.title_style)
                 legend = _pop_style(delta, "legend_style_", current.legend_style)
-                box, labels = organization.get(index, (current.legend_layout, current.legend_labels))
+                organized = organization.get(index, current)
+                box = organized.legend_layout
                 box_delta = {key: delta.pop(f"legend_box_{key}") for key, _, _ in _LEGEND_FIELDS
                              if f"legend_box_{key}" in delta}
                 updates[index] = PlotAppearance.model_validate(current.model_dump() | delta |
-                    {"title_style": title, "legend_style": legend, "legend_labels": labels,
+                    {"title_style": title, "legend_style": legend, "legend_labels": organized.legend_labels,
+                     "curves": organized.curves,
                      "legend_layout": LegendLayout.model_validate(box.model_dump() | box_delta)})
         except ValueError as exc:
             QMessageBox.warning(dialog, "Check plot appearance", str(exc))
@@ -548,7 +610,7 @@ def edit_data(parent, objects, selected=(), *, statistics=None, graphical_groups
             row[0]: row for row in CURVE_FIELDS if len(active) == 1 or row[0] != "label"}
         tabs = {"Line": ["draw", "width", "line", "opacity"],
                 "Symbol": ["symbol", "filled", "size", "every", "edge_color", "edge_width"],
-                "Color": ["color"], "Legend": [key for key in ("visible", "label", "legend_order") if key in fields]}
+                "Color": ["color"], "Legend": [key for key in ("visible", "legend_visible", "label", "legend_order") if key in fields]}
         values = staged.get(active[0].key, active[0].style).model_dump()
         if stat_style is not None:
             stats = {f"stat_{key}": (f"stat_{key}", label, kind) for key, label, kind in STATISTICS_FIELDS}

@@ -7,7 +7,8 @@ from .legend_item import drag_zone, legend_cursor
 from .plot_controls import (ANNOTATION_FIELDS, TEXT_FIELDS,
                             edit_fields)
 from .plot_clipboard import figure_columns
-from .plot_edit import Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend, curve_effective, legend_groups, orient_differential
+from .plot_edit import (Annotation, AxisOptions, CurveOptions, PlotAppearance, Typography, branch_legend,
+                        curve_effective, legend_groups, legend_visibility, orient_differential)
 from .publication import PageOptions, StylePreset
 
 
@@ -38,7 +39,16 @@ class FigureEditor(QObject):
             if text_hit[0] == "annotation":
                 menu.addAction("Hide annotation", lambda: self.annotation_change(panel, text_hit[1], visible=False))
                 menu.addAction("Delete annotation", lambda: self.annotation_change(panel, text_hit[1], delete=True))
+            if text_hit[0] == "legend_entry":
+                menu.addAction("Hide from legend", lambda: self.hide_legend_entry(panel, text_hit[1]))
             menu.addSeparator()
+        if target is not None and (chosen := self.panel(panel)) is not None:
+            data = chosen[1]
+            style = data.appearance.curves.get(target, CurveOptions())
+            keys = [label for label, traces in legend_groups(data) if any(trace.key == target for trace in traces)]
+            show = not style.legend_visible or any(key in data.appearance.legend_layout.hidden for key in keys)
+            menu.addAction("Show in legend" if show else "Hide from legend",
+                           lambda: self.curve_legend_visibility(panel, target, keys, show))
         menu.addAction("Data properties…", lambda: self.curves(panel, target))
         menu.addAction("Axis properties…", lambda: self.axis("x", panel))
         menu.addAction("Plot appearance…", lambda: self.general(panel))
@@ -301,6 +311,25 @@ class FigureEditor(QObject):
             self.studio.publication_styles[page.style_key(name, index)] = appearance.model_copy(update={"curves": curves})
         self.studio.publication_changed()
 
+    def hide_legend_entry(self, panel, label):
+        page = self.studio.editable_page()
+        name = self.studio.current
+        members = self.legend_members(page, name, panel, label)
+        for index, appearance, _ in members or [(panel, page.panels[panel].appearance, ())]:
+            layout = appearance.legend_layout
+            self.studio.publication_styles[page.style_key(name, index)] = appearance.model_copy(
+                update={"legend_layout": layout.model_copy(update={"hidden": sorted({*layout.hidden, label})})})
+        self.studio.publication_changed()
+
+    def curve_legend_visibility(self, index, key, labels, show):
+        _, data = self.panel(index)
+        style = data.appearance
+        hidden = set(style.legend_layout.hidden)
+        if show:
+            hidden.difference_update(labels)
+        self.change(index, curves=legend_visibility(style, [key], show),
+                    legend_layout=style.legend_layout.model_copy(update={"hidden": sorted(hidden)}))
+
     def text_at(self, pos):
         (x, y), _ = self.position(pos)
         for index, _, _, texts, _ in reversed(self.targets):
@@ -321,7 +350,8 @@ class FigureEditor(QObject):
                         candidates.append((distance, panel, key, None))
                 candidates.append((100, panel, None, None))
             elif inside_x and min(abs(y-bottom), abs(y-top)) * size[1] <= 34:
-                candidates.append((40, panel, None, "x"))
+                side = "top" if y > top and self.axis_values(panel, "top") else "x"
+                candidates.append((40, panel, None, side))
             elif inside_y and min(abs(x-left), abs(x-right)) * size[0] <= 38:
                 # The right edge of overlapping capacity/CE axes belongs to CE.
                 candidates.insert(0 if x > right else len(candidates), (40, panel, None, "y"))
@@ -363,12 +393,16 @@ class FigureEditor(QObject):
         from .plot_properties import edit_axes
 
         page = self.studio.editable_page()
-        twin = page and len(page.panels) == 2 and self.studio.current in {"capacity_efficiency", "average_voltage"}
+        twin = page and len(page.panels) == 2 and (
+            page.dual_ce or self.studio.current in {"capacity_efficiency", "average_voltage"})
         chosen = self.panel(0 if twin else index)
         if chosen is None:
             return
         panel, data = chosen
         axes = {"x": data.appearance.x, "y": data.appearance.y}
+        if (data.profile_axes.mode != "capacity" and data.profile_axes.low is not None
+                and axes["x"].low is None and axes["x"].range_mode != "auto"):
+            axes["x"] = axes["x"].model_copy(update={"low": data.profile_axes.low, "high": data.profile_axes.high})
         effective = {name: self.axis_values(panel, name) for name in axes}
         if data.secondary is not None:
             axes["top"] = data.appearance.top
@@ -385,7 +419,7 @@ class FigureEditor(QObject):
             if "right" in updates:
                 self.change(1, y=updates["right"])
 
-        edit_axes(self.studio, axes, effective, side, preview=apply,
+        edit_axes(self.studio, axes, effective, side, preview=apply, linked_top=data.secondary is not None,
                   representation=data.appearance.capacity_representation if data.plot == "profiles" and
                   data.profile_axes.mode == "capacity" else None)
 
@@ -410,12 +444,19 @@ class FigureEditor(QObject):
                 if style.get("text"):
                     effective[source] = style["text"]
             panels[i] = (f"{i + 1}. {data.y_quantity}", data.appearance, effective)
-            entries[i] = [label for label, _ in legend_groups(data)]
+            entries[i] = {label: [trace.key for trace in traces] for label, traces in legend_groups(data)}
             if branch_legend(data):
-                entries[i].extend(branch.title() for branch in ("charge", "discharge")
-                                  if any(trace.branch == branch for trace in data.series))
-            entries[i].extend(key for panel, _, _, texts, _ in self.targets if panel == i
-                              for kind, key, _, _ in texts if kind == "legend_entry" and key)
+                entries[i].update({branch.title(): [trace.key for trace in data.series if trace.branch == branch]
+                                   for branch in ("charge", "discharge") if any(t.branch == branch for t in data.series)})
+            for key in data.appearance.legend_layout.hidden:
+                entries[i].setdefault(key, [])
+            for panel, _, _, texts, _ in self.targets:
+                if panel == i:
+                    for kind, key, _, _ in texts:
+                        if kind == "legend_entry" and key and key not in entries[i]:
+                            entries[i][key] = next((keys for index, _, keys in
+                                                   self.legend_members(page, self.studio.current, i, key)
+                                                   if index == i), [])
             extras[i] = {
                 "Annotations": [("Add annotation…", lambda _, panel=i: self.annotate(panel)),
                                 ("Edit annotations…", lambda _, panel=i: self.manage_annotations(panel))],
@@ -424,7 +465,7 @@ class FigureEditor(QObject):
 
         def apply(panel, appearance):
             keys = ("font", "font_size", "background", "frame", "grid", "title", "title_style",
-                    "legend", "legend_title", "legend_style", "legend_layout", "legend_labels", "publication_guides")
+                    "legend", "legend_title", "legend_style", "legend_layout", "legend_labels", "publication_guides", "curves")
             self.change(panel, **{name: getattr(appearance, name) for name in keys})
 
         edit_plot_panels(self.studio, panels, index or 0, publication=True, preview=apply, extras=extras, entries=entries, tab=tab)

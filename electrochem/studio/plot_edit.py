@@ -33,6 +33,7 @@ class AxisOptions(Options):
     label: str = ""
     low: Number | None = None
     high: Number | None = None
+    range_mode: Literal["auto", "manual"] | None = None
     interval: Spacing | None = None
     minor: bool = False
     minor_interval: Spacing | None = None
@@ -91,6 +92,7 @@ class CurveOptions(Options):
         return checked_line(value) if value != "default" else value
 
     visible: bool = True
+    legend_visible: bool = True
     symbol: Literal["default", "none", "circle", "square", "triangle", "inverted triangle", "diamond", "star", "cross", "plus"] = "default"
     filled: bool | None = None
     edge_color: Color | Literal[""] = ""
@@ -400,6 +402,19 @@ def legend_groups(data):
         group = groups.setdefault(key, (label, []))
         group[1].append(trace)
     return list(groups.values())
+
+
+def shown_legend_groups(data):
+    styles = data.appearance.curves
+    return [(label, members) for label, group in legend_groups(data)
+            if (members := [trace for trace in group if trace.key not in styles or styles[trace.key].legend_visible])]
+
+
+def legend_visibility(appearance, keys, visible):
+    curves = dict(appearance.curves)
+    for key in keys:
+        curves[key] = curves.get(key, CurveOptions()).model_copy(update={"legend_visible": visible})
+    return curves
 
 
 def branch_legend(data):

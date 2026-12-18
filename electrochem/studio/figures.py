@@ -832,7 +832,6 @@ class FigureStudio(QWidget):
         return pages
 
     def publication_changed(self):
-        self.editor.targets = []
         self.editor.drag = None
         self._token += 1
         self.configurationChanged.emit()

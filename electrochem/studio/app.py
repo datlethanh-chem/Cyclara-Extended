@@ -2561,8 +2561,9 @@ class MainWindow(QMainWindow):
             return
         if data.series:
             self.project.leave_figure()
-            self.studio.publication_styles.pop("comparison:0", None)
-            self.studio.publication_axes.pop("comparison:0", None)
+            for panel in (0, 1):
+                self.studio.publication_styles.pop(f"comparison:{panel}", None)
+                self.studio.publication_axes.pop(f"comparison:{panel}", None)
             self.studio.show_comparison(data, self.comparison.settings)
             self.show_view(len(VIEWS), comparison_figure=True)
             self.studio.start_publication()
@@ -2583,8 +2584,9 @@ class MainWindow(QMainWindow):
             settings = replace(settings, polarisation_definitions=definitions)
         if data.series or data.auxiliary is not None:
             self.project.leave_figure()
-            self.studio.publication_styles.pop("comparison:0", None)
-            self.studio.publication_axes.pop("comparison:0", None)
+            for panel in (0, 1):
+                self.studio.publication_styles.pop(f"comparison:{panel}", None)
+                self.studio.publication_axes.pop(f"comparison:{panel}", None)
             self.studio.show_comparison(data, settings, follow=False)
             self.show_view(self.stack.indexOf(self.studio), comparison_figure=True)
             self.studio.start_publication()

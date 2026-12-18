@@ -28,7 +28,7 @@ from .peak_tracking import PeakResult, TrackingSettings
 from .polarisation import PolarisationResult, PolarisationSettings
 from .quantitative import (RateStage, extract, replicate_points, retention_reference, stage_group_rows,
                            stage_rows)
-from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_presentation, legend_groups, legend_series,
+from .plot_edit import (CurveOptions, PlotAppearance, branch_legend, curve_presentation, shown_legend_groups, legend_series,
                         safe_spacing, sd_bounds, visible_curve, visible_uncertainty)
 
 from .waterfall import Waterfall
@@ -498,8 +498,6 @@ def collect(records, options: ComparisonSettings) -> ComparisonData:
         label = next(iter(labels)) if len(labels) == 1 else "Apparent alkali content x"
         qty = (("Signed specific capacity", "mAh/g") if axes.mode == "capacity_bottom"
                else (label, "")) + qty[2:]
-        if appearance.x.logarithmic or appearance.x.low is not None:
-            appearance.x = appearance.x.model_copy(update={"logarithmic": False, "low": None, "high": None})
         if axes.mode != "composition":
             secondary = common_transform([trace.transform for trace in series])
             if series and secondary is None:
@@ -838,7 +836,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
         fig = ax.figure
     from matplotlib.ticker import AutoMinorLocator, FormatStrFormatter, MultipleLocator
 
-    labels = {visible.key: label for label, group in legend_groups(data)
+    labels = {visible.key: label for label, group in shown_legend_groups(data)
+              if label not in appearance.legend_layout.hidden
               if (visible := next((trace for trace in group if visible_curve(data, trace)
                                    or visible_uncertainty(data, trace)), None))}
     from .capacity_regions import stacks
@@ -892,6 +891,16 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
         if appearance.publication_guides and trace.excluded.any():
             ax.scatter(trace.x[trace.excluded], trace.y[trace.excluded], color="#888888", marker="x", s=10)
     plotting.box(ax, appearance.x.label or data.xlabel, appearance.y.label or data.ylabel)
+    top = None
+    if data.profile_axes.mode != "capacity":
+        # The legacy profile formatter sets X limits, direction and ticks. Run
+        # it first, so explicit Axis Properties take precedence.
+        profile = data.profile_axes
+        if appearance.x.range_mode == "auto":
+            profile = profile.model_copy(update={"low": None, "high": None})
+        top = plotting.composition_axes(ax, profile, data.secondary, appearance.x.label or data.xlabel)
+        if appearance.x.label:
+            ax.set_xlabel(appearance.x.label, parse_math=False)
     ax.xaxis.label.set_parse_math(False)
     ax.yaxis.label.set_parse_math(False)
     if data.x_quantity == RELATIVE_CAPACITY:
@@ -928,9 +937,9 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
         if settings.logarithmic:
             scale("log", nonpositive="mask")
         if settings.low is not None:
-            limits(settings.low, settings.high)
-        if settings.reversed and current()[0] < current()[1]:
-            limits(*reversed(current()))
+            limits(*sorted((settings.low, settings.high), reverse=settings.reversed))
+        elif settings.reversed:
+            axis.set_inverted(True)
         if spacing := safe_spacing(settings, *sorted(current())):
             axis.set_major_locator(MultipleLocator(spacing))
         if settings.minor and not settings.logarithmic:
@@ -991,7 +1000,8 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
         if appearance.paper_defaults and not panel and labels:
             captions = list(labels.values())
             ncol = plotting._ncol(len(captions), ax, max(captions, key=len))
-            plotting.legend_band(ax, len(captions), ncol, "top")
+            if appearance.y.low is None:
+                plotting.legend_band(ax, len(captions), ncol, "top")
             default_legend = {"loc": "upper left", "ncols": ncol}
         elif not panel and not data.secondary:
             default_legend["bbox_to_anchor"] = (0, 1.01)
@@ -1000,7 +1010,7 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
         from matplotlib.lines import Line2D
 
         labels = {label for _, label in entries}
-        groups = legend_groups(data)
+        groups = shown_legend_groups(data)
         for label, group in groups:
             if label in labels:
                 continue
@@ -1037,11 +1047,9 @@ def build_figure(data: ComparisonData, journal, *, ax=None, panel=False, interac
     decorate(ax.title, appearance.title, **appearance.title_style.model_dump())
     from .native_publication import axis_visibility, secondary_delta
     from .plot_edit import AxisOptions
-    if data.profile_axes.mode != "capacity":
-        top = plotting.composition_axes(ax, data.profile_axes, data.secondary, appearance.x.label or data.xlabel)
-        if top is not None:
-            decorate(top.xaxis.label, top.get_xlabel())
-            secondary_delta(ax, top, data, AxisOptions(), appearance.top)
+    if top is not None:
+        decorate(top.xaxis.label, top.get_xlabel())
+        secondary_delta(top, AxisOptions(), appearance.top)
     for axis, options in ((ax.xaxis, appearance.x), (ax.yaxis, appearance.y)):
         style = {"family": options.font, "size": options.font_size}
         style.update({k: v for k, v in options.text_style.model_dump().items() if v not in ("", None)})

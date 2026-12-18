@@ -284,9 +284,11 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
             axis = getattr(panel.appearance, side)
             values = axes.get(index, {}).get(side, {})
             fallback = panel.xlabel if side == "x" else panel.ylabel
+            rendered_limits = values.get("limits")
             return axis.model_dump() | values | {
                 "label": _origin_text(values.get("label", axis.label or fallback)),
-                "reverse": axis.reversed or (panel.profile_axes.reverse if side == "x" else False)}
+                "reverse": (bool(rendered_limits[0] > rendered_limits[1]) if rendered_limits else
+                            axis.reversed or (panel.profile_axes.reverse if side == "x" else False))}
         graph["x"] = axis_config(data, "x", a)
         graph["y"] = axis_config(data, "y", a)
         if b is not None:
@@ -295,7 +297,9 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
         if data.secondary is not None:
             top_name, forward, _ = secondary_mapping(data.secondary, data.profile_axes.mode)
             top = axis_config(data, "top", a)
-            top["label"] = _origin_text(data.profile_axes.top_label or top_name)
+            top["label"] = _origin_text(data.appearance.top.label or data.profile_axes.top_label or top_name)
+            if data.appearance.top.low is not None:
+                top["tick_limits"] = [data.appearance.top.low, data.appearance.top.high]
             limits = graph["x"].get("limits")
             top.update(slope=float(forward(1) - forward(0)), intercept=float(forward(0)),
                        limits=top.get("limits") or (list(map(float, forward(limits))) if limits else None))
@@ -343,7 +347,7 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                     legend_group = None
                 else:
                     label = panel.appearance.legend_labels.get(label, label)
-                if (legend_key in panel.appearance.legend_layout.hidden
+                if (not style.legend_visible or legend_key in panel.appearance.legend_layout.hidden
                         or artist_label in panel.appearance.legend_layout.hidden):
                     legend_group = None
                 if not entries and legend_key in panel.appearance.legend_layout.order:
@@ -900,6 +904,8 @@ def font(gl, name, style):
 def configure_axis(gl, dimension, axis, label_object):
     target = gl.axis(dimension)
     target.title = axis["label"] if axis.get("show_title") is not False else ""
+    if axis.get("logarithmic") or axis.get("scale") == "log":
+        target.scale = "log10"
     limits = axis.get("limits") or (axis.get("low"), axis.get("high"))
     if None not in limits:
         setter = gl.set_xlim if dimension == "x" else gl.set_ylim
@@ -907,8 +913,6 @@ def configure_axis(gl, dimension, axis, label_object):
             limits = tuple(reversed(limits))
         step = axis.get("interval")
         setter(*limits, step) if step else setter(*limits)
-    if axis.get("logarithmic"):
-        target.scale = "log10"
     if axis.get("direction") == "out":
         lt(gl, f"layer.{dimension}.ticks=2;")
     if axis.get("width"):
@@ -1030,7 +1034,7 @@ def custom_graph(graph):
             lt(gl, f"range cyEdge=!{plot_index};", f"set cyEdge -cse {edge};")
         if style.get("visible") is False:
             lt(gl, f"set %({plot_index}) -s 0;")
-        if curve["legend_group"] not in used and style.get("visible", True):
+        if curve["legend_group"] is not None and curve["legend_group"] not in used and style.get("visible", True):
             used.add(curve["legend_group"])
             location = f"{layer + 1}.{plot_index}" if layer else str(plot_index)
             entries.append(rf"\l({location}) " + safe_text(curve["label"]))
@@ -1054,7 +1058,7 @@ def custom_graph(graph):
             configure_axis(second, "x", graph["top"], "xt")
         except Exception as exc:
             log("Origin template does not expose a top layer; conversion retained in the manifest:", exc)
-    if graph.get("legend") == "hidden":
+    if graph.get("legend") == "hidden" or not entries:
         lt(primary, "label -r legend;")
     elif entries:
         if graph.get("legend_title"):

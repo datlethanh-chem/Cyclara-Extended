@@ -29,7 +29,8 @@ from .polarisation import MODES
 from .strip import compress
 from .line_styles import qt_pen
 from .plot_edit import (Annotation, CurveOptions, PlotAppearance,
-                        branch_legend, curve_effective, curve_presentation, legend_groups, legend_series, safe_spacing,
+                        branch_legend, curve_effective, curve_presentation, legend_groups, legend_series,
+                        legend_visibility, safe_spacing, shown_legend_groups,
                         sd_bounds, visible_curve, visible_uncertainty)
 from .plot_clipboard import comparison_columns
 from .rate_plot import RateOptions, band_sections, connections
@@ -666,7 +667,8 @@ class ComparisonView(QWidget):
                 excluded = self.plot.plot(trace.x[trace.excluded], trace.y[trace.excluded], pen=None, symbol="x",
                                           symbolPen="#888888", symbolSize=6)
                 excluded._cyclara_snap = False
-        for label, group in legend_groups(data):
+        groups = dict(legend_groups(data))
+        for label, group in shown_legend_groups(data):
             representative = next((t for t in group if visible_curve(data, t)), group[0])
             item = self._items[representative.key]
             if data.stack_regions:
@@ -674,7 +676,7 @@ class ComparisonView(QWidget):
                 shade = QColor(color)
                 shade.setAlphaF(opts.opacity)
                 item = pg.PlotDataItem([], [], pen=None, symbol="s", symbolBrush=shade, symbolPen=pg.mkPen(shade))
-            self._add_legend_entry(item, label, group, appearance.font)
+            self._add_legend_entry(item, label, groups[label], appearance.font)
         if branch_legend(data):
             shade = QColor(theme.tokens().ink)
             for branch in ("charge", "discharge"):
@@ -691,6 +693,7 @@ class ComparisonView(QWidget):
                 or previous.ylabel != data.ylabel or any(
                     getattr(previous.appearance, side).low != getattr(appearance, side).low
                     or getattr(previous.appearance, side).high != getattr(appearance, side).high
+                    or getattr(previous.appearance, side).range_mode != getattr(appearance, side).range_mode
                     or getattr(previous.appearance, side).logarithmic != getattr(appearance, side).logarithmic
                     for side in ("x", "y"))):
             self.fit()
@@ -716,11 +719,12 @@ class ComparisonView(QWidget):
             axis.picture = None
             apply_pg_axis(self.plot, "x" if index == 0 else "y", axis_settings, appearance)
         if data.secondary:
-            apply_pg_axis(self.plot, "top", appearance.top, appearance)
+            apply_pg_axis(self.plot, "top", appearance.top, appearance, linked_range=True)
         if previous and previous.plot == data.plot:
             for i, name in enumerate(("x", "y")):
                 old, new = getattr(previous.appearance, name), getattr(appearance, name)
-                if not auto_ranges[i] and (old.low, old.high, old.logarithmic) == (new.low, new.high, new.logarithmic):
+                if not auto_ranges[i] and (old.low, old.high, old.logarithmic, old.range_mode) == (
+                        new.low, new.high, new.logarithmic, new.range_mode):
                     (self.plot.setXRange if i == 0 else self.plot.setYRange)(*before_limits[i], padding=0)
         if data.rate and data.rate.mode != "actual" and data.stages:
             self.plot.getAxis("bottom").setTicks([[(i, str(i)) for i in range(1, len(data.stages) + 1)]])
@@ -751,7 +755,10 @@ class ComparisonView(QWidget):
         self.csv.setEnabled(has_data)
         self.figure.setEnabled(has_data)
         configure_axes(self.plot, data.profile_axes, data.secondary, title=appearance.x.label or data.xlabel,
-                       frame=appearance.frame == "full", fit=previous is None or previous.profile_axes != data.profile_axes)
+                       frame=appearance.frame == "full", fit=appearance.x.low is None and appearance.x.range_mode != "auto" and (
+                           previous is None or previous.profile_axes != data.profile_axes))
+        if appearance.x.reversed:
+            self.plot.getViewBox().invertX(True)
         self.dataChanged.emit(data)
 
     def _show_rate_hint(self, data, has_data):
@@ -1016,7 +1023,8 @@ class ComparisonView(QWidget):
     def fit(self):
         self.plot.enableAutoRange()
         data = self.data()
-        if data.profile_axes.mode != "capacity" and data.profile_axes.low is not None:
+        if (data.profile_axes.mode != "capacity" and data.profile_axes.low is not None
+                and data.appearance.x.range_mode != "auto"):
             self.plot.setXRange(data.profile_axes.low, data.profile_axes.high, padding=0)
         appearance = data.appearance
         for settings, apply in ((appearance.x, self.plot.setXRange), (appearance.y, self.plot.setYRange)):
@@ -1070,13 +1078,16 @@ class ComparisonView(QWidget):
         data = self.data()
         names = ["x", "y"] + (["top"] if data.secondary else [])
         axes = {name: getattr(data.appearance, name) for name in names}
+        if (data.profile_axes.mode != "capacity" and data.profile_axes.low is not None
+                and axes["x"].low is None and axes["x"].range_mode != "auto"):
+            axes["x"] = axes["x"].model_copy(update={"low": data.profile_axes.low, "high": data.profile_axes.high})
         edit_axes(self, axes, {name: pg_axis_values(self.plot, name, value) for name, value in axes.items()},
-                  axis, preview=lambda updates: self._change_appearance(**updates))
+                  axis, preview=lambda updates: self._change_appearance(**updates), linked_top=data.secondary is not None)
 
     def _reset_limits(self):
         app = self.data().appearance
-        self._change_appearance(x=app.x.model_copy(update={"low": None, "high": None}),
-                                y=app.y.model_copy(update={"low": None, "high": None}))
+        self._change_appearance(x=app.x.model_copy(update={"low": None, "high": None, "range_mode": "auto"}),
+                                y=app.y.model_copy(update={"low": None, "high": None, "range_mode": "auto"}))
 
     def _edit_general(self, tab=None):
         from .plot_properties import edit_appearance, interactive_appearance
@@ -1086,8 +1097,13 @@ class ComparisonView(QWidget):
             self.appearanceEdited.emit()
             self.refresh(True)
 
+        data = self.data()
+        entries = {label: [trace.key for trace in group] for label, group in legend_groups(data)}
+        if branch_legend(data):
+            entries.update({branch.title(): [trace.key for trace in data.series if trace.branch == branch]
+                            for branch in ("charge", "discharge") if any(t.branch == branch for t in data.series)})
         edit_appearance(self, current, effective=interactive_appearance(self.plot, current), preview=apply,
-                        entries=self.legend.entry_names, tab=tab)
+                        entries=entries, tab=tab)
 
     def _add_legend_entry(self, item, label, traces, font=""):
         self.legend.add_entry(item, label)
@@ -1098,14 +1114,14 @@ class ComparisonView(QWidget):
         visible = any(visible_curve(data, t) or visible_uncertainty(data, t) for t in traces)
         for entry in (sample, caption):
             entry.setOpacity(1.0 if visible else 0.35)
-            entry.mouseClickEvent = lambda ev, group=tuple(traces): self._legend_click(ev, group)
+            entry.mouseClickEvent = lambda ev, group=tuple(traces): self._legend_click(ev, group, label)
 
-    def _legend_click(self, event, traces):
+    def _legend_click(self, event, traces, label=None):
         event._cyclara_legend = True
         event.accept()
         keys = tuple(t.key for t in traces)
         if event.button() == Qt.RightButton:
-            self._curve_menu(traces, event.screenPos())
+            self._curve_menu(traces, event.screenPos(), label)
         elif event.button() == Qt.LeftButton:
             if event.double():
                 self._legend_timer.stop()
@@ -1171,13 +1187,31 @@ class ComparisonView(QWidget):
     def _copy_plot_image(self):
         QApplication.clipboard().setPixmap(self.plot.grab())
 
-    def _curve_menu(self, traces, screen):
+    def _curve_menu(self, traces, screen, legend_label=None):
         traces = tuple(traces)
         first = traces[0]
         cycle = tuple(t for t in self.data().series if t.dataset_id == first.dataset_id
                       and t.cycle == first.cycle) if first.cycle is not None else ()
         menu = QMenu(self)
         menu.addAction("Data properties…", lambda: self._edit_curve(*traces))
+        data = self.data()
+        hidden = set(data.appearance.legend_layout.hidden)
+        keys = {trace.key for trace in traces}
+        labels = {label for label, group in legend_groups(data) if any(trace.key in keys for trace in group)}
+        show = not any(self._curve_options(key).legend_visible for key in keys) or bool(labels & hidden)
+
+        def change_legend():
+            if legend_label is not None:
+                hidden.add(legend_label)
+                self._change_appearance(legend_layout=data.appearance.legend_layout.model_copy(update={"hidden": sorted(hidden)}))
+            else:
+                curves = legend_visibility(data.appearance, keys, show)
+                if show:
+                    hidden.difference_update(labels)
+                self._change_appearance(curves=curves, legend_layout=data.appearance.legend_layout.model_copy(
+                    update={"hidden": sorted(hidden)}))
+
+        menu.addAction("Show in legend" if legend_label is None and show else "Hide from legend", change_legend)
         if len(cycle) > 1 and cycle != traces:
             menu.addAction("Style both branches…", lambda: self._edit_curve(*cycle))
         menu.addAction("Copy curve as XY columns", lambda: self._copy_xy(traces))

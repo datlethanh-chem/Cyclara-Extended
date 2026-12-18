@@ -90,7 +90,7 @@ class StylePreset(Options):
             options, color, *_ = curve_presentation(data, trace)
             values = rendered.get(trace.key, rendered.get(trace.key.split("/", 1)[-1], {}))
             edits = {key: value for key, value in values.items()
-                     if key in CurveOptions.model_fields and key not in {"visible", "label"}}
+                     if key in CurveOptions.model_fields and key not in {"visible", "legend_visible", "label"}}
             styles.append(options.model_copy(update={"color": color, "label": "", **edits,
                                                      "explicit_sizes": ["width", "size"]}))
         return cls(plot=data.plot, appearance=data.appearance.model_copy(update={"curves": {}}), curves=styles,
@@ -103,7 +103,8 @@ class StylePreset(Options):
         curves = dict(data.appearance.curves)
         for trace, style in zip(legend_series(data), self.curves):
             previous = curves.get(trace.key, CurveOptions())
-            curves[trace.key] = style.model_copy(update={"label": previous.label, "visible": previous.visible})
+            curves[trace.key] = style.model_copy(update={"label": previous.label, "visible": previous.visible,
+                                                        "legend_visible": previous.legend_visible})
         # Limits, scales and annotations are source-coordinate dependent.
         target = data.appearance
         changes = {"curves": curves, "annotations": target.annotations, "graphical_groups": target.graphical_groups,
@@ -121,7 +122,7 @@ class StylePreset(Options):
             source, axis = getattr(self.appearance, side), getattr(target, side)
             compatible = self.quantities is None or self.quantities[index * 2:index * 2 + 2] == quantity
             changes[side] = source.model_copy(update={
-                "low": axis.low, "high": axis.high, "logarithmic": axis.logarithmic,
+                "low": axis.low, "high": axis.high, "range_mode": axis.range_mode, "logarithmic": axis.logarithmic,
                 "label": axis.label, "reversed": axis.reversed, "tick_labels": axis.tick_labels,
                 "interval": source.interval if compatible and not axis.logarithmic else axis.interval,
                 "minor_interval": source.minor_interval if compatible and not axis.logarithmic else axis.minor_interval,
@@ -129,7 +130,7 @@ class StylePreset(Options):
         for side in ("top", "right"):
             axis = getattr(target, side)
             changes[side] = getattr(self.appearance, side).model_copy(update={
-                key: getattr(axis, key) for key in ("label", "low", "high", "reversed", "tick_labels",
+                key: getattr(axis, key) for key in ("label", "low", "high", "range_mode", "reversed", "tick_labels",
                                                    "interval", "minor_interval", "logarithmic")})
         return self.appearance.model_copy(update=changes)
 
@@ -174,10 +175,11 @@ def comparison_page(data):
 def _axis_signature(data, side):
     axis = getattr(data.appearance, side)
     quantity, unit = (data.x_quantity, data.x_unit) if side == "x" else (data.y_quantity, data.y_unit)
-    style = axis.logarithmic, axis.low, axis.high, axis.interval, axis.minor, axis.minor_interval, axis.scientific, axis.precision
+    style = (axis.logarithmic, axis.reversed, axis.low, axis.high, axis.interval, axis.minor,
+             axis.minor_interval, axis.scientific, axis.precision)
     if side == "x" and data.profile_axes.mode != "capacity":
         profile = data.profile_axes
-        style = (profile.mode, profile.reverse, profile.low, profile.high, profile.major, profile.minor,
+        style += (profile.mode, profile.reverse, profile.low, profile.high, profile.major, profile.minor,
                  profile.precision, profile.top_major, profile.top_minor, data.secondary)
     return quantity, unit, style
 
@@ -204,6 +206,8 @@ def build_page(page, journal, *, interactive=False):
 
     shared = {}
     for i, (axis, data) in enumerate(zip(panels, page.panels)):
+        if page.dual_ce and i == 1:
+            data = replace(data, appearance=data.appearance.model_copy(update={"x": page.panels[0].appearance.x}))
         build_figure(data, journal, ax=axis, panel=True, interactive=interactive)
         axis._cyclara_panel = i
         if not data.series:
@@ -251,6 +255,8 @@ def build_page(page, journal, *, interactive=False):
                          fontsize=6)
     if shared:
         style = page.panels[0].appearance
+        # Each panel has already removed its own hidden entries.
+        style = style.model_copy(update={"legend_layout": style.legend_layout.model_copy(update={"hidden": []})})
         defaults = {"loc": "best"} if page.dual_ce else {"loc": "outside lower center", "ncols": min(4, len(shared))}
         mpl_legend(panels[0], list(shared.values()), style, defaults, figure=not page.dual_ce)
     return fig

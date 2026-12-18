@@ -200,6 +200,7 @@ def field_panel(dialog, fields, values, *, effective=None, mixed=(), tabs=None, 
             readers[name] = widget.currentData
         else:
             entry = QLineEdit("" if value is None or name in mixed else str(value))
+            entry.setObjectName(name)
             if name in mixed:
                 entry.setPlaceholderText("Mixed")
             def read_entry(w=entry, t=kind):
@@ -304,9 +305,10 @@ def pg_axis_values(widget, direction, current):
     horizontal = direction in {"x", "top"}
     low, high = box.viewRange()[not horizontal]
     if direction == "top" and getattr(axis, "mapping", None):
-        low, high = sorted(map(float, axis.mapping[1]([low, high])))
+        limits = [10. ** value for value in (low, high)] if box.state["logMode"][0] else [low, high]
+        low, high = sorted(map(float, axis.mapping[1](limits)))
     intervals = axis.tickSpacing(low, high, max(1, axis.width() if horizontal else axis.height()))
-    if current.logarithmic:
+    if current.logarithmic and direction != "top":
         low, high = 10 ** low, 10 ** high
     tick_font = axis.style.get("tickFont") or axis.font()
     size = str(axis.labelStyle.get("font-size", "11pt")).removesuffix("pt")
@@ -415,7 +417,7 @@ def apply_axis_fonts(plot, side, options, appearance):
         axis.setTextPen(pg.mkPen(ticks.color))
 
 
-def apply_pg_axis(plot, side, options, appearance):
+def apply_pg_axis(plot, side, options, appearance, *, linked_range=False):
     import pyqtgraph as pg
     from . import theme
     from .plot_edit import safe_spacing
@@ -432,6 +434,7 @@ def apply_pg_axis(plot, side, options, appearance):
     axis.setPen(pg.mkPen(color if options.show_spine is not False else "transparent", width=options.width))
     axis.setTickPen(pg.mkPen(color, width=options.width))
     axis._cyclara_axis_options = options
+    axis._cyclara_linked_range = linked_range
     axis.tick_precision = options.precision
     axis.tick_labels = options.tick_labels
     axis.scientific_notation = options.scientific
@@ -453,10 +456,10 @@ def apply_pg_axis(plot, side, options, appearance):
         previous = axis.intervals or (None, None)
         if options.interval is not None or options.minor_interval is not None:
             axis.intervals = (options.interval or previous[0], options.minor_interval or previous[1])
-        if options.low is not None:
+        if options.low is not None and not linked_range:
             mapped = axis.mapping[2]([options.low, options.high])
             box.setXRange(*sorted(mapped), padding=0)
-        if options.reversed:
+        if options.reversed and not linked_range:
             box.invertX(True)
     elif side != "top":
         if options.reversed or getattr(axis, "_cyclara_reverse", False):
@@ -488,6 +491,7 @@ CURVE_FIELDS = (
     ("label", "Legend label", "scientific"), ("color", "Color", "color"), ("width", "Line width", float),
     ("line", "Line style", {"default": "Default", **LINE_LABELS}),
     ("visible", "Show curve", bool),
+    ("legend_visible", "Show legend entry", bool),
     ("symbol", "Symbol", {key: key.capitalize() for key in
                            ("default", *SYMBOLS)}),
     ("filled", "Fill", {None: "Default", True: "Filled", False: "Open"}),

@@ -126,8 +126,20 @@ class CompositionTopAxis(AxisItem):
         if self.mapping is None:
             return super().tickValues(lo, hi, size)
         _, forward, inverse = self.mapping
-        left, right = sorted(float(v) for v in forward([lo, hi]))
-        if self.intervals and self.intervals[0] and (right - left) / min(x for x in self.intervals if x) <= 500:
+        primary_log = self.linkedView().state["logMode"][0]
+        left, right = sorted(float(v) for v in forward(np.power(10., [lo, hi]) if primary_log else [lo, hi]))
+        options = self._cyclara_axis_options if getattr(self, "_cyclara_linked_range", False) else None
+        if options is not None and options.low is not None:
+            left, right = max(left, options.low), min(right, options.high)
+        if right <= left:
+            return []
+        if options is not None and options.logarithmic:
+            if right <= 0:
+                return []
+            floor = max(left, right / 1e12)
+            decades = np.arange(np.ceil(np.log10(floor)), np.floor(np.log10(right)) + 1)
+            ticks = [(1., np.power(10., decades))]
+        elif self.intervals and self.intervals[0] and (right - left) / min(x for x in self.intervals if x) <= 500:
             ticks = [(step, np.arange(np.ceil(left / step), np.floor(right / step) + 1) * step)
                      for step in self.intervals if step]
             if len(ticks) > 1:
@@ -137,11 +149,16 @@ class CompositionTopAxis(AxisItem):
         else:
             ticks = super().tickValues(left, right, size)
         scale = self.mapping_scale or abs(float(forward(1) - forward(0)))
+        if primary_log:
+            return [(spacing / scale, sorted(np.log10([v for v in inverse(values) if v > 0])))
+                    for spacing, values in ticks]
         return [(spacing / scale, sorted(inverse(values))) for spacing, values in ticks]
 
     def tickStrings(self, values, scale, spacing):
         if self.mapping is None:
             return super().tickStrings(values, scale, spacing)
+        if self.linkedView().state["logMode"][0]:
+            values = np.power(10., values)
         return [f"{value:.{self.precision}f}" for value in self.mapping[1](values)]
 
 
