@@ -48,6 +48,7 @@ class ComparisonView(QWidget):
     dataChanged = Signal(object)
     status = Signal(str)
     differentialRequested = Signal(str, object)
+    smoothingRequested = Signal(object, object)
 
     compositionRequested = Signal(object)
 
@@ -1482,8 +1483,9 @@ class ComparisonView(QWidget):
         label, ok = QInputDialog.getItem(self, "Differential capacity", "Apply processing to", choices, editable=False)
         if ok:
             targets = enabled if label == shared else [records[choices.index(label)]]
-            settings = edit_differential(self, targets[0].differential, targets[0])
+            settings = edit_differential(self, targets[0].differential, targets[0], self.smoothingRequested.emit)
             if settings is not None:
                 for rec in targets:
                     self.differentialRequested.emit(rec.dataset_id, replace(
-                        settings, peak_pair_window_mV=rec.differential.peak_pair_window_mV))
+                        settings, peak_pair_window_mV=rec.differential.peak_pair_window_mV,
+                        smoothing=rec.differential.smoothing))

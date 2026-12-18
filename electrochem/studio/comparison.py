@@ -23,6 +23,7 @@ from ..gitt import SqrtFitPoint, SqrtFitSummary
 from .views import ref_text
 from .line_styles import mpl_line
 from .plot_cache import differential_curves
+from ..voltage_smoothing import SMOOTHING_COLUMNS, VoltageSmoothing
 from .capacity_regions import RegionMetric, RegionResult, RegionSettings
 from .peak_tracking import PeakResult, TrackingSettings
 from .polarisation import PolarisationResult, PolarisationSettings
@@ -645,12 +646,15 @@ def _collect_cell(series, warnings, plot, basis, rec, member, label, run, settin
                               run.tab.labels.get("potential"), float(cv.voltage_V[0]))
                     if run.interpolation is not None:
                         source += (run.interpolation, tuple(sorted(run.tab.excluded_voltage_rows)))
+                    if cv.smoothing is not None:
+                        source += (cv.smoothing,)
                     scope = hashlib.sha256(repr(source).encode()).hexdigest() + ":"
                     for diagnostic in cv.diagnostics:
                         warnings.append(f"{label}, cycle {cycle} {side}: {diagnostic}")
                     add(cv.voltage_V, cv.dqdv * factor, cycle=cycle, branch=side, style=style,
                         bin_width=cv.bin_mV, scope=scope, reconstructed=cv.reconstructed,
-                        interpolation=asdict(run.interpolation) if run.interpolation is not None else None,
+                        interpolation=(asdict(run.interpolation) | {"smoothing": asdict(cv.smoothing) if cv.smoothing else None}
+                                       if run.interpolation is not None else None),
                         capacity=cv.capacity * factor if cv.origin_style else None)
         for entries, reason in ((unavailable, "branches unavailable"), (partial, "partial profiles or unsupported intervals"),
                                 (no_dqde, "dQ/dE withheld")):
@@ -711,11 +715,15 @@ def write_csv(path, data: ComparisonData, *, original=False):
                          "effective_anchor_cycle", "unshifted_differential", "waterfall_offset", "waterfall_orientation",
                          "rate_mode", "rate_stage", "rate_stage_id", "rate_label", "aligned_position",
                          "stage_start_cycle", "stage_end_cycle", "stage_metric")
-        writer.writerow(columns + (("gitt_pulse", "statistics_domain", "sd_unit") if gitt else ()))
+        smoothing = any((trace.interpolation or {}).get("smoothing") for trace in data.series)
+        writer.writerow(columns + (("gitt_pulse", "statistics_domain", "sd_unit") if gitt else ())
+                        + (SMOOTHING_COLUMNS if smoothing else ()))
         for trace in data.series:
             if not original and not (visible_curve(data, trace) or visible_uncertainty(data, trace)):
                 continue
             interpolation = trace.interpolation or {}
+            spec = interpolation.get("smoothing")
+            metadata = VoltageSmoothing(**spec).metadata() if spec else {}
             material = trace.composition or {}
             for index, (x, y) in enumerate(zip(trace.x, trace.y if original else trace.plotted_y)):
                 excluded = bool(trace.excluded[index])
@@ -755,6 +763,8 @@ def write_csv(path, data: ComparisonData, *, original=False):
                     step = trace.point_numbers[index]
                     row += (trace.gitt_pulse or (step if step > 0 else ""), trace.statistics_domain,
                             trace.sd_unit(data.y_unit) if trace.sd is not None else "")
+                if smoothing:
+                    row += tuple(metadata.get(key, "") for key in SMOOTHING_COLUMNS)
                 writer.writerow(row)
 
 

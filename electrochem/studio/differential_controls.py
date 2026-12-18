@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 from .differential_preview import add_preview
 
 
-def edit_differential(parent, current, record=None):
+def edit_differential(parent, current, record=None, open_smoothing=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle("Differential capacity processing")
     form = QFormLayout(dialog)
@@ -91,6 +91,11 @@ def edit_differential(parent, current, record=None):
     tolerance.setValue(current.tolerance_mV)
     form.addRow(auto_clean)
     form.addRow("Voltage reversal tolerance (mV)", tolerance)
+    if record is not None and open_smoothing is not None:
+        noise = QPushButton("Noise detection and smoothing…")
+        noise.setToolTip("Preview uses this dataset’s currently applied dQ/dV processing settings.")
+        noise.clicked.connect(lambda: open_smoothing(record, dialog))
+        form.addRow(noise)
     note = QLabel()
     note.setWordWrap(True)
     form.addRow(note)
@@ -153,7 +158,8 @@ def edit_differential(parent, current, record=None):
                            maximum_V=None if auto_hi.isChecked() else hi.value(),
                            auto_clean=auto_clean.isChecked(), tolerance_mV=tolerance.value(),
                            conservative=(selected_method() == "qv" and historical and compatibility.isChecked()),
-                           keep_rows=tuple(sorted(kept_rows)))
+                           keep_rows=tuple(sorted(kept_rows)),
+                           smoothing=record.differential.smoothing if record is not None else current.smoothing)
         except ValueError as exc:
             error.setText(str(exc))
             return None

@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator, model_validator
 
 from ..composition import Composition, ProfileAxes
+from ..voltage_smoothing import VoltageSmoothing
 from ..gitt import Parameters as GittParameters
 from .gitt_data import Display as GittDisplay
 from .gitt_comparison import GittComparison
@@ -93,6 +94,15 @@ class Processing(Model):
     tolerance_mV: Annotated[float, Field(ge=0.01, le=100, allow_inf_nan=False)] = 0.5
     conservative: StrictBool = False
     keep_rows: tuple[Annotated[int, Field(ge=0)], ...] = ()
+    smoothing: VoltageSmoothing | None = None
+
+    @field_validator("smoothing", mode="before")
+    @classmethod
+    def smoothing_settings(cls, value):
+        try:
+            return VoltageSmoothing(**value) if isinstance(value, dict) else value
+        except TypeError as exc:
+            raise ValueError("Invalid voltage smoothing settings") from exc
 
 
 class IcaVoltageDecision(Model):
@@ -494,8 +504,9 @@ def load_archive(path: Path):
                             or not rec.draft_automatic_voltage_exclusions <= rec.draft_voltage_exclusions):
                         raise ValueError("Automatic cleaning rows must be included in the voltage mask")
                     review_rows = {point.row for point in dataset.ica_voltage_review}
+                    smoothing_rows = set(rec.differential.smoothing.rows) if rec.differential.smoothing else set()
                     if any(row >= loaded.tab.n for row in rec.voltage_exclusions | rec.draft_voltage_exclusions
-                           | set(rec.differential.keep_rows) | review_rows):
+                           | set(rec.differential.keep_rows) | review_rows | smoothing_rows):
                         raise ValueError("A cleaning row is outside the original measurements")
                     rec._cycles_explicit = dataset.explicit_cycles
                     rec.run_settings = rec.effective_settings()
@@ -524,6 +535,8 @@ def load_archive(path: Path):
 def signature(rec):
     """Fingerprint scientific inputs independently of presentation and machine paths."""
     processing = Processing.model_validate(asdict(rec.differential)).model_dump()
+    if getattr(rec.analysis_interpolation(), "smoothing", None) is None:
+        processing.pop("smoothing")
     if rec.differential.method != "qv":
         for key in ("auto_clean", "tolerance_mV", "conservative", "keep_rows"):
             del processing[key]  # keep fingerprints of figures created with the historical methods

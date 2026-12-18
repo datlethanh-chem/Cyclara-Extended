@@ -132,6 +132,27 @@ class GittParametersCommand(QUndoCommand):
         self.win.gitt_configuration_changed()
 
 
+class VoltageSmoothingCommand(QUndoCommand):
+    def __init__(self, win, record, settings):
+        super().__init__("Change dQ/dV voltage smoothing")
+        self.win, self.dataset_id = win, record.dataset_id
+        self.before, self.after = record.differential.smoothing, settings
+
+    def _apply(self, settings):
+        record = self.win.record_by_id(self.dataset_id)
+        if record is None:
+            self.setObsolete(True)
+        else:
+            self.win.set_differential_settings(self.dataset_id, replace(record.differential, smoothing=settings))
+            self.win._cleaning_changed()
+
+    def redo(self):
+        self._apply(self.after)
+
+    def undo(self):
+        self._apply(self.before)
+
+
 class DatasetUpdateCommand(QUndoCommand):
     def __init__(self, win, rec, replacement):
         super().__init__("Update dataset")
@@ -847,6 +868,7 @@ class MainWindow(QMainWindow):
         self.comparison.status.connect(self._status)
         self.comparison.compositionRequested.connect(self._edit_composition)
         self.comparison.differentialRequested.connect(self.set_differential_settings)
+        self.comparison.smoothingRequested.connect(self._edit_voltage_smoothing)
         self.studio.appearanceChanged.connect(self._comparison_appearance)
         self.comparison.cells_panel.toggled.connect(lambda on: self._set_panel("comparison_cells", on))
         self.comparison.analysis_panel.toggled.connect(lambda on: self._set_panel("comparison_tools", on))
@@ -860,6 +882,7 @@ class MainWindow(QMainWindow):
         self.comparison.split.splitterMoved.connect(lambda *_: self._save_comparison_height())
         self.cleaning = CleaningView(self.undo, self.open_records)
         self.cleaning.applyRequested.connect(self._apply_cleaning)
+        self.cleaning.smoothingRequested.connect(self._edit_voltage_smoothing)
         self.cleaning.toleranceChanged.connect(
             lambda rec, value: self.set_differential_settings(rec.dataset_id, replace(rec.differential, tolerance_mV=value)))
         self.cleaning.changed.connect(self._cleaning_changed)
@@ -2348,6 +2371,10 @@ class MainWindow(QMainWindow):
                      "automatic_voltage_exclusions", "draft_automatic_voltage_exclusions"):
             setattr(rec, name, reindex(getattr(rec, name)))
         rec.differential = replace(rec.differential, keep_rows=tuple(sorted(reindex(rec.differential.keep_rows))))
+        if smoothing := rec.differential.smoothing:
+            rec.differential = replace(rec.differential, smoothing=replace(
+                smoothing, rows=tuple(sorted(reindex(smoothing.rows))),
+                cycles=tuple(cycle for cycle in smoothing.cycles if cycle not in cycles)))
         row_masks = reindex(int(key.split(":")[1]) for key in rec.plot_masks if key.startswith("row:"))
         rec.plot_masks = {f"row:{row}" for row in row_masks}
         rec.loaded, rec.run, rec.run_settings = loaded, None, None
@@ -2509,10 +2536,35 @@ class MainWindow(QMainWindow):
                 self.project.changed()
 
     def _edit_differential(self):
-        if self.rec is not None:
-            settings = edit_differential(self, self.rec.differential, self.rec)
+        if (record := self.rec) is not None:
+            settings = edit_differential(self, record.differential, record, self._edit_voltage_smoothing)
             if settings is not None:
-                self.set_differential_settings(self.rec.dataset_id, settings)
+                self.set_differential_settings(record.dataset_id, settings)
+
+    def _edit_voltage_smoothing(self, record, parent=None):
+        from .smoothing_controls import SmoothingDialog
+
+        if record is None or record not in self.records or record.valid_run() is None or record.run.tab.e is None:
+            self._status("A current analysis with measured voltage is required.")
+            return
+        parent = parent or self
+        for existing in parent.findChildren(SmoothingDialog):
+            if existing.isVisible():
+                existing.close()
+
+        def save(settings):
+            if record in self.records and settings != record.differential.smoothing:
+                self.undo.push(VoltageSmoothingCommand(self, record, settings))
+
+        def select(flags):
+            if self.cleaning.record is record:
+                self.cleaning.select_rows(set(flags).intersection(self.cleaning.plot_rows))
+            else:
+                self._status("Select this dataset in Data Cleaning to review its detected measurements.")
+
+        window = SmoothingDialog(parent, record, save, lambda flags: self.cleaning.show_voltage_noise(record, flags),
+                                 select, lambda: self.cleaning.selected if self.cleaning.record is record else set())
+        window.show()
 
     def _save_comparison_height(self):
         if self.comparison.cells_panel.open:

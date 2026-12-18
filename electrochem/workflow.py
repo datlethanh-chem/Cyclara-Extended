@@ -265,6 +265,7 @@ class Run:
     interpolation: differential.Interpolation | differential.OriginInterpolation | None = None
     _curve_cache: dict = field(default_factory=dict, repr=False, compare=False)
     _cached_grid_points: int = field(default=0, repr=False, compare=False)
+    _voltage_cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def tab(self):
@@ -330,7 +331,7 @@ class Run:
                         cv = self._curve_cache[key]
                     else:
                         cv = differential.curve(self.tab, self.seg, self.settings, br, c, self.dqde_mv,
-                                                interpolation=self.interpolation)
+                                                interpolation=self.interpolation, voltage_cache=self._voltage_cache)
                         size = len(cv.voltage_V) if cv is not None else 0
                         if len(self._curve_cache) < 1024 and self._cached_grid_points + size <= 2_000_000:
                             self._curve_cache.setdefault(key, cv)
@@ -402,11 +403,13 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
     available = [p.index for p in seg.pairs]
     selected = [c for c in wanted if c in available] or available[:5]
     run = Run(loaded, replace(s), seg, an, selected, dqde_mv, warnings, tab, interpolation)
+    if same_mask:
+        run._voltage_cache = previous_run._voltage_cache.copy()
     previous = previous_run.interpolation if same_source else None
     override_changes = set()
     matching_method = previous == interpolation
     if isinstance(previous, differential.LinearInterpolation) and isinstance(interpolation, differential.LinearInterpolation):
-        matching_method = replace(previous, keep_rows=()) == replace(interpolation, keep_rows=())
+        matching_method = replace(previous, keep_rows=(), smoothing=None) == replace(interpolation, keep_rows=(), smoothing=None)
         override_changes = set(previous.keep_rows) ^ set(interpolation.keep_rows)
     if same_source and interpolation is not None and matching_method and previous_run.dqde_mv == dqde_mv:
         changed = sorted((previous_run.tab.excluded_voltage_rows ^ excluded_voltage_rows) | override_changes)
@@ -415,8 +418,11 @@ def analyse_file(loaded: Loaded, s: Settings, cycles: str = DEFAULT_CYCLES, dqde
             index = bisect_left(changed, branch.start)
             if index == len(changed) or changed[index] > branch.end:
                 untouched.add(branch.index)
+        branches = {br.index: br for br in seg.branches if br.index in untouched}
         run._curve_cache = {(*key[:3], interpolation): cv for key, cv in previous_run._curve_cache.copy().items()
-                            if key[1] in untouched}
+                            if key[1] in branches and
+                            differential.effective_smoothing(previous, key[0], branches[key[1]]) ==
+                            differential.effective_smoothing(interpolation, key[0], branches[key[1]])}
         run._cached_grid_points = sum(len(cv.voltage_V) for cv in run._curve_cache.values() if cv is not None)
     if interpolation is not None:
         run.plateaus()
@@ -439,15 +445,19 @@ def write_csv(path, records):
         _write_record_rows(handle, records)
 
 
-def ica_measurement_rows(run, curves):
+def ica_measurement_rows(run, curves, processing=None):
     """Original voltage and uncompressed transferred capacity beside each ICA decision."""
     original = with_potential(run.loaded.tab, run.settings.potential_role)
     branches = {branch.index: branch for branch in run.seg.branches}
+    processing = run.interpolation if processing is None else processing
     for cycle, cv in curves:
         branch = branches[cv.branch]
         capacity = plotting.capacity_basis(cumulative_charge(run.tab, run.seg, branch, run.settings.use_instrument_dq),
                                            run.settings)
         review = {point.row: point for point in cv.voltage_noise}
+        profile = (differential.branch_voltage_profile(run.tab, run.seg, run.settings, branch,
+                                                       processing, run._voltage_cache)
+                   if cv.smoothing is not None and getattr(processing, "smoothing", None) is not None else None)
         for row in range(branch.start, branch.end + 1):
             voltage = original.e[row]
             point = review.get(row)
@@ -461,16 +471,21 @@ def ica_measurement_rows(run, curves):
             elif not np.isfinite(voltage):
                 status, reason = "outside ICA", "Missing measured voltage"
             measurement_id = int(original.source_rows[row]) + 1 if original.source_rows is not None else row + 1
+            smoothing = differential.smoothing_metadata(cv, processing)
+            if getattr(processing, "smoothing", None) is not None:
+                used = profile.voltage[row - branch.start] if profile is not None else np.nan
+                smoothing["voltage_for_smoothed_ica_V"] = (float(used) if status.startswith("retained") and
+                                                           np.isfinite(used) else "")
             yield {"cycle": cycle, "branch": cv.direction, "measurement_id": measurement_id,
                    "voltage_V": voltage if np.isfinite(voltage) else "", "capacity": capacity[row - branch.start],
-                   "capacity_unit": cv.capacity_unit, "status": status, "reason": reason}
+                   "capacity_unit": cv.capacity_unit, "status": status, "reason": reason, **smoothing}
 
 
 def export_ica_review(path, run, curves, interpolation, interval_mV):
     """Write the input measurements and resulting Q(V)/dQ/dV to a single ZIP."""
     with ZipFile(path, "w", ZIP_DEFLATED) as archive:
         for name, rows in (
-            ("ica_voltage_review.csv", ica_measurement_rows(run, curves)),
+            ("ica_voltage_review.csv", ica_measurement_rows(run, curves, interpolation)),
             ("interpolated_voltage_capacity.csv",
              (row for _, cv in curves for row in differential.resampled_rows(cv, interpolation, interval_mV))),
         ):
@@ -720,9 +735,11 @@ def export(run: Run, out: Path, o: ExportOptions, progress=None) -> dict:
         crv = []
         dq_objs = run.dqde_curves()
         for c, cv in dq_objs:
+            smoothing = differential.smoothing_metadata(cv, run.interpolation)
             crv.extend({"cycle": c, "branch": cv.branch, "direction": cv.direction, "potential_V": float(v),
                         "dqde": float(d), "basis": cv.basis, "bin_mV": cv.bin_mV,
-                        "interpolated_gap": bool(cv.reconstructed[i]) if cv.reconstructed is not None else False}
+                        "interpolated_gap": bool(cv.reconstructed[i]) if cv.reconstructed is not None else False,
+                        **smoothing}
                        for i, (v, d) in enumerate(zip(cv.voltage_V, cv.dqdv)))
         write_csv(out / "dqde_curves.csv", crv)
         if isinstance(run.interpolation, differential.OriginInterpolation):

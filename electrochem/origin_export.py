@@ -151,7 +151,10 @@ def write(out: Path, tab, seg, an, s, selected, dqde_curves, dqde_units="au", bi
         ln += ["dQ/dE", elabel]
         un += ["a.u." if dqde_units == "au" else cv.basis, "V"]
         spacing = cv.bin_mV if cv.origin_style else bin_mV
-        cm += [f"cycle {c} {cv.direction}, {spacing:g} mV bins"] * 2
+        comment = f"cycle {c} {cv.direction}, {spacing:g} mV bins"
+        if cv.smoothing is not None:
+            comment += " | " + json.dumps(cv.smoothing.metadata(), ensure_ascii=False)
+        cm += [comment] * 2
         curve_styles["differential"].append(style("differential", c, cv.direction))
     _write_origin_csv(odir / "dqde_wide.csv", cols, ln, un, cm)
 
@@ -212,6 +215,7 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
     from .studio.plot_edit import curve_presentation, legend_groups, sd_bounds, visible_curve, visible_uncertainty
     from .studio.rate_plot import band_sections
     from .studio.waterfall import tick_labels
+    from .voltage_smoothing import VoltageSmoothing
 
     if not panels:
         return None
@@ -366,6 +370,8 @@ def write_plot_package(out, panels, options, *, axes=None, figure=None, title="C
                 if not entries and legend_key in panel.appearance.legend_layout.order:
                     legend_order = panel.appearance.legend_layout.order.index(legend_key) - len(panel.appearance.legend_layout.order)
                 comment = f"{trace.legend} | {trace.source} | {trace.dataset_id}"
+                if smoothing := (trace.interpolation or {}).get("smoothing"):
+                    comment += " | " + json.dumps(VoltageSmoothing(**smoothing).metadata(), ensure_ascii=False)
                 x = np.where(trace.excluded, np.nan, trace.x) if trace.excluded.any() else trace.x
                 log_sd = trace.statistics_domain == "log10"
                 # Origin's symmetric error column uses physical units. Export log SD with its physical band.

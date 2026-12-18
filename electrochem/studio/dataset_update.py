@@ -181,6 +181,9 @@ def prepare_update(old, path):
                                     if (mapped := row(value, name.replace("_", " "))) is not None))
     new.differential = replace(old.differential, keep_rows=tuple(
         mapped for index in old.differential.keep_rows if (mapped := row(index, "dQ/dV keep points")) is not None))
+    if smoothing := old.differential.smoothing:
+        new.differential = replace(new.differential, smoothing=replace(smoothing, rows=tuple(
+            mapped for index in smoothing.rows if (mapped := row(index, "manual voltage smoothing")) is not None)))
     new.plot_masks = set()
     for key in old.plot_masks:
         scope, _, index = key.partition(":")

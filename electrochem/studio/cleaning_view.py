@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QUndoCommand
+from PySide6.QtGui import QColor, QUndoCommand
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
@@ -20,6 +20,9 @@ from ..table import with_potential
 from . import theme
 from ..cleaning import exclude_voltage
 from ..differential import LinearInterpolation, detect_branch_voltage_noise
+from ..voltage_smoothing import NOISE_LABELS
+
+NOISE_COLORS = {1: "#CC3366", 2: "#8750A0"}
 
 
 class Measurements(QAbstractTableModel):
@@ -37,6 +40,7 @@ class Measurements(QAbstractTableModel):
         self.filters = (None, None, 0, 0)
         self.order = (1, Qt.AscendingOrder)
         self.changing = False
+        self.noise = {}
 
     def populate(self, tab, run):
         n = tab.n if tab is not None else 0
@@ -125,6 +129,16 @@ class Measurements(QAbstractTableModel):
         row, column = self.ids[index.row()], index.column()
         if role == Qt.CheckStateRole and column == 0:
             return Qt.Unchecked if self.mask[row] else Qt.Checked
+        flag = self.noise.get(row)
+        if flag and column in (6, 9):
+            if role == Qt.ToolTipRole:
+                return NOISE_LABELS[flag]
+            if role == Qt.BackgroundRole:
+                color = QColor(NOISE_COLORS[flag])
+                color.setAlpha(63)
+                return color
+            if role == Qt.DisplayRole and column == 9:
+                return f"{self.value(row, column)} · {NOISE_LABELS[flag]}"
         if role == Qt.DisplayRole and column:
             return self.value(row, column)
         return None
@@ -179,6 +193,7 @@ class CleaningView(QWidget):
     toleranceChanged = Signal(object, float)
     changed = Signal()
     status = Signal(str)
+    smoothingRequested = Signal(object)
 
     plots = {"Potential / voltage vs. time": (5, 6), "Potential / voltage vs. capacity": (8, 6),
              "Current vs. time": (5, 7), "Capacity vs. time": (5, 8)}
@@ -232,6 +247,9 @@ class CleaningView(QWidget):
         self.tolerance.setToolTip("Shared with dQ/dV processing")
         self.tolerance.editingFinished.connect(self._tolerance_changed)
         detection.addWidget(self.tolerance)
+        self.noise_button = QPushButton("Noise detection and smoothing…")
+        self.noise_button.clicked.connect(lambda: self.smoothingRequested.emit(self.record))
+        detection.addWidget(self.noise_button)
         detection.addStretch()
         layout.addLayout(detection)
 
@@ -244,6 +262,7 @@ class CleaningView(QWidget):
         self.graph.setMinimumHeight(100)
         self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
         self.markers = {}
+        self.noise_markers = {}
         self.marker_timer = QTimer(self, singleShot=True, interval=25)
         self.marker_timer.timeout.connect(self._render_markers)
         self.graph.getViewBox().sigRangeChanged.connect(lambda *_: self.marker_timer.start())
@@ -322,6 +341,7 @@ class CleaningView(QWidget):
             return
         if record is not self.record or source is not self.table_source:
             self.selected.clear()
+            self.model.noise = {}
             self._dismiss_rectangle()
         self.record, self.table_source, self.run = record, source, run
         if record is not None:
@@ -439,6 +459,7 @@ class CleaningView(QWidget):
                 self.tolerance.setValue(rec.differential.tolerance_mV)
         self.apply.setEnabled(bool(can_clean and (rec.draft_voltage_exclusions != rec.voltage_exclusions
                                    or rec.draft_automatic_voltage_exclusions != rec.automatic_voltage_exclusions)))
+        self.noise_button.setEnabled(bool(can_clean and rec.valid_run()))
 
     def _apply(self):
         if self.record is not None and self.apply.isEnabled():
@@ -502,6 +523,7 @@ class CleaningView(QWidget):
         self.highlight = None
         self.plot_rows = self.viewport_rows = self.rendered_rows = np.empty(0, dtype=int)
         self.markers.clear()
+        self.noise_markers.clear()
         col_x, col_y = self.plots[self.yx.currentText()]
         theme.style_plot(self.graph, xlabel=self.model.headers[col_x], ylabel=self.model.headers[col_y])
         if not self.model.arrays:
@@ -522,6 +544,11 @@ class CleaningView(QWidget):
             item._cyclara_snap = not excluded
             self.graph.addItem(item, ignoreBounds=True)
             self.markers[excluded] = item
+        for flag, color in NOISE_COLORS.items():
+            item = pg.PlotDataItem(pen=None, symbol="o", symbolSize=8, symbolBrush=None, symbolPen=color)
+            item._cyclara_snap = False
+            self.graph.addItem(item, ignoreBounds=True)
+            self.noise_markers[flag] = item
         self._render_markers()
         if self.rectangle is not None:
             self._select_rectangle()
@@ -545,7 +572,21 @@ class CleaningView(QWidget):
             item.setData(x[sample], y[sample])
             displayed.append(sample)
         self.rendered_rows = np.concatenate(displayed)
+        for flag, item in self.noise_markers.items():
+            if self.model.noise:
+                flagged = (row for row, kind in self.model.noise.items() if kind == flag)
+                sample = self._sample(np.intersect1d(rows, np.fromiter(flagged, dtype=int)))
+                item.setData(x[sample], y[sample])
+            else:
+                item.setData([], [])
         self._highlight()
+
+    def show_voltage_noise(self, record, flags):
+        if record is self.record:
+            self.model.noise = flags
+            if count := self.model.rowCount():
+                self.model.dataChanged.emit(self.model.index(0, 6), self.model.index(count - 1, 9))
+            self._render_markers()
 
     def _highlight(self):
         if not self.model.arrays:

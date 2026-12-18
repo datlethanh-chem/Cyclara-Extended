@@ -41,6 +41,7 @@ from scipy.signal import find_peaks
 
 from .cycling import capacity_basis, cumulative_charge
 from .voltage_noise import NoisePoint, near_repeats, proposed_excursions
+from .voltage_smoothing import SMOOTHING_COLUMNS, VoltageSmoothing, local_voltage_profile
 
 PEAK_PAIR_WINDOW_MV = 200.0          # default pairing and tracking window
 MIN_PROMINENCE_FRACTION = 0.05       # of the branch maximum of |dQ/dE|
@@ -90,6 +91,7 @@ class LinearInterpolation(OriginInterpolation):
     max_gap_mV: float = 20.0
     max_excluded: int = 3
     keep_rows: tuple[int, ...] = ()
+    smoothing: VoltageSmoothing | None = field(default=None, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -120,6 +122,7 @@ class DqdvCurve:
     origin_style: bool = False
     voltage_noise: tuple[NoisePoint, ...] = ()
     eligible_voltage_rows: int = 0
+    smoothing: VoltageSmoothing | None = None
 
     @property
     def capacity_unit(self) -> str:
@@ -160,7 +163,7 @@ def _branch_capacity(tab, seg, s, branch):
     return q, basis
 
 
-def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> DqdvCurve | None:
+def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None, voltage_cache=None) -> DqdvCurve | None:
     """The branch's dQ/dE on a grid of bin_mV (M01 section 9.3), or None. A branch with a curve break (an
     interval where the time goes back, as at a tester's restart, or the current is missing, or the instrument
     flagged an error: segment.CURVE_BREAKS) or a pause the instrument marked inside it has none: its potential
@@ -173,7 +176,7 @@ def curve(tab, seg, s, branch, cycle, bin_mV=10.0, *, interpolation=None) -> Dqd
     q, basis = _branch_capacity(tab, seg, s, branch)
     e = tab.e[branch.rows]
     if isinstance(interpolation, LinearInterpolation) and not interpolation.conservative:
-        return _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
+        return _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation, voltage_cache)
     if interpolation is not None:
         return _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, e, q, interpolation)
     if tab.excluded_voltage_rows and any(branch.start <= row <= branch.end for row in tab.excluded_voltage_rows):
@@ -343,7 +346,43 @@ def detect_branch_voltage_noise(tab, seg, settings, branch, options):
     return prepared[2] if prepared is not None else ()
 
 
-def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
+def branch_voltage_profile(tab, seg, settings, branch, options, cache=None):
+    """Build the same voltage profile used by sorted XY differentiation."""
+    voltage = tab.e[branch.rows]
+    charge, _ = _branch_capacity(tab, seg, settings, branch)
+    return _smoothing_profile(tab, seg, branch, voltage, charge, options, cache)
+
+
+def _smoothing_profile(tab, seg, branch, voltage, charge, options, cache, rows=None):
+    key = (branch.index, options.smoothing, options.auto_clean, options.tolerance_mV, options.keep_rows)
+    if cache is not None and key in cache:
+        return cache[key]
+    valid = np.isfinite(voltage) & np.isfinite(charge)
+    if tab.mode is not None:
+        valid &= ~np.isin(tab.mode[branch.rows], (2, 3))
+    if rows is not None:
+        valid[:] = False
+        valid[rows] = True
+    elif options.auto_clean:
+        review = _prepare_voltage_review(tab, seg, branch, voltage, charge, options)
+        if review is not None:
+            valid[[point.row - branch.start for point in review[2] if point.excluded]] = False
+    breaks = np.logical_or.reduce([broken for _, broken in _acquisition_breaks(tab, seg, branch)])
+    result = local_voltage_profile(charge, voltage, valid, breaks, branch.start, options.smoothing)
+    if cache is not None and len(voltage) <= 16_384 and len(cache) < 32:
+        cache.setdefault(key, result)
+    return result
+
+
+def effective_smoothing(options, cycle, branch):
+    if isinstance(options, LinearInterpolation) and not options.conservative:
+        config = options.smoothing
+        if config is not None and config.method != "none" and config.includes(cycle, branch):
+            return config
+    return None
+
+
+def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options, voltage_cache):
     """Prepare paired observations, then interpolate Q(V) and differentiate the full grid."""
     prepared = _prepare_voltage_review(tab, seg, branch, voltage, charge, options)
     if prepared is None:
@@ -354,6 +393,16 @@ def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, op
     if rejected:
         rows = rows[~np.isin(rows, rejected)]
 
+    smoothing = effective_smoothing(options, cycle, branch)
+    if smoothing is not None:
+        profile = _smoothing_profile(tab, seg, branch, voltage, charge, options, voltage_cache, rows)
+        changed = np.count_nonzero(profile.voltage[rows] != voltage[rows])
+        if changed:
+            voltage = profile.voltage
+            diagnostics.append(f"Voltage smoothing changed {changed} retained rows for dQ/dE.")
+        else:
+            diagnostics.append("No retained rows met the smoothing settings.")
+            smoothing = None
     v, q = voltage[rows], charge[rows]
     missing = len(voltage) - eligible
     if missing:
@@ -382,7 +431,7 @@ def _sorted_xy_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, op
         return None
     qi = np.interp(grid, potential, capacity)
     return DqdvCurve(cycle, branch.index, branch.direction, grid, np.gradient(qi, grid), basis, bin_mV, qi,
-                     np.zeros(len(grid), dtype=bool), tuple(diagnostics), True, noise, eligible)
+                     np.zeros(len(grid), dtype=bool), tuple(diagnostics), True, noise, eligible, smoothing)
 
 
 def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, options):
@@ -535,6 +584,7 @@ def _ordered_curve(tab, seg, branch, cycle, bin_mV, basis, voltage, charge, opti
 
 def resampled_rows(curve, settings, interval_mV):
     """The uniform Q(V) input to finite differences, with unsupported nodes left blank."""
+    metadata = smoothing_metadata(curve, settings)
     for i, (v, q, d) in enumerate(zip(curve.voltage_V, curve.grid_capacity(), curve.dqdv)):
         yield {
             "voltage_V": v, "capacity": q if np.isfinite(q) else "", "capacity_unit": curve.capacity_unit,
@@ -545,7 +595,14 @@ def resampled_rows(curve, settings, interval_mV):
             "requested_interval_mV": interval_mV if settings.spacing == "interval" else "",
             "requested_minimum_V": settings.minimum_V, "requested_maximum_V": settings.maximum_V,
             "interpolated_gap": bool(curve.reconstructed[i]), "diagnostics": " ".join(curve.diagnostics),
+            **metadata,
         }
+
+
+def smoothing_metadata(curve, settings):
+    if getattr(settings, "smoothing", None) is None:
+        return {}
+    return curve.smoothing.metadata() if curve.smoothing is not None else dict.fromkeys(SMOOTHING_COLUMNS, "")
 
 
 def _find(c: DqdvCurve, min_prominence_fraction, *, min_height=0., separation_mV=0., polarity=None):

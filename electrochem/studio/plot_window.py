@@ -32,6 +32,7 @@ class PlotWindow(QMainWindow):
         self.view.publicationRequested.connect(self._export)
         self.view.focusRequested.connect(self._toggle_focus)
         self.view.appearanceEdited.connect(self._appearance_edited)
+        self.view.smoothingRequested.connect(studio._edit_voltage_smoothing)
         self.view.split.splitterMoved.connect(self._remember_table_size)
         table_height = studio.settings.value(f"plot_windows/{source}/table", 120, type=int)
         self.view.split.setSizes([table_height, 400])

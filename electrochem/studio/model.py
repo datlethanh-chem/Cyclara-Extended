@@ -28,6 +28,7 @@ from .peak_tracking import TrackingSettings
 from ..palettes import BASE_CELL_COLORS
 from ..composition import Composition, ProfileAxes
 from ..differential import Interpolation, LinearInterpolation, OriginInterpolation, PEAK_PAIR_WINDOW_MV
+from ..voltage_smoothing import VoltageSmoothing
 from ..cycling import Settings, degenerate, degenerate_note
 from ..workflow import DEFAULT_CYCLES, Loaded, Run, parse_cycles
 
@@ -207,13 +208,16 @@ class DifferentialSettings:
     tolerance_mV: float = 0.5
     conservative: bool = False
     keep_rows: tuple[int, ...] = ()
+    smoothing: VoltageSmoothing | None = None
 
     @property
     def interpolation(self):
         if self.method == "qv":
             return LinearInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V,
                                        self.auto_clean, self.tolerance_mV, self.conservative,
-                                       self.max_gap_mV, self.max_excluded, self.keep_rows if self.auto_clean else ())
+                                       self.max_gap_mV, self.max_excluded, self.keep_rows if self.auto_clean else (),
+                                       self.smoothing if self.smoothing is not None and self.smoothing.method != "none"
+                                       and not self.conservative else None)
         if self.method == "origin":
             return OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
         return Interpolation(self.max_gap_mV, self.max_excluded) if self.method == "linear" else None
@@ -225,6 +229,8 @@ class DifferentialSettings:
         OriginInterpolation(self.spacing, self.points, self.minimum_V, self.maximum_V)
         keep = tuple(sorted(set(self.keep_rows)))
         object.__setattr__(self, "keep_rows", keep)
+        if isinstance(self.smoothing, dict):
+            object.__setattr__(self, "smoothing", VoltageSmoothing(**self.smoothing))
         if self.method == "qv":
             self.interpolation  # validate the opt-in processing settings
         if self.method != "existing" and not 0.1 <= self.bin_mV <= 1000:
